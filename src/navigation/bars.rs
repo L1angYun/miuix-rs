@@ -329,7 +329,12 @@ impl Insets {
             };
         }
         let ppp = ui.pixels_per_point();
-        let caption = BarTween::animated(ui, caption_id, self.caption.round_to_pixels(ppp), true);
+        let caption = BarTween::animated(
+            ui,
+            caption_id,
+            self.caption.round_to_pixels(ppp),
+            TweenSource::CaptionInset,
+        );
         // WindowInsets reports integer pixels. Compose rounds the animated
         // caption before taking the union, then subtracts a pixel threshold.
         let inset_px = (self.bottom.max(cutout).max(caption) * ppp).round() as i32;
@@ -363,6 +368,7 @@ struct BarTween {
     to: f32,
     start: f64,
     last_frame: u64,
+    waiting_for_frame: bool,
     used: bool,
 }
 
@@ -385,6 +391,12 @@ impl egui::cache::CacheTrait for BarTweens {
     }
 }
 
+#[derive(Clone, Copy)]
+enum TweenSource {
+    CaptionInset,
+    Item { visible: bool },
+}
+
 impl BarTween {
     fn at(self, now: f64) -> f32 {
         if self.from == self.to {
@@ -394,7 +406,8 @@ impl BarTween {
         egui::lerp(self.from..=self.to, fast_out_slow_in(t))
     }
 
-    fn animated(ui: &Ui, id: Id, target: f32, repaint: bool) -> f32 {
+    fn animated(ui: &Ui, id: Id, target: f32, source: TweenSource) -> f32 {
+        let repaint = !matches!(source, TweenSource::Item { visible: false });
         let now = ui.input(|i| i.time);
         let frame = ui.ctx().cumulative_frame_nr();
         let reduced = ui.style().animation_time <= 0.;
@@ -405,6 +418,7 @@ impl BarTween {
                 to: target,
                 start: now,
                 last_frame: frame,
+                waiting_for_frame: false,
                 used: true,
             };
             let motion = tweens.0.entry(id).or_insert(initial);
@@ -418,9 +432,20 @@ impl BarTween {
                 *motion = initial;
             } else if motion.to != target {
                 *motion = Self {
-                    from: motion.at(now),
+                    from: if motion.waiting_for_frame {
+                        motion.from
+                    } else {
+                        motion.at(now)
+                    },
+                    // animate*AsState receives the target during composition. Its
+                    // first sample is the next frame, even on high-refresh panels.
+                    // A fully clipped item cannot request that extra frame.
+                    waiting_for_frame: matches!(source, TweenSource::Item { visible: true }),
                     ..initial
                 };
+            } else if motion.waiting_for_frame && frame != motion.last_frame {
+                motion.start = now;
+                motion.waiting_for_frame = false;
             }
             motion.last_frame = frame;
             motion.used = true;
@@ -1023,10 +1048,15 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
                         ui,
                         tab.hit.id.with("label"),
                         f32::from(tab.selected),
-                        visible,
+                        TweenSource::Item { visible },
                     ),
-                    BarTween::animated(ui, tab.hit.id.with("icon-top"), top, visible)
-                        .round_to_pixels(ppp),
+                    BarTween::animated(
+                        ui,
+                        tab.hit.id.with("icon-top"),
+                        top,
+                        TweenSource::Item { visible },
+                    )
+                    .round_to_pixels(ppp),
                 )
             } else {
                 (1., 8.0_f32.round_to_pixels(ppp))
@@ -1412,6 +1442,49 @@ mod tests {
     }
 
     #[test]
+    fn selected_label_uses_the_first_animation_frame_as_its_time_origin() {
+        // At frame four selection changes. Play time zero is sampled at five.
+        for (density, positions) in [
+            (1., [8., 8., 8., 10., 14., 15.]),
+            (1.75, [14., 14., 14., 18., 24., 26.]),
+            (2., [16., 16., 16., 20., 28., 30.]),
+        ] {
+            let ctx = Context::default();
+            ctx.set_pixels_per_point(density);
+            for (n, expected) in [3, 4, 5, 10, 15, 26].into_iter().zip(positions) {
+                let time = f64::from(n) / 60.;
+                frame(&ctx, time, |ui| {
+                    let mut selection = usize::from(n >= 4);
+                    let top = Cell::new(f32::NAN);
+                    let bar = NavigationBar::new(&mut selection, &["A", "B", "C"])
+                        .mode(NavigationBarDisplayMode::IconWithSelectedLabel)
+                        .show_divider(false)
+                        .icon_painter(|_, index, bounds, _, _| {
+                            if index == 0 {
+                                top.set(bounds.top());
+                            }
+                        });
+                    let response = ui.add(bar);
+                    let y = (top.get() - response.rect.top()) * density;
+                    assert!(
+                        (y - expected).abs() < 0.01,
+                        "frame {n}, density {density}: {y} vs {expected}"
+                    );
+                    let key = response.id.with(0_usize).with("label");
+                    let alpha = ui.memory_mut(|m| m.caches.cache::<BarTweens>().0[&key].at(time));
+                    if n <= 5 {
+                        assert_eq!(alpha, 1.);
+                    } else if n == 26 {
+                        assert_eq!(alpha, 0.);
+                    } else {
+                        assert!(alpha > 0. && alpha < 1.);
+                    }
+                });
+            }
+        }
+    }
+
+    #[test]
     fn selected_label_restarts_at_the_current_selection_after_switching_modes() {
         use NavigationBarDisplayMode::{IconOnly, IconWithSelectedLabel};
         let ctx = Context::default();
@@ -1471,6 +1544,7 @@ mod tests {
         // A new destination enters already selected, without C's hidden state.
         assert_eq!(run(0.2, &["A", "B", "D"], 2), Some((8., 1.)));
         assert_eq!(run(0.3, &["A", "B", "D"], 0), Some((8., 1.)));
+        assert_eq!(run(0.31, &["A", "B", "D"], 0), Some((8., 1.)));
         let (top, alpha) = run(0.45, &["A", "B", "D"], 0).unwrap();
         assert!((8.0..15.).contains(&top) && (0.0..1.).contains(&alpha));
         assert_eq!(run(0.61, &["A", "B", "D"], 0), Some((15., 0.)));

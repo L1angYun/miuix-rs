@@ -1265,7 +1265,9 @@ impl Widget for GlassNavigationRail<'_> {
                 hits.push((i, (row, local.width()), None));
                 continue;
             }
-            let sense = if drag_rows {
+            let sense = if !ui.is_enabled() {
+                Sense::hover()
+            } else if drag_rows {
                 Sense::click_and_drag()
             } else {
                 Sense::click()
@@ -1622,7 +1624,11 @@ impl Widget for GlassNavigationRail<'_> {
             );
             let area = button.intersect(panel);
             let mut toggle = ui
-                .interact(area, id.with("toggle"), Sense::click())
+                .interact(
+                    area,
+                    id.with("toggle"),
+                    crate::actions::icon_button_sense(ui),
+                )
                 .on_hover_cursor(CursorIcon::PointingHand);
             if cancel || escape {
                 toggle
@@ -1647,6 +1653,7 @@ impl Widget for GlassNavigationRail<'_> {
             );
             let painter = ui.painter_at(panel);
             if expanded
+                && toggle.enabled()
                 && (toggle.hovered() || toggle.has_focus() || toggle.is_pointer_button_down_on())
             {
                 let alpha = if toggle.is_pointer_button_down_on() {

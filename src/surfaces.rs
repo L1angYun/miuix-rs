@@ -730,6 +730,80 @@ mod tests {
     }
 
     #[test]
+    fn directional_focus_skips_sliders_and_tab_strips_disabled_after_layout() {
+        use crate::{GlassTabRow, MiuixIndication, RangeSlider, Slider};
+
+        fn check(draw: impl Fn(&mut Ui) -> Response) {
+            let ctx = Context::default();
+            let run = |enabled, events| {
+                frame(&ctx, events, |ui| {
+                    let before = ui.allocate_response(vec2(240., 24.), Sense::click());
+                    let middle = ui.add_enabled(enabled, &draw);
+                    let after = ui.allocate_response(vec2(240., 24.), Sense::click());
+                    [before, middle, after]
+                })
+            };
+            // Populate egui's directional cache, including any scroll area
+            // and thumb IDs. Disable only while the focus moves past them.
+            let [before, middle, _] = run(true, vec![]);
+            assert!(middle.sense.is_focusable());
+            before.request_focus();
+            let [_, disabled, after] = run(false, key(Key::ArrowDown));
+            assert!(after.has_focus());
+            assert!(!disabled.enabled() && disabled.sense == Sense::hover());
+            let restored = run(true, key(Key::Enter));
+            assert_eq!(restored.map(|r| r.clicked()), [false, false, true]);
+        }
+
+        check(|ui| ui.add(Slider::new(&mut 0.5, 0.0..=1.).width(140.)));
+        check(|ui| ui.add(Slider::new(&mut 0.5, 0.0..=1.).width(140.).vertical()));
+        check(|ui| ui.add(RangeSlider::new(&mut [0.25, 0.75], 0.0..=1.).width(140.)));
+        let labels = ["One", "Two", "Three"];
+        check(|ui| {
+            ui.add(
+                TabRow::new(&mut 0, &labels)
+                    .width(140.)
+                    .indication(true)
+                    .indication_style(MiuixIndication::default()),
+            )
+        });
+        check(|ui| ui.add(GlassTabRow::new(&mut 0, &labels).width(240.)));
+        check(|ui| {
+            ui.add(
+                GlassTabRow::new(&mut 0, &labels)
+                    .width(240.)
+                    .segmented(true),
+            )
+        });
+        check(|ui| {
+            ui.add(
+                GlassTabRow::new(&mut 0, &labels)
+                    .width(140.)
+                    .scrollable(true),
+            )
+        });
+        check(|ui| ui.add(crate::Button::new("Continue")));
+        check(|ui| ui.add(crate::Checkbox::new(&mut false)));
+        check(|ui| ui.add(crate::RadioButton::new(false)));
+        check(|ui| ui.add(crate::Switch::new(&mut false)));
+        check(|ui| ui.add(crate::NavigationBar::new(&mut 0, &labels)));
+        check(|ui| ui.add(crate::FloatingNavigationBar::new(&mut 0, &labels).icons(&labels)));
+        check(|ui| {
+            ui.allocate_ui(vec2(120., 280.), |ui| {
+                ui.add(crate::NavigationRail::new(&mut 0, &labels).expanded_state(&mut false))
+            })
+            .inner
+        });
+        check(|ui| ui.add(crate::GlassNavigationBar::new(&mut 0, &labels)));
+        check(|ui| {
+            ui.add(
+                crate::GlassNavigationRail::new(&mut 0, &labels, &[crate::Symbol::HomeFill; 3])
+                    .expanded(&mut false),
+            )
+        });
+    }
+
+    #[test]
     fn tab_row_copes_with_empty_disabled_and_narrow_layouts() {
         let ctx = Context::default();
         let mut index = 3;

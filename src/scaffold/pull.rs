@@ -188,6 +188,13 @@ impl Edge {
         self.offset != 0. || self.velocity != 0.
     }
 
+    // Overscroll.kt and OverscrollFactory.kt start a spring for velocity
+    // or more than one pixel of stretch. Smaller stored offsets still need
+    // cleanup and can determine the first post-fling step's direction.
+    pub(super) fn rebounding(&self, density: f32) -> bool {
+        self.velocity != 0. || self.offset.abs() * density > 1.
+    }
+
     pub(super) fn start(&mut self, velocity: f32, density: f32) {
         self.velocity = velocity;
         self.slow = velocity.abs() * density > 5000.;
@@ -213,7 +220,7 @@ impl Edge {
     fn during_touch_fling(&mut self, dt: f32, density: f32, returning_to_title: bool) {
         // A subpixel drag remainder is dormant until post-fling.
         // Stepping it now would erase its sign before contact.
-        if returning_to_title && self.velocity == 0. && self.offset.abs() * density <= 1. {
+        if returning_to_title && !self.rebounding(density) {
             return;
         }
         self.advance(dt, density);
@@ -312,6 +319,7 @@ impl PullToRefreshState {
         if !self.haptic.begin_frame(ui.ctx()) {
             return None;
         }
+        self.coast_header_pass = None;
         let previous_padding = std::mem::take(&mut self.pending_header);
         let drag = &input.drag;
         let owner = input.id.with("drag");
@@ -614,7 +622,13 @@ impl PullToRefreshState {
                         density,
                         input.header > 0. && self.velocity > 0.,
                     );
-                    self.coast_touch(now, max, density, input.header)
+                    let impact = self.coast_touch(now, max, density, input.header);
+                    // A hit may already have dropped the spline. Keep the
+                    // layout sample separate from the motion and snap state.
+                    if self.pending_header < 0. && (self.spline.is_some() || impact.is_some()) {
+                        self.coast_header_pass = Some(ui.ctx().cumulative_pass_nr());
+                    }
+                    impact
                 } else {
                     self.coast(dt, max, density)
                 };
@@ -650,6 +664,19 @@ impl PullToRefreshState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_subpixel_offset_needs_cleanup_but_velocity_starts_a_rebound() {
+        let mut edge = Edge {
+            offset: 0.5,
+            ..Default::default()
+        };
+        assert!(edge.active());
+        assert!(!edge.rebounding(2.));
+        assert!(edge.rebounding(3.));
+        edge.start_after_touch_fling(-100., 2.);
+        assert!(edge.rebounding(2.));
+    }
 
     #[test]
     fn a_held_finger_uses_the_current_scroll_target_and_scale() {

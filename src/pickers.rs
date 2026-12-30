@@ -865,7 +865,9 @@ impl Widget for NumberPicker<'_> {
                     state.wheel_request = None;
                     state.input_points = 0.;
                     if let Some(pos) = response.interact_pointer_pos() {
-                        let dy = pos.y - rect.center().y;
+                        let density = crate::typography::uses_platform_metrics(ui)
+                            .then(|| ui.pixels_per_point());
+                        let dy = pos.y - labels::wheel_center(rect, density).y;
                         let delta = state.click_delta(dy, pitch, half);
                         if let Some(next) = wheel.row(value, delta) {
                             direction = delta.signum() as f32;

@@ -105,6 +105,84 @@ fn cancelled_drag_does_not_dismiss_the_window_or_leave_the_sheet_offset() {
 }
 
 #[test]
+fn a_sizing_pass_cannot_reset_a_restarted_preview_before_cancellation() {
+    for keyboard in [false, true] {
+        let ctx = Context::default();
+        ctx.options_mut(|o| o.max_passes = 2.try_into().unwrap());
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let key = BottomSheet::new("repeat").id.with("motion");
+        let state = || ctx.data(|d| d.get_temp::<State>(key));
+        let mut open = true;
+        let mut draw = |ms: i32, progress, mut raw: RawInput| {
+            raw.time = Some(1. + f64::from(ms) / 1000.);
+            let mut response = None;
+            let mut passes = 0;
+            let _ = ctx.run(raw, |ctx| {
+                passes += 1;
+                if open {
+                    CentralPanel::default().show(ctx, |ui| ui.label("Page"));
+                }
+                // The host drains each preview sample once. Measuring the
+                // resized sheet again must not synthesize a cancellation.
+                let sample = if ctx.current_pass_index() == 0 {
+                    if progress > 0. {
+                        ctx.request_discard("Measure page");
+                    }
+                    progress
+                } else {
+                    0.
+                };
+                response = Some(BottomSheet::new("repeat").back_progress(sample).show(
+                    ctx,
+                    &mut open,
+                    |ui| ui.add_space(if ms < 180 { 220. } else { 300. }),
+                ));
+            });
+            if progress > 0. {
+                assert_eq!(passes, 2);
+            }
+            response.unwrap()
+        };
+        let idle = || input(420., None);
+        draw(-60, 0., idle());
+        draw(-40, 0., idle());
+        ctx.style_mut(|s| s.animation_time = 0.2);
+        let preview = draw(-20, 0.5, idle()).rect.unwrap();
+        assert_eq!(draw(0, 0., idle()).rect, Some(preview));
+        assert_eq!(state().unwrap().opacity(true), 0.5);
+        draw(150, 0., idle());
+        let restarted = draw(180, 0.25, idle()).rect.unwrap();
+        assert!(restarted.height() > preview.height());
+        assert_eq!(draw(200, 0., idle()).rect, Some(restarted));
+        assert_eq!(state().unwrap().opacity(true), 0.75);
+
+        let mut press = idle();
+        let mut dismiss = input(420., keyboard.then_some(Key::Escape));
+        if !keyboard {
+            let pos = pos2(42., 42.);
+            let click = |pressed| Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            press.events.extend([Event::PointerMoved(pos), click(true)]);
+            dismiss.events.push(click(false));
+        }
+        assert!(!draw(360, 0., press).dismiss_requested);
+        let closing = draw(380, 0., dismiss);
+        assert!(closing.dismiss_requested && !closing.finished);
+        assert!(ctx.input(crate::nav::pending_discrete_back).is_none());
+        // The underlying page is gone during the exit, then the host unmounts.
+        let exit = draw(400, 0., idle());
+        assert!(!exit.dismiss_requested && !exit.finished);
+        assert_eq!(state().unwrap().phase, Phase::Closing);
+        let _ = ctx.run(idle(), |_| {});
+        assert!(state().is_none());
+    }
+}
+
+#[test]
 fn a_popup_opened_during_layout_gets_back_before_its_sheet() {
     let ctx = Context::default();
     ctx.style_mut(|s| s.animation_time = 0.);
@@ -636,6 +714,73 @@ fn corner_button(pos: egui::Pos2, pressed: bool) -> Event {
 }
 
 #[test]
+fn a_bounded_sheet_skips_unusable_viewports_and_recovers_its_hit_area() {
+    let ctx = Context::default();
+    ctx.style_mut(|style| style.animation_time = 0.);
+    let window = input(420., None).screen_rect.unwrap();
+    let client = window.shrink(24.);
+    let key = BottomSheet::new("resize").id.with("motion");
+    let state = || ctx.data(|d| d.get_temp::<State>(key));
+    let mut open = true;
+    let mut draw = |screen, progress, events| {
+        let mut raw = input(420., None);
+        raw.screen_rect = Some(screen);
+        raw.events = events;
+        let mut response = None;
+        let _ = ctx.run(raw, |ctx| {
+            response = Some(
+                BottomSheet::new("resize")
+                    .window(true)
+                    .window_bounds(client)
+                    .back_progress(progress)
+                    .show(ctx, &mut open, |ui| {
+                        ui.allocate_response(vec2(ui.available_width(), 160.), Sense::click())
+                    }),
+            );
+        });
+        response.unwrap()
+    };
+    let unbounded = |w, h| Rect::from_min_size(window.min, vec2(w, h));
+    // A cold preview used to start at infinity, despite the finite client.
+    let hidden = draw(unbounded(420., f32::INFINITY), 0.5, vec![]);
+    assert!(hidden.rect.is_none() && hidden.inner.is_none());
+    assert!(state().is_none() && !take_window_popup(&ctx));
+
+    draw(window, 0., vec![]);
+    let rest = draw(window, 0., vec![]).rect.unwrap();
+    let preview = draw(window, 0.5, vec![]).rect.unwrap();
+    assert!(preview.is_finite() && preview.top() > rest.top());
+    for screen in [
+        unbounded(0., 720.),
+        unbounded(420., 0.),
+        unbounded(f32::INFINITY, 720.),
+    ] {
+        let hidden = draw(screen, 0.5, vec![]);
+        assert!(hidden.rect.is_none() && !hidden.finished && !hidden.dismiss_requested);
+        assert!(ctx.memory(|m| m.top_modal_layer().is_none()));
+        let saved = state().unwrap();
+        assert!(saved.height().is_finite() && saved.y == 0.5 * saved.height());
+    }
+    assert_eq!(draw(window, 0.5, vec![]).rect, Some(preview));
+    assert_eq!(draw(window, 0., vec![]).rect, Some(rest));
+    let row = draw(window, 0., vec![]).inner.unwrap();
+    assert!(row.interact_rect.is_finite() && row.interact_rect.is_positive());
+    let mut click = |pos| {
+        draw(
+            window,
+            0.,
+            vec![Event::PointerMoved(pos), corner_button(pos, true)],
+        );
+        draw(window, 0., vec![corner_button(pos, false)])
+    };
+    let inside = click(row.interact_rect.center());
+    assert!(inside.inner.unwrap().clicked() && !inside.dismiss_requested);
+    // The native modal also owns the strip outside its clipped client.
+    let outside = click(window.center_top() + vec2(0., 8.));
+    assert!(outside.dismiss_requested && outside.finished);
+}
+
+#[test]
 fn clipped_window_sheet_row_does_not_activate_behind_the_frame() {
     let window = input(420., None).screen_rect.unwrap();
     let frame = crate::WindowComponentFrame {
@@ -881,6 +1026,45 @@ fn a_recreated_viewport_does_not_dismiss_an_abandoned_sheet() {
         assert_eq!(frame(true).inner, Some(layer));
         assert!(frame(false).finished);
     }
+}
+
+#[test]
+fn interleaved_manual_passes_cancel_only_the_preview_in_their_viewport() {
+    use egui::ViewportId;
+
+    let ctx = Context::default();
+    ctx.set_embed_viewports(false);
+    ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let root = ViewportId::ROOT;
+    let child = ViewportId::from_hash_of("second window");
+    let draw = |viewport_id, progress| {
+        let mut raw = input(420., None);
+        raw.viewport_id = viewport_id;
+        raw.viewports.entry(child).or_default().parent = Some(root);
+        ctx.begin_pass(raw);
+        if viewport_id == root {
+            ctx.show_viewport_deferred(child, Default::default(), |_, _| {});
+        }
+        let mut open = true;
+        let sheet = BottomSheet::new("same")
+            .back_progress(progress)
+            .show(&ctx, &mut open, |ui| ui.add_space(220.));
+        assert!(open && !sheet.dismiss_requested);
+        let _ = ctx.end_pass();
+        sheet.rect.unwrap()
+    };
+    draw(root, 0.);
+    draw(child, 0.);
+    let a = draw(root, 0.);
+    let b = draw(child, 0.);
+    let raised = draw(root, 0.5);
+    let other = draw(child, 0.25);
+    assert!(raised.top() > a.top() && other.top() > b.top());
+    assert_eq!(draw(root, 0.), a);
+    assert_eq!(draw(child, 0.25), other);
+    assert_eq!(draw(root, 0.5), raised);
+    assert_eq!(draw(child, 0.), b);
 }
 
 #[test]

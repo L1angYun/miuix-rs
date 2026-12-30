@@ -5,6 +5,7 @@ use crate::{home::Home, options::Options, pages::Pages, settings::Settings};
 use egui::{Context, Frame, Key, Rect, Sense, Vec2, pos2, vec2};
 use miuix::{Badge, NavigationRail, Symbol, navigation::Navigation};
 pub(crate) mod bar_snapshots;
+pub(crate) mod benchmark_trace;
 mod bottom;
 mod feedback;
 mod fps;

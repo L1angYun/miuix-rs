@@ -84,6 +84,37 @@ enum Head {
     Quad { start: Vec2, control: Vec2 },
 }
 
+// At an exterior extremum, the two arms of a smooth join bend toward
+// the ink. Classify each arm separately, including across a contour seam.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Extremum {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl Extremum {
+    fn arm(p: Vec2, tangent: Vec2, other: Vec2) -> Option<Self> {
+        if tangent.x == 0. {
+            if tangent.y > 0. && other.x < p.x {
+                return Some(Self::Right);
+            }
+            if tangent.y < 0. && other.x > p.x {
+                return Some(Self::Left);
+            }
+        } else if tangent.y == 0. {
+            if tangent.x > 0. && other.y > p.y {
+                return Some(Self::Top);
+            }
+            if tangent.x < 0. && other.y < p.y {
+                return Some(Self::Bottom);
+            }
+        }
+        None
+    }
+}
+
 // One reusable glyph-sized signed difference buffer. All subrows contribute
 // to the same row, so a 4x4 sampling grid needs no enlarged bitmap.
 struct Scan {
@@ -101,6 +132,8 @@ struct Scan {
     // An acute terminal may straddle the contour seam.
     first_line_end: Option<Vec2>,
     last_bottom: bool,
+    first_arm: Option<Extremum>,
+    last_arm: Option<Extremum>,
     stride: usize,
     height: usize,
     deltas: Vec<i32>,
@@ -123,6 +156,8 @@ impl Scan {
             first_inclusive: None,
             last_inclusive: false,
             first_line_end: None,
+            first_arm: None,
+            last_arm: None,
             last_bottom: false,
             stride: 0,
             height: 0,
@@ -148,6 +183,9 @@ impl Scan {
 
     fn edge(&mut self, to: Vec2) {
         let from = std::mem::replace(&mut self.pen, to);
+        if from != to {
+            self.last_arm = None;
+        }
         self.segment(from, None, to);
     }
 
@@ -176,6 +214,23 @@ impl Scan {
 
     fn quadratic(&mut self, b: Vec2, c: Vec2) {
         let a = std::mem::replace(&mut self.pen, c);
+        if a == c {
+            // P(t) = a + 2t(1-t)(b-a) retraces the same line. Splitting it
+            // can give a vertical excursion an extra column of edge samples.
+            // Keep the adjacent arms intact and still charge for the command.
+            self.remaining = self.remaining.saturating_sub(1);
+            return;
+        }
+        // Only original quadratic joins participate. Splitting a curve at
+        // its interior extremum must not manufacture an extra sample.
+        if self.first_inclusive.is_none() && a == self.first {
+            self.first_arm = Extremum::arm(a, b - a, c);
+        } else if self.last_arm.is_some() {
+            // No matching tangent is possible after a straight edge or
+            // an oblique curve end. Avoid classifying its successor.
+            self.include_extremum(a, Extremum::arm(a, b - a, c));
+        }
+        self.last_arm = Extremum::arm(c, c - b, a);
         if b.y >= a.y.min(c.y) && b.y <= a.y.max(c.y) {
             self.segment(a, Some(b), c);
             return;
@@ -339,6 +394,36 @@ impl Scan {
         }
     }
 
+    // At a convex quadratic join exactly tangent to a sample line,
+    // the desktop mask includes one sample in the containing pixel.
+    fn include_extremum(&mut self, p: Vec2, next: Option<Extremum>) {
+        let Some(side) = next else { return };
+        if self.last_arm != next {
+            return;
+        }
+        let (nx, ny) = match self.grid {
+            Grid::Symmetric => (4., 4.),
+            Grid::Horizontal => (8., 1.),
+        };
+        let hit = match side {
+            Extremum::Top | Extremum::Bottom => (p.y * ny).fract() == 0.5,
+            Extremum::Left => (p.x * nx).fract() == 0.5,
+            // A downward edge already owns the rightmost sample if
+            // the join itself is exactly on both sample coordinates.
+            Extremum::Right => (p.x * nx).fract() == 0.5 && (p.y * ny).fract() != 0.5,
+        };
+        if hit
+            && p.x >= 0.
+            && p.y >= 0.
+            && (p.x as usize) < self.stride - 1
+            && (p.y as usize) < self.height
+        {
+            let at = p.y as usize * self.stride + p.x as usize;
+            self.deltas[at] -= 1;
+            self.deltas[at + 1] += 1;
+        }
+    }
+
     // If both adjacent intervals include the same endpoint, their signed
     // crossings differ by one sample there. Cancel that duplicate only.
     fn shared_sample(&mut self, p: Vec2) {
@@ -437,6 +522,8 @@ impl OutlineBuilder for Scan {
         self.pen = self.first;
         self.first_inclusive = None;
         self.first_line_end = None;
+        self.first_arm = None;
+        self.last_arm = None;
         self.last_bottom = false;
     }
 
@@ -473,6 +560,7 @@ impl OutlineBuilder for Scan {
         } else {
             self.edge(self.first);
         }
+        self.include_extremum(self.first, self.first_arm);
         if self.last_inclusive && self.first_inclusive == Some(true) {
             self.shared_sample(self.first);
         } else if self.last_bottom
@@ -501,6 +589,14 @@ pub(super) struct Rasterizer<'a> {
     scan: Scan,
 }
 
+// Desktop TrueType outlines use a 16.16 scale in 26.6-pixel units.
+// Quantize the transform once, before snapping each outline point. Glyph
+// advances and the font's layout metrics keep their full precision.
+fn outline_scale(em: f32, units_per_em: u16) -> f32 {
+    const STEPS: f64 = 64. * 65536.;
+    ((f64::from(em) * STEPS / f64::from(units_per_em)).round() / STEPS) as f32
+}
+
 impl<'a> Rasterizer<'a> {
     pub(super) fn new(face: &'a FontData, em: f32) -> Option<Self> {
         Self::from_face(Face::parse(&face.font, face.index).ok()?, em)
@@ -513,12 +609,13 @@ impl<'a> Rasterizer<'a> {
         let raw = font.raw_face();
         raw.table(Tag::from_bytes(b"glyf"))?;
         let grid = Grid::from_gasp(raw.table(Tag::from_bytes(b"gasp"))?, em)?;
-        let scale = em / f32::from(font.units_per_em());
+        let units_per_em = font.units_per_em();
+        let scale = em / f32::from(units_per_em);
         let expected = (f32::from(font.ascender()) - f32::from(font.descender())) * scale;
         Some(Self {
             font,
             expected,
-            scan: Scan::new(grid, scale),
+            scan: Scan::new(grid, outline_scale(em, units_per_em)),
         })
     }
 
@@ -608,6 +705,16 @@ mod tests {
             assert!(row.windows(2).all(|pair| pair[0] <= pair[1]));
         }
         assert_eq!((COVERAGE[0][8], COVERAGE[7][8]), (108, 174));
+    }
+
+    #[test]
+    fn outline_point_rounding_uses_the_scaled_font_unit() {
+        for (em, upem, x, units) in [(26.4, 1000, 327., 553.), (26.37, 2048, 827., 682.)] {
+            let scan = Scan::new(Grid::Symmetric, outline_scale(em, upem));
+            assert_eq!(scan.map(x, -x), vec2(units, units) / 64.);
+            assert_eq!(scan.map(-x, x), -vec2(units, units) / 64.);
+        }
+        assert_eq!(outline_scale(16., 2048), 16. / 2048.);
     }
 
     #[test]
@@ -716,6 +823,34 @@ mod tests {
             scan.line_to(0.25, -y);
             scan.close();
             assert_eq!(row(&scan), [0, 0]);
+        }
+    }
+
+    #[test]
+    fn retraced_quadratic_adds_no_ink_at_any_quarter_phase() {
+        for (grid, x) in [(Grid::Symmetric, 0.125), (Grid::Horizontal, 0.0625)] {
+            let mut scan = Scan::new(grid, 1.);
+            for phase in 0..4 {
+                let origin = vec2(phase as f32 * 0.25, 0.);
+                let mut reference = None;
+                for excursion in [None, Some(1.), Some(-1.)] {
+                    scan.begin(origin, 2, 2);
+                    scan.move_to(x, -1.);
+                    scan.line_to(1., -1.);
+                    scan.line_to(1., -2.);
+                    scan.line_to(x, -2.);
+                    scan.line_to(x, -1.);
+                    if let Some(y) = excursion {
+                        scan.quad_to(x, y, x, -1.);
+                    }
+                    scan.close();
+                    // Only the lower pixel row belongs to this rectangle.
+                    assert!(scan.deltas[..scan.stride].iter().all(|&d| d == 0));
+                    assert!(scan.deltas[scan.stride..].iter().any(|&d| d != 0));
+                    let expected = reference.get_or_insert_with(|| scan.deltas.clone());
+                    assert_eq!(&scan.deltas, &*expected);
+                }
+            }
         }
     }
 
@@ -839,6 +974,54 @@ mod tests {
         scan.quad_to(0., -0.5, 0., 0.);
         scan.close();
         assert_eq!(row(&scan), expected);
+    }
+
+    #[test]
+    fn convex_join_includes_one_bottom_sample_at_any_contour_start() {
+        for (grid, y, expected) in [
+            (Grid::Horizontal, 0.5, [2, 0]),
+            (Grid::Symmetric, 0.375, [5, 2]),
+        ] {
+            let mut scan = Scan::new(grid, 1.);
+            for start in 0..3 {
+                scan.begin(Vec2::ZERO, 2, 1);
+                let point = [(1.5, 0.), (0.75, -y), (0., 0.)];
+                scan.move_to(point[start].0, point[start].1);
+                for i in start..start + 3 {
+                    match i % 3 {
+                        0 => scan.quad_to(1.5, -y, 0.75, -y),
+                        1 => scan.quad_to(0., -y, 0., 0.),
+                        _ => scan.line_to(1.5, 0.),
+                    }
+                }
+                scan.close();
+                assert_eq!(row(&scan), expected.map(|v| COVERAGE[0][v]));
+            }
+        }
+    }
+
+    #[test]
+    fn a_counter_does_not_gain_ink_from_a_concave_tangent() {
+        let mut scan = Scan::new(Grid::Horizontal, 1.);
+        scan.begin(Vec2::ZERO, 2, 1);
+        scan.move_to(0., 0.);
+        scan.quad_to(0., -0.5, 0.75, -0.5);
+        scan.quad_to(1.5, -0.5, 1.5, 0.);
+        scan.close();
+        assert_eq!(row(&scan), [0, 0]);
+    }
+
+    #[test]
+    fn right_join_does_not_recount_a_sample_owned_by_the_crossing() {
+        let mut scan = Scan::new(Grid::Symmetric, 1.);
+        for y in [0.375, 0.375 + 1. / 64.] {
+            scan.begin(Vec2::ZERO, 1, 1);
+            scan.move_to(0., 0.);
+            scan.quad_to(0.625, 0., 0.625, -y);
+            scan.quad_to(0.625, -0.75, 0., -0.75);
+            scan.close();
+            assert_eq!(row(&scan), [COVERAGE[0][7]]);
+        }
     }
 
     #[test]

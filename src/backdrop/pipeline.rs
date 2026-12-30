@@ -7,6 +7,8 @@ use super::{
 };
 use egui::{Color32, ColorImage, Rect, TextureId, emath::TSTransform, epaint::ClippedShape};
 
+mod tiles;
+
 /// Commands surrounding the filtered backdrop, in consumer layer points.
 /// Pass the painter's clip to [Self::clip_rect] to skip hidden parts of a
 /// scrolling surface. The effect ramp still spans the entire consumer.
@@ -57,7 +59,9 @@ impl BackdropSample<'_> {
     /// Composite a visible panel or tile, loading external textures on demand
     /// as in [Self::image_with]. Returns `None` for an empty clip, unsupported
     /// content blend, missing visible texture, visible paint callback or oversized
-    /// tile (including its filter padding). The screen itself can exceed the limit.
+    /// output. Padded inputs are tiled automatically. A single pixel must still
+    /// fit with its entire filter footprint. For output exceeding the texture
+    /// limit use [Self::render_tiles]. The screen itself can exceed the limit.
     /// A layer discarded by the blend mode needs no texture or drawing commands.
     /// For a reusable Miuix outline or transformed UI, see [super::BackdropClip].
     ///
@@ -161,14 +165,19 @@ impl BackdropSample<'_> {
             let mut image = clear();
             paint(&mut image, pipeline.behind, &mut texture)?;
             if let Some(input) = input {
-                let source = self.filtered(&grid, input, plan, mode == SrcOver, &mut texture)?;
-                overlay(
-                    &mut image,
-                    bounds,
-                    &source,
-                    input.0,
-                    pipeline.behind.is_empty(),
-                );
+                self.filter_tiles(&grid, plan, bounds, input, |core, input| {
+                    let source =
+                        self.filtered(&grid, input, plan, mode == SrcOver, &mut texture)?;
+                    overlay(
+                        &mut image,
+                        bounds,
+                        &source,
+                        input.0,
+                        core,
+                        pipeline.behind.is_empty(),
+                    );
+                    Some(())
+                })?;
             }
             image
         };
@@ -201,8 +210,16 @@ impl BackdropSample<'_> {
 
 // Destination and padded input can each extend beyond the other. Copy just
 // the visible part, retaining the behind layer wherever the source is clear.
-fn overlay(dst: &mut ColorImage, bounds: Rect, src: &ColorImage, input: Rect, clear: bool) {
-    let overlap = bounds.intersect(input);
+fn overlay(
+    dst: &mut ColorImage,
+    bounds: Rect,
+    src: &ColorImage,
+    input: Rect,
+    core: Rect,
+    clear: bool,
+) {
+    // Neighboring inputs may overlap. Only the disjoint cores paint.
+    let overlap = core.intersect(input);
     if !overlap.is_positive() {
         return;
     }

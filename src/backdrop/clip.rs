@@ -104,7 +104,6 @@ impl BackdropClip {
             // Tessellate exactly as egui does, in viewport points, so zoom
             // cannot select a different font atlas or snap in the wrong grid.
             let density = sample.pixels_per_point;
-            let view = sample.screen_rect;
             let sample = BackdropSample {
                 to_consumer: consumer * sample.to_consumer,
                 source_rect: consumer * sample.source_rect,
@@ -112,13 +111,13 @@ impl BackdropClip {
                 ..sample
             };
             let mut region = sample.render_layers(&pipeline, consumer, plan, texture)?;
-            let origin = ((region.rect.min - view.min) * density).round();
+            let origin = (region.rect.min.to_vec2() * density).round();
             let key = Key {
                 shape: self.shape,
                 rtl: crate::controls::reading_rtl(ui),
                 points: rect.size(),
                 density: density * consumer.scaling,
-                offset: (sample.rect.min - view.min) * density - origin,
+                offset: sample.rect.min.to_vec2() * density - origin,
                 size: region.image.size,
             };
             self.apply(key, &mut region.image);

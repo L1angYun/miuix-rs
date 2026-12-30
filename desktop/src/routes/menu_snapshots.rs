@@ -181,6 +181,58 @@ pub(crate) fn capture(folder: &Path) -> Result<()> {
 }
 
 #[test]
+fn preferences_end_collapses_the_route_title_and_home_expands_it_again() -> Result<()> {
+    use egui::Key;
+    use miuix::GlassTopAppBar;
+
+    let title = |sample: &Sample| -> Result<Pos2> {
+        let pos = sample.label("Preferences")?;
+        assert_eq!(
+            super::snapshots::targets(&sample.output, &sample.labels, "Preferences").count(),
+            1,
+            "both title layers remained visible at {:.3}s",
+            sample.time
+        );
+        Ok(pos)
+    };
+    let mut sample = Sample::new(Context::default(), false)?;
+    sample.frame(0.65, vec![]);
+    sample.label("Window Cascading Menu")?;
+    let compact = title(&sample)?;
+    let row = GlassTopAppBar::MIN_TOP_INSET + GlassTopAppBar::BUTTON_SIZE;
+    assert!(
+        compact.y < row,
+        "large title over the menu rows at {compact:?}"
+    );
+
+    // The one-shot menu request and the user's End key must reach the
+    // same position. Home restores both the first row and the large title.
+    for key in [Key::Home, Key::End] {
+        let events = [true, false].map(|pressed| Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        sample.frame(0.03, events.into());
+        // The first layout after the jump flips compact visibility. Its
+        // next frame establishes the spring origin before time can elapse.
+        sample.frame(0.04, vec![]);
+        sample.frame(0.04, vec![]);
+        sample.frame(0.65, vec![]);
+        let title = title(&sample)?;
+        if key == Key::Home {
+            assert!(title.y > row && title.y < sample.label("SwitchPreference")?.y);
+        } else {
+            sample.label("Window Cascading Menu")?;
+            assert!((title.y - compact.y).abs() < 1.);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn preferences_scroll_exposes_both_hosts_and_both_menu_triggers() -> Result<()> {
     for (host, window) in [("Overlay", false), ("Window", true)] {
         for kind in ["Icon", "Cascading"] {

@@ -22,7 +22,7 @@ def measure(binary, file, scene, frames):
     if result.returncode:
         detail = result.stderr.decode("utf-8", errors="replace")[-512:]
         raise RuntimeError(f"{file.name} exited with {result.returncode}. {detail}")
-    return benchmark.summarize(file, frames, compare=False)
+    return benchmark.summarize(file, frames, compare=False, scene=scene)
 
 
 def pool(runs):
@@ -71,8 +71,11 @@ def compare_scene(folder, binaries, name, index, rounds, frames):
             if scene.setdefault("environment", env) != env:
                 raise ValueError(f"Different measurement environment in {file.name}")
             samples[key].append((file, report))
-            scene["runs"].append({"build": key, "round": turn, "csv": file.name,
-                                  "sha256": digest(file)})
+            run = {"build": key, "round": turn, "csv": file.name, "sha256": digest(file)}
+            if "by_input" in report:
+                # Keep per-action distributions tied to the sampled run.
+                run["by_input"] = report["by_input"]
+            scene["runs"].append(run)
     for key in builds:
         scene[key] = pool(samples[key])
         frame, ui = scene[key]["frame_ms"], scene[key]["ui_ms"]
@@ -89,14 +92,13 @@ def main(argv=None):
     parser.add_argument("old", type=Path)
     parser.add_argument("new", type=Path)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--scenes", choices=benchmark.SCENES, nargs="+", default=list(benchmark.SCENES))
+    benchmark.add_scenes(parser)
     parser.add_argument("--rounds", type=int, default=4)
     parser.add_argument("--frames", type=int, default=240)
     args = parser.parse_args(argv)
     if args.rounds < 1:
         parser.error("--rounds must be positive")
-    if not 1 <= args.frames <= 3600:
-        parser.error("--frames must be in 1..3600")
+    benchmark.check_frames(parser, args)
 
     binaries = {"old": args.old.resolve(strict=True), "new": args.new.resolve(strict=True)}
     checksums = {key: digest(path) for key, path in binaries.items()}

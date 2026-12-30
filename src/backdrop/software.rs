@@ -50,13 +50,19 @@ impl BackdropSample<'_> {
         mut texture: impl FnMut(TextureId) -> Option<&'a ColorImage>,
         filter: impl FnOnce(&mut ColorImage, Pos2),
     ) -> Option<ColorImage> {
-        let grid = PixelGrid::new(self, 1.)?;
+        // A standalone screen image maps the exact screen_rect to UV 0..1.
+        // Unlike a region drawn back into the viewport, it has its own origin.
+        let density = self.pixels_per_point;
+        let view = self.screen_rect;
+        let screen = Rect::from_min_size(Pos2::ZERO, (view.size() * density).round());
+        let pixels = TSTransform::new(-view.min.to_vec2() * density, density);
+        let grid = PixelGrid::on_grid(self, 1., pixels, screen)?;
         let size = grid.screen.size();
         if size.max_elem() > grid.limit {
             return None;
         }
-        let (bounds, _) = self.filter_bounds(&grid, grid.surface, self.effects.plan())?;
-        let mut region = self.capture_region(&grid, bounds, &mut texture)?;
+        let (bounds, offset) = self.filter_bounds(&grid, grid.surface, self.effects.plan())?;
+        let mut region = self.capture_region(&grid, bounds, offset, &mut texture)?;
         filter(&mut region, bounds.min);
         if bounds == grid.screen {
             return Some(region);
@@ -121,11 +127,12 @@ impl BackdropSample<'_> {
         source_over: bool,
         texture: &mut impl FnMut(TextureId) -> Option<&'a ColorImage>,
     ) -> Option<ColorImage> {
-        let mut region = self.capture_region(grid, bounds, texture)?;
+        let mut region = self.capture_region(grid, bounds, offset, texture)?;
         plan.apply_tile(
             &mut region,
             grid.effect_density,
-            grid.surface.translate(-bounds.min.to_vec2()),
+            grid.surface,
+            bounds.min.to_vec2(),
             offset,
             source_over,
         );
@@ -136,6 +143,7 @@ impl BackdropSample<'_> {
         &self,
         grid: &PixelGrid,
         bounds: Rect,
+        offset: Vec2,
         texture: &mut impl FnMut(TextureId) -> Option<&'a ColorImage>,
     ) -> Option<ColorImage> {
         if bounds.size().max_elem() > grid.limit {
@@ -144,43 +152,55 @@ impl BackdropSample<'_> {
         let extent = bounds.size();
         let mut region =
             ColorImage::filled([extent.x as usize, extent.y as usize], Color32::TRANSPARENT);
-        self.draw_into(&mut region, grid.local(bounds), texture)?;
+        self.draw_into(&mut region, grid.raster(bounds, offset), texture)?;
         Some(region)
     }
 
     pub(super) fn draw_into<'a>(
         &self,
         region: &mut ColorImage,
-        to_crop: TSTransform,
+        raster: Raster,
         texture: &mut impl FnMut(TextureId) -> Option<&'a ColorImage>,
     ) -> Option<()> {
         let extent = vec2(region.width() as f32, region.height() as f32);
         let atlas = self.ctx.fonts(|f| f.texture_atlas());
-        let bounds = Rect::from_min_size(Pos2::ZERO, extent);
-        for command in self.primitives_in(Some(to_crop.inverse() * bounds)) {
-            let mapped = to_crop * command.clip_rect;
+        let bounds = Rect::from_min_size(raster.offset.to_pos2(), extent);
+        let transform = raster.transform;
+        for command in self.primitives_in(Some(transform.inverse() * bounds)) {
+            let mapped = transform * command.clip_rect;
             let clip = Rect::from_min_max(mapped.min.round(), mapped.max.round()).intersect(bounds);
             if !clip.is_positive() {
                 continue;
             }
             let mesh = match command.primitive {
-                Primitive::Callback(cb) if !(to_crop * cb.rect).intersect(clip).is_positive() => {
+                Primitive::Callback(cb) if !(transform * cb.rect).intersect(clip).is_positive() => {
                     continue;
                 }
                 Primitive::Callback(_) => return None,
                 Primitive::Mesh(mesh) => mesh,
             };
-            if !(to_crop * mesh.calc_bounds()).intersect(clip).is_positive() {
+            if !(transform * mesh.calc_bounds())
+                .intersect(clip)
+                .is_positive()
+            {
                 continue;
             }
             if mesh.texture_id == TextureId::default() {
-                draw(region, &mesh, clip, to_crop, atlas.lock().image())?;
+                draw(region, &mesh, clip, raster, atlas.lock().image())?;
             } else {
-                draw(region, &mesh, clip, to_crop, texture(mesh.texture_id)?)?;
+                draw(region, &mesh, clip, raster, texture(mesh.texture_id)?)?;
             }
         }
         Some(())
     }
+}
+
+// All tiles evaluate edge functions and barycentric weights in the same
+// input frame. The offset locates this buffer within that frame.
+#[derive(Clone, Copy)]
+pub(super) struct Raster {
+    transform: TSTransform,
+    offset: Vec2,
 }
 
 pub(super) struct PixelGrid {
@@ -196,20 +216,29 @@ pub(super) struct PixelGrid {
 
 impl PixelGrid {
     pub fn new(sample: &BackdropSample<'_>, layer_scale: f32) -> Option<Self> {
+        // egui rounds each viewport and scissor endpoint in target pixels.
+        // Subtracting a fractional screen origin before rounding shifts the crop.
+        let pixels = TSTransform::from_scaling(sample.pixels_per_point);
+        Self::on_grid(sample, layer_scale, pixels, pixels * sample.screen_rect)
+    }
+
+    fn on_grid(
+        sample: &BackdropSample<'_>,
+        layer_scale: f32,
+        to_pixels: TSTransform,
+        screen: Rect,
+    ) -> Option<Self> {
         let density = sample.pixels_per_point;
         let effect_density = density * layer_scale;
-        let view = sample.screen_rect;
         if !effect_density.is_finite()
             || effect_density <= 0.
-            || !valid_area(view)
+            || !valid_area(sample.screen_rect)
             || !valid_area(sample.rect)
             || !valid_area(sample.source_rect)
             || !valid_transform(sample.to_consumer)
         {
             return None;
         }
-        let screen = Rect::from_min_size(Pos2::ZERO, (view.size() * density).round());
-        let to_pixels = TSTransform::new(-view.min.to_vec2() * density, density);
         let surface = to_pixels * sample.rect;
         let input = (to_pixels * sample.source_rect).intersect(screen);
         if !valid_area(screen) || !valid_area(surface) || !input.intersect(surface).is_positive() {
@@ -226,8 +255,20 @@ impl PixelGrid {
         })
     }
 
-    pub fn local(&self, bounds: Rect) -> TSTransform {
-        TSTransform::from_translation(-bounds.min.to_vec2()) * self.to_pixels
+    pub fn local(&self, bounds: Rect) -> Raster {
+        // Unfiltered overlays use the visible panel without a filter halo.
+        let origin = self.surface.intersect(self.screen).min.round();
+        self.raster(bounds, bounds.min - origin)
+    }
+
+    fn raster(&self, bounds: Rect, offset: Vec2) -> Raster {
+        // Filtered inputs already carry the offset from the complete padded
+        // recording. A single full input keeps its original local transform.
+        let origin = bounds.min - offset;
+        Raster {
+            transform: TSTransform::from_translation(-origin.to_vec2()) * self.to_pixels,
+            offset,
+        }
     }
 }
 
@@ -235,7 +276,7 @@ fn draw(
     target: &mut ColorImage,
     mesh: &Mesh,
     clip: Rect,
-    transform: TSTransform,
+    raster: Raster,
     image: &ColorImage,
 ) -> Option<()> {
     if !mesh.is_valid() || !valid_image(image) {
@@ -244,10 +285,10 @@ fn draw(
     for indices in mesh.triangles() {
         let vertices = indices.map(|index| {
             let mut vertex = mesh.vertices[index as usize];
-            vertex.pos = transform * vertex.pos;
+            vertex.pos = raster.transform * vertex.pos;
             vertex
         });
-        triangle(target, clip, vertices, image);
+        triangle_at(target, clip, vertices, image, raster.offset, |_| true);
     }
     Some(())
 }
@@ -260,7 +301,24 @@ fn edge(a: Pos2, b: Pos2, p: Pos2) -> f32 {
 
 // Consistent winding and the top-left rule ensure adjacent triangles shade
 // shared pixels exactly once, including translucent panels and text quads.
-fn triangle(target: &mut ColorImage, clip: Rect, mut vertices: [Vertex; 3], image: &ColorImage) {
+pub(super) fn triangle(
+    target: &mut ColorImage,
+    clip: Rect,
+    vertices: [Vertex; 3],
+    image: &ColorImage,
+    visible: impl Fn(Pos2) -> bool,
+) {
+    triangle_at(target, clip, vertices, image, Vec2::ZERO, visible);
+}
+
+fn triangle_at(
+    target: &mut ColorImage,
+    clip: Rect,
+    mut vertices: [Vertex; 3],
+    image: &ColorImage,
+    offset: Vec2,
+    visible: impl Fn(Pos2) -> bool,
+) {
     let area = edge(vertices[0].pos, vertices[1].pos, vertices[2].pos);
     if !area.is_finite() || area == 0. {
         return;
@@ -279,12 +337,17 @@ fn triangle(target: &mut ColorImage, clip: Rect, mut vertices: [Vertex; 3], imag
     let constant = a.uv == b.uv && b.uv == c.uv;
     let texel = constant.then(|| bilinear(image, a.uv));
 
-    let pixel = |v: f32| (v - 0.5).ceil() as usize;
-    for y in pixel(bounds.min.y)..pixel(bounds.max.y) {
-        for x in pixel(bounds.min.x)..pixel(bounds.max.x) {
-            let p = pos2(x as f32 + 0.5, y as f32 + 0.5);
+    // Shift the loop indices only. Translating f32 vertices separately
+    // per tile can change an edge from exactly zero to positive.
+    let first = pos2(0.5, 0.5) + offset;
+    let lo = (bounds.min - first).ceil();
+    let hi = (bounds.max - first).ceil();
+    let columns = lo.x as usize..(hi.x as usize).min(target.width());
+    for y in lo.y as usize..(hi.y as usize).min(target.height()) {
+        for x in columns.clone() {
+            let p = first + vec2(x as f32, y as f32);
             let coords = edges.map(|(from, to)| edge(from, to, p));
-            if (0..3).any(|i| coords[i] < 0. || (coords[i] == 0. && !inclusive[i])) {
+            if (0..3).any(|i| coords[i] < 0. || (coords[i] == 0. && !inclusive[i])) || !visible(p) {
                 continue;
             }
             let [u, v, w] = coords.map(|value| value / area.abs());
@@ -322,4 +385,88 @@ pub(super) fn bilinear_at(image: &ColorImage, center: Vec2) -> Color32 {
         image[(x, iy)].lerp_to_gamma(image[(next, iy)], p.x.fract())
     };
     row(y).lerp_to_gamma(row((y + 1).min(image.height() - 1)), p.y.fract())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backdrop::{
+        BackdropEffects, BackdropPipeline, BackdropTransform, BlurBlendMode, LayerBackdrop,
+    };
+    use egui::{Context, Id, RawInput, Ui, UiBuilder};
+
+    #[test]
+    fn rotated_mesh_keeps_the_full_input_edge_rule_across_tiles() {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::splat(256.));
+        let input = RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let _ = Context::default().run(input, |ctx| {
+            let mut ui = Ui::new(
+                ctx.clone(),
+                Id::new("root"),
+                UiBuilder::new().max_rect(screen),
+            );
+            let page = LayerBackdrop::new(Id::new("page")).background(Color32::WHITE);
+            page.record(&mut ui, screen, |ui| {
+                ui.painter()
+                    .rect_filled(screen.with_min_x(92.), 0, Color32::BLUE);
+            });
+            let effects = BackdropEffects::new();
+            let panel = Rect::from_min_size(pos2(24.1, 16.1), vec2(201., 16.));
+            let quad = BackdropTransform::new(Vec2::splat(1.), 45.)
+                .unwrap()
+                .render(&ui, &page, panel, &effects, |_| None)
+                .unwrap();
+            let id = TextureId::User(7);
+            let texture = |key: TextureId| (key == id).then_some(&quad.image);
+            let source = LayerBackdrop::new(Id::new("quad"));
+            source.record(&mut ui, screen, |ui| {
+                ui.painter().add(quad.mesh(id));
+            });
+            let limit = ctx.input(|i| i.max_texture_side);
+            // On the full screen, pixels (64,56)..(71,63) lie exactly on an
+            // excluded edge. A panel starting at x=64 has its own input origin.
+            for (rect, x, expected) in [
+                (screen, 64, Color32::TRANSPARENT),
+                (screen.with_min_x(64.), 0, Color32::WHITE),
+            ] {
+                source
+                    .sample(&ui, rect, &effects, |sample| {
+                        for pipeline in [
+                            BackdropPipeline::default(),
+                            BackdropPipeline {
+                                content: sample.shapes,
+                                content_blend: BlurBlendMode::Src,
+                                ..Default::default()
+                            },
+                        ] {
+                            let full = sample.render_region(&pipeline, texture)?;
+                            for i in 0..8 {
+                                assert_eq!(full.image[(x + i, 56 + i)], expected);
+                            }
+                            assert_eq!(full.image[(x, 57)], Color32::WHITE);
+                            ctx.input_mut(|i| i.max_texture_side = 64);
+                            let mut count = 0;
+                            let result = sample.render_tiles(&pipeline, texture, |tile| {
+                                let at = tile.rect.min - full.rect.min;
+                                for y in 0..tile.image.height() {
+                                    for x in 0..tile.image.width() {
+                                        let p = (at.x as usize + x, at.y as usize + y);
+                                        assert_eq!(tile.image[(x, y)], full.image[p], "at {p:?}");
+                                    }
+                                }
+                                count += 1;
+                            });
+                            ctx.input_mut(|i| i.max_texture_side = limit);
+                            result?;
+                            assert_eq!(count, (full.image.width() / 64) * 4);
+                        }
+                        Some(())
+                    })
+                    .unwrap();
+            }
+        });
+    }
 }

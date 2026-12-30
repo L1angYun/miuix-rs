@@ -17,6 +17,13 @@ type Failure = Box<dyn FnOnce(&str) + Send>;
 // window reusing the owner label must not receive the retired owner's waker.
 struct Installed(Weak<OnceLock<NativeWake>>);
 
+#[derive(Clone, Copy, Default)]
+struct PendingZoom(f32);
+
+pub(super) fn contact_active(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.pointer.any_down() || i.any_touches())
+}
+
 /// One additional egui window in a Tauri application.
 ///
 /// Uses the application's existing Wry loop. The application keeps its windows,
@@ -81,6 +88,56 @@ impl NativeWindow {
     pub fn configure(mut self, configure: impl FnOnce(&egui::Context) + 'static) -> Self {
         self.setup = Some(Box::new(configure));
         self
+    }
+
+    /// Request a UI scale for the next native input batch, after any held
+    /// buttons and touches are released. The last finite positive request wins.
+    /// Use this in configure or the draw callback instead of mixing it with
+    /// egui's set_zoom_factor, which commits after input conversion.
+    pub fn request_zoom(ctx: &egui::Context, zoom: f32) {
+        if !zoom.is_finite() || zoom <= 0. {
+            return;
+        }
+        let changed = ctx.memory_mut(|m| {
+            if m.options.zoom_factor == zoom {
+                m.data.remove::<PendingZoom>(egui::Id::NULL);
+                return false;
+            }
+            if m.data
+                .get_temp::<PendingZoom>(egui::Id::NULL)
+                .is_some_and(|z| z.0 == zoom)
+            {
+                return false;
+            }
+            m.data.insert_temp(egui::Id::NULL, PendingZoom(zoom));
+            true
+        });
+        if changed {
+            ctx.request_repaint();
+        }
+    }
+
+    // Resolve once before take_zoomed, including when IME splits a frame.
+    pub(crate) fn zoom_for_input(ctx: &egui::Context) -> (f32, bool) {
+        let (current, pending) = ctx.memory(|m| {
+            (
+                m.options.zoom_factor,
+                m.data.get_temp::<PendingZoom>(egui::Id::NULL),
+            )
+        });
+        if pending.is_none() {
+            return (current, false);
+        }
+        if contact_active(ctx) {
+            return (current, true);
+        }
+        let zoom = ctx.memory_mut(|m| {
+            if let Some(next) = m.data.remove_temp::<PendingZoom>(egui::Id::NULL) {
+                m.options.zoom_factor = next.0;
+            }
+            m.options.zoom_factor
+        });
+        (zoom, false)
     }
 
     /// Receive a runtime rendering error on the main thread. The additional
@@ -239,6 +296,46 @@ pub(super) struct Attached {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn zoom_requested_during_an_ime_commit_waits_for_the_whole_input_batch() {
+        use egui::{Event, ImeEvent, TouchDeviceId, TouchId, TouchPhase, pos2};
+        let ctx = egui::Context::default();
+        let mut input = crate::Input::default();
+        NativeWindow::request_zoom(&ctx, 2.);
+        let (zoom, _) = NativeWindow::zoom_for_input(&ctx);
+        let px = pos2(300., 420.);
+        input.touch(TouchDeviceId(1), TouchId(2), TouchPhase::Start, px, None);
+        let mut raw = input.take_zoomed(&ctx, [960, 1440], 1., 0., zoom);
+        let commit = Event::Ime(ImeEvent::Commit("字".into()));
+        raw.events.insert(0, commit.clone());
+        let mut calls = 0;
+        let out = super::super::ime::dispatch(raw, |part| {
+            calls += 1;
+            if calls == 1 {
+                assert_eq!(part.events.as_slice(), std::slice::from_ref(&commit));
+            } else {
+                let [
+                    Event::Touch { pos, .. },
+                    Event::PointerMoved(cursor),
+                    Event::PointerButton { pos: press, .. },
+                ] = part.events.as_slice()
+                else {
+                    panic!("unexpected post-commit batch");
+                };
+                assert_eq!((*pos * 2., *cursor * 2., *press * 2.), (px, px, px));
+            }
+            Ok(run(&ctx, part, |ctx| {
+                assert_eq!(ctx.pixels_per_point(), 2.);
+                if calls == 1 {
+                    NativeWindow::request_zoom(ctx, 1.);
+                }
+            }))
+        })
+        .unwrap();
+        assert_eq!((calls, out.pixels_per_point), (2, 2.));
+    }
 
     #[test]
     fn pending_zoom_uses_current_client_on_first_layout_and_monitor_changes() {

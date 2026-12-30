@@ -193,6 +193,9 @@ pub fn run(
 
 struct PendingFrame {
     output: (egui::FullOutput, bool),
+    // The minimum interval starts at acquisition failure, not when a
+    // worker's absolute deadline reaches the event thread.
+    earliest_retry: Instant,
     retry_at: Instant,
     after_present: Option<Instant>,
     stale: bool,
@@ -240,23 +243,38 @@ impl PendingFrame {
 struct Repaint {
     next: Option<Instant>,
     pending: Option<PendingFrame>,
-    retry_delay: Duration,
+    retry_count: u32,
 }
 
 impl Repaint {
     const RETRY: Duration = Duration::from_millis(33);
+    const FAST_RETRIES: u32 = 3;
     // Bound the wait for recovery even when there is no new OS event.
     const MAX_RETRY: Duration = Duration::from_secs(1);
 
-    // New activity can shorten an extended backoff to the normal retry
-    // interval. Never push an earlier retry or a window check into the future.
-    fn activity(&mut self, now: Instant) {
+    // Never postpone an earlier retry or window check, or wake a suspended view.
+    fn advance_retry(&mut self, at: Instant) {
         if let Some(frame) = &mut self.pending {
-            if self.retry_delay > Self::RETRY {
-                frame.retry_at = frame.retry_at.min(now + Self::RETRY);
-                self.next = self.next.map(|next| next.min(frame.retry_at));
-            }
-            self.retry_delay = Duration::ZERO;
+            frame.retry_at = frame.retry_at.min(at.max(frame.earliest_retry));
+            self.next = self.next.map(|next| next.min(frame.retry_at));
+        }
+    }
+
+    fn activity(&mut self, now: Instant) {
+        if self.pending.is_some() {
+            self.advance_retry(now + Self::RETRY);
+            self.retry_count = 0;
+        }
+    }
+
+    // A future timer may fall inside a long backoff. Try the saved frame
+    // then, without resetting the failure count. Once overdue, the same
+    // timer must not keep pulling every subsequent retry forward.
+    fn honor_timer(&mut self, now: Instant) {
+        if let Some(at) = self.pending.as_ref().and_then(|frame| frame.after_present)
+            && at > now
+        {
+            self.advance_retry(at);
         }
     }
 
@@ -303,22 +321,27 @@ impl Repaint {
         output: (egui::FullOutput, bool),
         after_present: Option<Instant>,
     ) {
-        // Lost or outdated surfaces can fail both acquisitions immediately.
-        // Back off only on an otherwise idle last frame. An animation timer
-        // or queued input still gets the normal retry interval.
-        self.retry_delay = if after_present.is_none() {
-            (self.retry_delay * 2).clamp(Self::RETRY, Self::MAX_RETRY)
+        // A saved animation deadline or queued input stays on the same frame
+        // throughout recovery. Give it a few fast retries, but don't treat
+        // that unchanged deadline as new activity forever.
+        self.retry_count = self.retry_count.saturating_add(1);
+        let fast = if after_present.is_some() {
+            Self::FAST_RETRIES
         } else {
-            Self::RETRY
+            1
         };
-        let retry_at = now + self.retry_delay;
+        let exponent = self.retry_count.saturating_sub(fast);
+        let delay = (Self::RETRY * 2u32.saturating_pow(exponent)).min(Self::MAX_RETRY);
+        let retry_at = now + delay;
         self.pending = Some(PendingFrame {
             output,
+            earliest_retry: now + Self::RETRY,
             retry_at,
             after_present,
             stale: false,
         });
         self.next = Some(retry_at);
+        self.honor_timer(now);
     }
 
     fn invalidate_layout(&mut self) {
@@ -619,15 +642,16 @@ impl View {
 
     fn output(&mut self, probe: bool) -> Result<(egui::FullOutput, bool)> {
         let _drawing = self.external.as_ref().map(ExternalRepaint::drawing);
-        let zoom = match &self.ui {
+        let (zoom, deferred_zoom) = match &self.ui {
             #[cfg(feature = "demo")]
-            Content::Demo(gallery) => gallery
-                .demo
-                .as_ref()
-                .map_or(1., crate::demo::Demo::density_scale),
-            // The SDK callback owns egui's zoom. Use its committed value for
-            // the client rect and pointer batch, just as egui does for paint.
-            Content::Native(_) => self.ctx.zoom_factor(),
+            Content::Demo(gallery) => (
+                gallery
+                    .demo
+                    .as_ref()
+                    .map_or(1., crate::demo::Demo::density_scale),
+                false,
+            ),
+            Content::Native(_) => NativeWindow::zoom_for_input(&self.ctx),
         };
         let mut raw = self.input.take_zoomed(
             &self.ctx,
@@ -643,8 +667,15 @@ impl View {
         let out = ime::dispatch(raw, |input| self.draw(input, probe))?;
         #[cfg(not(windows))]
         let out = self.draw(raw, probe)?;
-        #[cfg(feature = "demo")]
         let mut out = out;
+        // A release must finish in its original coordinate space. Repaint
+        // once after it, without polling while a contact is held.
+        if deferred_zoom
+            && !native::contact_active(&self.ctx)
+            && let Some(root) = out.viewport_output.get_mut(&egui::ViewportId::ROOT)
+        {
+            root.repaint_delay = Duration::ZERO;
+        }
         let popup = miuix::take_window_popup(&self.ctx);
         #[cfg(feature = "demo")]
         if self.smoke {
@@ -813,7 +844,7 @@ impl View {
                 // Keep the frame and texture delta together. A retry checks
                 // geometry without resending the resize or advancing egui.
                 // Geometry probes retain their fixed cadence.
-                self.repaint.retry_delay = Duration::ZERO;
+                self.repaint.retry_count = 0;
                 self.repaint
                     .timed_out(Instant::now(), (out, requested), after_present);
                 return Ok(());
@@ -827,7 +858,7 @@ impl View {
                 .timed_out(Instant::now(), (out, requested), after_present);
             return Ok(());
         };
-        self.repaint.retry_delay = Duration::ZERO;
+        self.repaint.retry_count = 0;
         if smoke {
             let texture = frame.texture.size();
             let physical = self.ctx.screen_rect().size() * out.pixels_per_point;

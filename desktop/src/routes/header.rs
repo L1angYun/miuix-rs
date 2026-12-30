@@ -102,12 +102,16 @@ impl TitleMotion {
         self.state.record(ui, self.title_at(offset), input);
     }
 
-    fn position_list(&mut self, target: f32) {
+    fn stop_for_jump(&mut self) {
         // ScrollArea cancels its own inertia when applying a target.
         // Cancel our repaired release and pending line motion as well.
         self.corrected_velocity = 0.;
         self.boundary.begin_fling(0.);
         self.wheel.stop_for_jump();
+    }
+
+    fn position_list(&mut self, target: f32) {
+        self.stop_for_jump();
         let title = -self.state.height_offset();
         if title < self.state.travel()
             || (self.state.travel() == 0. && self.state.content_offset() == 0.)
@@ -568,7 +572,7 @@ impl Header {
         ui: &mut Ui,
         route: &str,
         title: &str,
-        content: impl FnOnce(&mut Ui),
+        content: impl FnOnce(&mut Ui) -> Option<egui::Align>,
     ) -> bool {
         let view = ui.available_rect_before_wrap();
         let wide = crate::demo::Demo::is_wide_screen(ui.ctx());
@@ -606,6 +610,7 @@ impl Header {
             if redirect { delta.x + delta.y } else { delta.y }
         };
         let mut pending = 0.;
+        let mut page_edge = None;
         let mut out = ScrollArea::vertical()
             .id_salt(route)
             .vertical_scroll_offset(offset)
@@ -618,7 +623,7 @@ impl Header {
                 // end would append another screenful to a long list.
                 ui.set_min_height(view.height() + travel);
                 ui.add_space(fixed + travel);
-                content(ui);
+                page_edge = content(ui);
                 // Nested widgets have already seen this event. ScrollArea
                 // consumes the remaining wheel delta after this closure.
                 pending = vertical_delta(ui);
@@ -634,7 +639,21 @@ impl Header {
         };
         out.inner = wheel != 0.;
         let area = out.id.with("area");
-        let offset = if out.state.offset.y > (offset - wheel).max(0.)
+        let offset = if let Some(edge) = page_edge {
+            // Home/End reaches the same combined position as scrolling to
+            // the boundary. scroll_to_rect alone moves only the LazyColumn.
+            // egui applies even a zero-duration target on the next pass.
+            let extent = (out.content_size.y - out.inner_rect.height()).max(0.);
+            let target = edge.to_factor() * extent;
+            motion.stop_for_jump();
+            motion.list_only = 0.;
+            motion.state.jump_to(target);
+            out.inner = false;
+            out.state.offset.y = target;
+            out.state.store(ui.ctx(), out.id);
+            ui.ctx().request_repaint();
+            target
+        } else if out.state.offset.y > (offset - wheel).max(0.)
             && out.state.velocity().y == 0.
             && !ui.ctx().is_being_dragged(area)
             && ui.ctx().drag_stopped_id() != Some(area)
@@ -658,6 +677,12 @@ impl Header {
             ],
             &[],
         );
+        // Rows already painted in this pass still have their old origin.
+        let offset = if page_edge.is_some() {
+            title_offset
+        } else {
+            offset
+        };
         if !self.enabled || !header_visible(ui, bounds(offset), self.glass, self.blur) {
             return false;
         }

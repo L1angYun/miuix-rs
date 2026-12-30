@@ -26,6 +26,18 @@ SCENES = {
     "docked": ["--bar=docked", "--scroll"],
 }
 
+# Opt-in traces. Keep the default set usable with binaries that predate --trace.
+DEFAULT_SCENES = tuple(SCENES)
+SCENES.update({
+    "licenses-a11y": ["--page=7", "--trace=licenses-a11y"],
+    "icon-clear": ["--page=1", "--trace=icon-clear"],
+})
+TRACE_ACTIONS = ("coast", "wheel_down", "wheel_up", "end", "home", "type", "aim", "press", "clear")
+TRACE_CYCLES = {
+    "licenses-a11y": [1] * 24 + [3] + [0] * 35 + [2] * 24 + [4] + [0] * 35,
+    "icon-clear": [5, 1, 1, 2, 5, 5, 5, 6, 7, 8, 0, 0],
+}
+
 # Rust Duration::MAX.as_nanos() is wider than a u64. Preserve every bit when
 # distinguishing a real, possibly long timer from the absence of a request.
 NO_REPAINT_NS = (1 << 64) * 1_000_000_000 - 1
@@ -95,7 +107,7 @@ def blur_work(rows, compare):
     return result
 
 
-def summarize(file, frames, compare):
+def summarize(file, frames, compare, scene=None):
     lines = file.read_text(encoding="utf-8").splitlines()
     if not lines or not lines[0].endswith(f"compare_blur={str(compare).lower()}"):
         raise ValueError(f"Missing or incompatible measurement header in {file}")
@@ -123,6 +135,21 @@ def summarize(file, frames, compare):
         "end_managed_bytes": rows[-1]["managed_bytes"],
         "allocator": [line[2:] for line in lines if "allocated_bytes=" in line],
     }
+    if scene in TRACE_CYCLES:
+        cycle = TRACE_CYCLES[scene]
+        if (f"# trace={scene}" not in lines or frames % len(cycle)
+                or [r.get("trace_action") for r in rows] != cycle * (frames // len(cycle))):
+            raise ValueError(f"Missing or incomplete {scene} trace in {file}")
+        # Group by the input on that frame. Follow-up animation is timed separately.
+        report["by_input"] = {}
+        for code in sorted(set(cycle)):
+            group = [r for r in rows if r["trace_action"] == code]
+            report["by_input"][TRACE_ACTIONS[code]] = {
+                "frames": len(group),
+                "ui_ms": stats(r["ui_ns"] for r in group),
+                "multi_pass_frames": sum(r["passes"] > 1 for r in group),
+                "upload_pixels": sum(r["upload_pixels"] for r in group),
+            }
     work = blur_work(rows, compare)
     if work is not None:
         report["blur_work"] = work
@@ -162,17 +189,32 @@ def summarize(file, frames, compare):
     return report
 
 
+def add_scenes(parser):
+    cycles = ", ".join(f"{name} ({len(seq)} frames)" for name, seq in TRACE_CYCLES.items())
+    parser.add_argument("--scenes", choices=SCENES, nargs="+", default=list(DEFAULT_SCENES),
+                        help="Opt-in traces require complete cycles and --trace support "
+                             f"in each executable. Cycle lengths are {cycles}.")
+
+
+def check_frames(parser, args):
+    if not 1 <= args.frames <= 3600:
+        parser.error("--frames must be in 1..3600")
+    for scene in args.scenes:
+        cycle = TRACE_CYCLES.get(scene)
+        if cycle and args.frames % len(cycle):
+            parser.error(f"{scene} requires --frames to be a multiple of {len(cycle)}")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("executable", type=Path)
     parser.add_argument("--output", type=Path, default=Path("target/benchmark"))
     parser.add_argument("--frames", type=int, default=120)
-    parser.add_argument("--scenes", choices=SCENES, nargs="+", default=list(SCENES))
+    add_scenes(parser)
     parser.add_argument("--compare-blur", action="store_true",
                         help="render each draw list twice, alternating the full and clipped work regions")
     args = parser.parse_args(argv)
-    if not 1 <= args.frames <= 3600:
-        parser.error("--frames must be in 1..3600")
+    check_frames(parser, args)
     if args.compare_blur and args.frames % 4:
         parser.error("--compare-blur requires a multiple of 4 for balanced ordering")
     binary = args.executable.resolve(strict=True)
@@ -196,7 +238,7 @@ def main(argv=None):
             if result.returncode:
                 raise RuntimeError(f"{name} exited with {result.returncode}. "
                                    + result.stderr.decode("utf-8", errors="replace")[-512:])
-            m = summarize(file, args.frames, args.compare_blur)
+            m = summarize(file, args.frames, args.compare_blur, scene=name)
             data["scenes"][name] = m
             work = m.get("blur_work")
             if args.compare_blur:

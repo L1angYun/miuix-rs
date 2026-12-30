@@ -577,8 +577,9 @@ fn initial_scroll(
     let Some(galley) = measured.filter(|g| g.size().y > height) else {
         return 0.;
     };
+    let scope = crate::list_popup::viewport_key(ui.ctx(), id);
     let mut offset = saved.unwrap_or_else(|| {
-        let scroll_id = ui.make_persistent_id(Id::new(id.with("lines")));
+        let scroll_id = ui.make_persistent_id(Id::new(scope.with("lines")));
         egui::scroll_area::State::load(ui.ctx(), scroll_id).map_or(0., |s| s.offset.y)
     });
     // TextEdit only scrolls on changes made inside its own event loop.
@@ -590,7 +591,10 @@ fn initial_scroll(
             .map_or_else(|| galley.end(), |selection| selection.primary);
         let target = CaretTarget::new(galley, height, cursor);
         let changed = ui.memory_mut(|m| {
-            m.caches.cache::<FramePublisher<Id, CaretTarget>>().get(&id) != Some(&target)
+            m.caches
+                .cache::<FramePublisher<Id, CaretTarget>>()
+                .get(&scope)
+                != Some(&target)
         });
         let follow = composing
             || ui.input(|i| {
@@ -747,6 +751,7 @@ type PasswordSessions = FramePublisher<Id, PasswordSession>;
 fn open_password_session(
     ui: &Ui,
     id: Id,
+    scope: Id,
     external: Option<&TextEditState>,
     value: &str,
 ) -> (TextEditState, Option<PasswordValueKey>) {
@@ -764,7 +769,7 @@ fn open_password_session(
             }
             m.caches
                 .cache::<PasswordSessions>()
-                .get(&id)
+                .get(&scope)
                 .filter(|session| session.value.matches(value))
                 .map(|session| (session.editor.clone(), Some(session.value.clone())))
         })
@@ -907,10 +912,13 @@ impl Widget for GlassTextField<'_> {
             bottom: 0,
         };
         let text_width = (width - left.x - right.x - margin.sum().x).max(EDITOR_MIN);
+        transform::activate_editor(ui.ctx(), id);
+        let scope = crate::list_popup::viewport_key(ui.ctx(), id);
         let public_state = if self.password {
             Some(open_password_session(
                 ui,
                 id,
+                scope,
                 self.state.as_deref(),
                 self.text,
             ))
@@ -1270,7 +1278,7 @@ impl Widget for GlassTextField<'_> {
         .then(|| ui.ctx().graphics_mut(|g| g.entry(layer_id).next_idx()));
         let mut out = if let Some(scroll) = scroll {
             let area = ScrollArea::vertical()
-                .id_salt(id.with("lines"))
+                .id_salt(scope.with("lines"))
                 .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
                 .auto_shrink([false, false])
                 .animated(false)
@@ -1278,6 +1286,9 @@ impl Widget for GlassTextField<'_> {
                 .max_height(height)
                 .vertical_scroll_offset(scroll);
             let scrolled = area.show(&mut child, |ui| transform::show_editor(ui, id, edit));
+            if scope != id {
+                transform::remember_child_scroll(ui.ctx(), scrolled.id);
+            }
             if let Some(y) = self.offset {
                 *y = scrolled.state.offset.y;
             }
@@ -1304,7 +1315,7 @@ impl Widget for GlassTextField<'_> {
                 ui.memory_mut(|m| {
                     m.caches
                         .cache::<FramePublisher<Id, CaretTarget>>()
-                        .set(id, target)
+                        .set(scope, target)
                 });
             } else if out.response.gained_focus() {
                 // Tab focus can arrive during TextEdit::show, after the
@@ -1435,7 +1446,7 @@ impl Widget for GlassTextField<'_> {
                 .filter(|_| !response.changed())
                 .unwrap_or_else(|| PasswordValueKey::new(self.text));
             let session = PasswordSession { editor, value };
-            ui.memory_mut(|m| m.caches.cache::<PasswordSessions>().set(id, session));
+            ui.memory_mut(|m| m.caches.cache::<PasswordSessions>().set(scope, session));
         }
         if let Some(callback) = self.on_layout {
             let galley_pos = out.galley_pos + delta;

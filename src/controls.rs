@@ -254,6 +254,7 @@ impl Widget for Checkbox<'_> {
             &response,
             checked || mixed,
             mixed,
+            self.interactive,
             Mark::Checkbox(self.colors),
         );
         response
@@ -316,6 +317,7 @@ impl Widget for RadioButton {
             &response,
             self.selected,
             false,
+            false,
             Mark::Radio(self.colors),
         );
         response
@@ -341,13 +343,14 @@ fn toggle_hover(hit: &Response) -> bool {
             .input(|i| i.pointer.has_pointer() && !i.any_touches() && !pointer_cancelled(i))
 }
 
-fn paint_check(ui: &Ui, response: &Response, on: bool, mixed: bool, mark: Mark) {
+fn paint_check(ui: &Ui, response: &Response, on: bool, mixed: bool, toggle: bool, mark: Mark) {
     if !ui.is_rect_visible(response.rect) {
         return;
     }
     let id = response.id;
     let center = response.rect.center();
-    let toggle = matches!(mark, Mark::Checkbox(_)) && response.sense.senses_click();
+    // An editable checkbox still needs to finish its sink animation and
+    // clear its press indication when disabled. It no longer senses clicks.
     let size = selection::sink_size(ui, response, toggle);
     let opacity = selection::opacity(ui, id, on);
     let (points, stroke, start, end) = match mark {
@@ -441,6 +444,20 @@ fn checkbox_line(painter: &Painter, mut points: Vec<Pos2>, stroke: Stroke) {
         }
     });
 
+    if let &[a, b, c] = points.as_slice()
+        && (stroke.color.a() < 255 || painter.opacity() < 1.)
+    {
+        // Trimmed points must advance in x and turn upwards. At the first
+        // sample past b, f32 interpolation may send c back by one ulp.
+        // Do not normalize that reversed arm into a full-size miter.
+        if a.x >= b.x || b.x >= c.x || (b - a).dot((c - b).rot90()) >= 0. {
+            points.remove(1);
+        } else {
+            translucent_checkbox(painter, [a, b, c], stroke, feather.min(stroke.width));
+            return;
+        }
+    }
+
     // The entering tick is a single capsule. Two full discs would compound
     // its alpha, and shrinking the line at both ends can erase it entirely.
     if let &[a, b] = points.as_slice()
@@ -491,6 +508,95 @@ fn checkbox_line(painter: &Painter, mut points: Vec<Pos2>, stroke: Stroke) {
         Shape::circle_filled(caps[1], radius, stroke.color),
         Shape::line(points, stroke),
     ]);
+}
+
+// The two round-ended arms meet at b. Their union is star-shaped about
+// that point, so a single fan covers the ink once, including the elbow.
+// Only the outside boundary gets a feather, never the seam between arms.
+fn translucent_checkbox(painter: &Painter, [a, b, c]: [Pos2; 3], stroke: Stroke, feather: f32) {
+    let radius = stroke.width * 0.5;
+    let u = (b - a).normalized();
+    let v = (c - b).normalized();
+    let (left, right) = (u.rot90(), v.rot90());
+    let miter = (left + right) / (1. + left.dot(right));
+    let radii = [radius - 0.5 * feather, radius + 0.5 * feather];
+
+    // The first arm always reaches the inside corner. Just after the trim
+    // crosses b, the second may end before it. Intersect its cap with the
+    // first arm's edge and skip the hidden part of that arc at each radius.
+    let corners = radii.map(|r| {
+        let join = b + miter * r;
+        if r == 0. || (c - join).dot(v) >= 0. {
+            (join, 1.)
+        } else {
+            let h = (1. - (c - b).dot(left) / r).clamp(-1., 1.);
+            let normal = left * h - u * (1. - h * h).sqrt();
+            (c + normal * r, normal.dot(right))
+        }
+    });
+
+    let steps = 2
+        * (2. * (radius * painter.pixels_per_point()).sqrt())
+            .ceil()
+            .clamp(2., 32.) as usize;
+    let rotate = egui::emath::Rot2::from_angle(std::f32::consts::PI / steps as f32);
+    let stride = if feather > 0. { 2 } else { 1 };
+    let count = 1 + 3 * (steps + 1);
+    let mut mesh = egui::Mesh::default();
+    mesh.reserve_vertices(1 + stride * count);
+    mesh.reserve_triangles(if feather > 0. { 3 * count } else { count });
+    mesh.colored_vertex(b, stroke.color);
+    let mut push = |[inner, outer]: [Pos2; 2]| {
+        mesh.colored_vertex(inner, stroke.color);
+        if feather > 0. {
+            mesh.colored_vertex(outer, Color32::TRANSPARENT);
+        }
+    };
+
+    push(corners.map(|(join, _)| join));
+    let mut n = right;
+    for i in 0..=steps {
+        if i == steps {
+            n = -right;
+        }
+        let cosine = n.dot(right).min(1.);
+        if cosine <= corners[0].1.max(corners[1].1) {
+            push(std::array::from_fn(|j| {
+                let (join, limit) = corners[j];
+                if cosine > limit {
+                    join
+                } else {
+                    c + n * radii[j]
+                }
+            }));
+        }
+        n = rotate * n;
+    }
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let n = (right * (1. - t) + left * t).normalized();
+        push(radii.map(|r| b - n * r));
+    }
+    let mut n = -left;
+    for i in 0..=steps {
+        if i == steps {
+            n = left;
+        }
+        push(radii.map(|r| a + n * r));
+        n = rotate * n;
+    }
+
+    let end = mesh.vertices.len() as u32;
+    for i in (1..end).step_by(stride) {
+        let next = i + stride as u32;
+        let j = if next == end { 1 } else { next };
+        mesh.add_triangle(0, i, j);
+        if feather > 0. {
+            mesh.add_triangle(i, i + 1, j + 1);
+            mesh.add_triangle(i, j + 1, j);
+        }
+    }
+    painter.add(Shape::mesh(mesh));
 }
 
 fn rounded_line(painter: &Painter, points: Vec<Pos2>, stroke: Stroke) {
@@ -1495,7 +1601,9 @@ impl Slider<'_> {
         let valid = self.range.start().is_finite()
             && self.range.end().is_finite()
             && self.range.start() != self.range.end();
-        let sense = if valid {
+        // A drag sense retains a previously enabled slider in egui's
+        // directional focus search, even when it cannot edit the value.
+        let sense = if valid && ui.is_enabled() {
             Sense::click_and_drag()
         } else {
             Sense::hover()
@@ -1666,7 +1774,20 @@ pub(crate) fn paint_slider_track(
         Color32::from_black_alpha(drag_alpha),
     );
     let (selected, unselected) = if !enabled {
-        (thumb.gamma_multiply(0.6), thumb.gamma_multiply(0.3))
+        // SliderColors copies the straight thumb color with a new sRGB
+        // alpha byte. Quantize that byte before scaling premultiplied RGB.
+        let alpha = u16::from(thumb.a());
+        let point = |fraction: f32| {
+            if alpha == 0 {
+                return thumb.gamma_multiply(fraction); // Additive Color32.
+            }
+            let scaled = (f32::from(alpha) * fraction).round() as u16;
+            let [r, g, b, a] = thumb
+                .to_array()
+                .map(|c| ((u16::from(c) * scaled + alpha / 2) / alpha) as u8);
+            Color32::from_rgba_premultiplied(r, g, b, a)
+        };
+        (point(0.6), point(0.3))
     } else {
         (colors.key_point_foreground, colors.key_point)
     };
@@ -1875,9 +1996,9 @@ mod tests {
                 [
                     scheme.disabled_secondary,
                     scheme.disabled_primary_slider,
-                    thumb.gamma_multiply(0.6),
-                    thumb.gamma_multiply(0.3),
-                    thumb.gamma_multiply(0.3),
+                    thumb.gamma_multiply_u8(153),
+                    thumb.gamma_multiply_u8(77),
+                    thumb.gamma_multiply_u8(77),
                     thumb,
                 ]
             );

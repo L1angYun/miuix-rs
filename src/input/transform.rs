@@ -110,6 +110,137 @@ struct Mark {
     text: String,
 }
 
+// egui keeps focus and frame counters per viewport but shares its temporary
+// data map. A sibling editor with the same id must not inherit a candidate
+// or clear it (and its horizontal origin) when that window loses focus.
+fn mark_key(ctx: &egui::Context, id: Id) -> Id {
+    crate::list_popup::viewport_key(ctx, id.with("marked-input"))
+}
+
+fn offset_key(ctx: &egui::Context, id: Id) -> Id {
+    crate::list_popup::viewport_key(ctx, id.with("editor-offset"))
+}
+
+// Keep the public id for focus, Response and native TextEdit access. egui
+// stores the cursor, undoer and single-line scroll offset under that id in
+// the shared data map. Swap them only when a sibling viewport uses this id,
+// before either a caller-supplied state or an IME preview replaces it.
+#[derive(Clone, Copy)]
+struct EditorOwner(egui::ViewportId);
+
+#[derive(Clone)]
+struct ParkedEditor(TextEditState);
+
+// IdTypeMap outlives native windows. Keep only the keys we need to release
+// when a child disappears, including scroll areas with parent-dependent ids.
+#[derive(Clone, Default)]
+struct ChildEditors {
+    ids: egui::IdMap<()>,
+    scrolls: egui::IdMap<()>,
+}
+
+#[derive(Clone, Default)]
+struct EditorViewports {
+    installed: bool,
+    children: egui::ViewportIdMap<ChildEditors>,
+}
+
+pub(crate) fn remember_child_scroll(ctx: &egui::Context, scroll: Id) {
+    let viewport = ctx.viewport_id();
+    ctx.data_mut(|data| {
+        data.get_temp_mut_or_default::<EditorViewports>(Id::NULL)
+            .children
+            .entry(viewport)
+            .or_default()
+            .scrolls
+            .insert(scroll, ());
+    });
+}
+
+fn release_closed_editors(ctx: &egui::Context) {
+    // Check once before the root can open immediate children or retry layout.
+    if ctx.viewport_id() != egui::ViewportId::ROOT || ctx.current_pass_index() != 0 {
+        return;
+    }
+    let mut children = ctx.data_mut(|data| {
+        std::mem::take(
+            &mut data
+                .get_temp_mut_or_default::<EditorViewports>(Id::NULL)
+                .children,
+        )
+    });
+    if children.is_empty() {
+        return;
+    }
+    children.retain(|&viewport, editors| {
+        if ctx.input(|i| i.raw.viewports.contains_key(&viewport)) {
+            return true;
+        }
+        ctx.data_mut(|data| {
+            for &id in editors.ids.keys() {
+                if data
+                    .get_temp::<EditorOwner>(id)
+                    .is_some_and(|owner| owner.0 == viewport)
+                {
+                    data.remove::<EditorOwner>(id);
+                    data.remove::<TextEditState>(id);
+                }
+                data.remove::<ParkedEditor>(id.with(viewport));
+                data.remove::<Mark>(id.with("marked-input").with(viewport));
+                data.remove::<f32>(id.with("editor-offset").with(viewport));
+            }
+            for &scroll in editors.scrolls.keys() {
+                data.remove::<egui::scroll_area::State>(scroll);
+            }
+        });
+        false
+    });
+    ctx.data_mut(|data| {
+        data.get_temp_mut_or_default::<EditorViewports>(Id::NULL)
+            .children = children
+    });
+}
+
+pub(crate) fn activate_editor(ctx: &egui::Context, id: Id) {
+    let viewport = ctx.viewport_id();
+    let install = ctx.data_mut(|data| {
+        let install = if viewport != egui::ViewportId::ROOT {
+            let views = data.get_temp_mut_or_default::<EditorViewports>(Id::NULL);
+            views
+                .children
+                .entry(viewport)
+                .or_default()
+                .ids
+                .insert(id, ());
+            !std::mem::replace(&mut views.installed, true)
+        } else {
+            false
+        };
+        let previous = data.get_temp::<EditorOwner>(id).map(|owner| owner.0);
+        if previous == Some(viewport) {
+            return install;
+        }
+        data.insert_temp(id, EditorOwner(viewport));
+        if let Some(previous) = previous
+            && let Some(state) = data.get_persisted::<TextEditState>(id)
+        {
+            data.insert_temp(id.with(previous), ParkedEditor(state));
+        }
+        // A closed window can leave no live owner but a parked sibling.
+        let key = id.with(viewport);
+        if let Some(saved) = data.get_temp::<ParkedEditor>(key) {
+            data.remove::<ParkedEditor>(key);
+            data.insert_persisted(id, saved.0);
+        } else if previous.is_some() {
+            data.remove::<TextEditState>(id);
+        }
+        install
+    });
+    if install {
+        ctx.on_begin_pass("miuix::editor_viewports", Arc::new(release_closed_editors));
+    }
+}
+
 pub(crate) struct Preview {
     pub text: String,
     pub state: TextEditState,
@@ -142,7 +273,7 @@ pub(crate) fn preview_with_mode(
     single_line: bool,
     password: bool,
 ) -> Option<Preview> {
-    let key = id.with("marked-input");
+    let key = mark_key(ui.ctx(), id);
     if !active || !ui.memory(|m| m.has_focus(id)) || !ui.input(|i| i.focused) {
         ui.data_mut(|d| d.remove::<Mark>(key));
         return None;
@@ -277,14 +408,13 @@ fn mutates(event: &Event) -> bool {
 // Egui applies the previous frame's horizontal scroll or alignment offset
 // before handling a pointer press. TextEditState keeps this value private.
 pub(crate) fn remember_offset(ui: &Ui, id: Id, x: f32) {
-    ui.data_mut(|d| *d.get_temp_mut_or_default::<f32>(id.with("editor-offset")) = x);
+    let key = offset_key(ui.ctx(), id);
+    ui.data_mut(|d| *d.get_temp_mut_or_default::<f32>(key) = x);
 }
 
 pub(crate) fn remembered_offset(ui: &Ui, id: Id) -> f32 {
-    ui.data(|d| {
-        d.get_temp::<f32>(id.with("editor-offset"))
-            .unwrap_or_default()
-    })
+    let key = offset_key(ui.ctx(), id);
+    ui.data(|d| d.get_temp::<f32>(key).unwrap_or_default())
 }
 
 /// TextEdit publishes viewport points during layout. A recorded overlay can
@@ -741,7 +871,7 @@ pub(crate) fn filter(
         // before the deferred mark is painted. Bind it to the accepted
         // edits now so a reused editor id cannot inherit a stale candidate.
         if deferred_mark {
-            let key = id.with("marked-input");
+            let key = mark_key(ui.ctx(), id);
             ui.data_mut(|data| {
                 if let Some(mut mark) = data.remove_temp::<Mark>(key) {
                     mark.base = Some((proposal.into_owned(), cursor));

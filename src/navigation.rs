@@ -349,6 +349,17 @@ impl<'a, const V: bool, const F: bool> Navigation<'a, V, F> {
         }
         // A badge can remain visible just beyond its icon.
         if let Some(badge) = self.item(tab.index).badge {
+            // Badge.kt provides the physical right ruler, then placeRelative
+            // mirrors it about the BadgedBox anchor in RTL. A docked icon
+            // centered in an odd remainder has one more pixel on its left.
+            // Apply this as a placement limit only, preserving the item clip.
+            let badge = if !V && !F && crate::controls::reading_rtl(ui) {
+                let mut rulers = badge_bounds;
+                rulers.min.x = bounds.left() - (badge_bounds.right() - bounds.right());
+                badge.within(rulers)
+            } else {
+                badge
+            };
             badge.overlay(
                 ui,
                 bounds,
@@ -383,9 +394,9 @@ impl<'a, const V: bool, const F: bool> Navigation<'a, V, F> {
                     consume_background(ui, id, rect);
                 }
                 ui.new_child(UiBuilder::new().disabled().max_rect(rect))
-                    .interact(rect, id, Sense::click())
+                    .interact(rect, id, Sense::hover())
             } else {
-                ui.interact(rect, id, Sense::click())
+                ui.interact(rect, id, crate::actions::icon_button_sense(ui))
                     .on_hover_cursor(CursorIcon::PointingHand)
             };
             tabs.push(Tab {
@@ -405,7 +416,9 @@ impl<'a, const V: bool, const F: bool> Navigation<'a, V, F> {
         move_focus(ui, &tabs, V);
         for tab in &mut tabs {
             tab.selected = tab.index == active;
-            if !tab.hit.sense.is_focusable() {
+            // Only a concealed destination loses its announcement. A visible
+            // disabled item still exposes its name, role and selection.
+            if !V && !tab.hit.interact_rect.is_positive() {
                 continue;
             }
             tab.hit.widget_info(|| {

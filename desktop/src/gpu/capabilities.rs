@@ -65,11 +65,30 @@ pub(super) fn prepare_backdrop(
     jobs: &mut Vec<egui::ClippedPrimitive>,
 ) -> bool {
     if caps.can_capture(size) {
-        jobs.iter().any(super::blur::is_backdrop)
-    } else {
-        jobs.retain(|job| !super::blur::is_backdrop(job));
-        false
+        use super::blur::Boundary;
+
+        // A clipped filter quad can leave its marker behind. Avoid creating
+        // a full-size scene if no surviving job can sample a capture.
+        let mut markers = false;
+        for job in jobs.iter().filter(|job| super::blur::is_backdrop(job)) {
+            let egui::epaint::Primitive::Callback(cb) = &job.primitive else {
+                return true;
+            };
+            // Navigation groups and search fades also work without a filter quad.
+            if matches!(
+                cb.callback.downcast_ref::<Boundary>(),
+                Some(Boundary::NavEnd(_) | Boundary::FadeEnd(..))
+            ) {
+                return true;
+            }
+            markers = true;
+        }
+        if !markers {
+            return false;
+        }
     }
+    jobs.retain(|job| !super::blur::is_backdrop(job));
+    false
 }
 
 #[cfg(test)]
@@ -103,6 +122,53 @@ mod tests {
             let mut missing = fmt;
             missing.flags.remove(flag);
             assert!(!attachment(missing));
+        }
+    }
+
+    #[test]
+    fn orphan_markers_skip_the_scene_but_callback_composites_keep_it() {
+        use super::super::blur::Boundary;
+        use egui::{ClippedPrimitive, Color32, Mesh, PaintCallback, Rect, epaint::Primitive};
+        use std::sync::Arc;
+
+        let caps = RenderCapabilities {
+            adapter: RenderAdapter::IntegratedGpu,
+            target: RenderTarget::Offscreen,
+            max_texture_side: 4096,
+            filtered_backdrop: true,
+        };
+        let marker = |boundary: Boundary| ClippedPrimitive {
+            clip_rect: Rect::EVERYTHING,
+            primitive: Primitive::Callback(PaintCallback {
+                rect: Rect::EVERYTHING,
+                callback: Arc::new(boundary),
+            }),
+        };
+        let size = [4096, 2160];
+        let ctx = egui::Context::default();
+        let frame = ctx.run(Default::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            crate::gpu::dialog_backdrop(&painter, Color32::BLACK);
+            painter.rect_filled(ctx.screen_rect(), 0., Color32::BLACK);
+        });
+        let mut jobs = ctx.tessellate(frame.shapes, frame.pixels_per_point);
+        assert!(jobs.iter().any(super::super::blur::is_backdrop));
+        assert!(!prepare_backdrop(caps, size, &mut jobs));
+        assert_eq!(jobs.len(), 1);
+        assert!(matches!(&jobs[0].primitive, Primitive::Mesh(_)));
+        for (start, end) in [
+            (
+                Boundary::NavStart,
+                Boundary::NavEnd(Arc::new(Mesh::default())),
+            ),
+            (
+                Boundary::FadeStart(Color32::WHITE, 0.5),
+                Boundary::FadeEnd(Color32::BLACK, 0.5),
+            ),
+        ] {
+            let mut group = vec![marker(start), jobs[0].clone(), marker(end)];
+            assert!(prepare_backdrop(caps, size, &mut group));
+            assert_eq!(group.len(), 3);
         }
     }
 

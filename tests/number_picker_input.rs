@@ -192,6 +192,76 @@ impl Host {
 }
 
 #[test]
+fn mouse_click_uses_the_nearest_painted_label_in_a_fractional_container() {
+    use miuix::typography::{FontWeight, set_platform_metrics};
+
+    let density = 1.75;
+    let names = ["Mon", "Tue", "Wed", "Thu", "Fri"];
+    // The two fractional origins round in opposite directions. The last
+    // case keeps the same pointer and opts out of device-pixel placement.
+    for (platform, top, pointer_px, expected) in [
+        (true, 130.5, 449., 4),
+        (true, 129.5, 374., 2),
+        (false, 129.5, 374., 3),
+    ] {
+        let ctx = Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let stack = fonts.families[&egui::FontFamily::Proportional].clone();
+        fonts.families.insert(FontWeight::Normal.family(), stack);
+        ctx.set_fonts(fonts);
+        set_platform_metrics(&ctx, platform);
+        let mut value = 3;
+        let mut frame = |events| {
+            let mut input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(240., 400.))),
+                events,
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&input.viewport_id)
+                .unwrap()
+                .native_pixels_per_point = Some(density);
+            let mut changed = false;
+            let out = ctx.run(input, |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    ui.add_space(top);
+                    let response = ui.add(NumberPicker::new(&mut value, 1..=5).labels(&names));
+                    assert_eq!(response.rect.top(), top);
+                    changed |= response.changed();
+                });
+            });
+            (out, changed)
+        };
+        let pos = egui::pos2(120., pointer_px / density);
+        let (idle, _) = frame(vec![]);
+        let nearest = idle
+            .shapes
+            .iter()
+            .filter_map(|item| {
+                let Shape::Text(t) = &item.shape else {
+                    return None;
+                };
+                let y = t.pos.y + t.galley.rect.center().y;
+                Some(((y - pos.y).abs(), t.galley.text()))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .unwrap()
+            .1;
+        assert_eq!(nearest, names[(expected - 1) as usize]);
+        let button = |pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let (_, changed) = frame(vec![Event::PointerMoved(pos), button(true), button(false)]);
+        assert_eq!(value, expected);
+        assert_eq!(changed, expected != 3);
+    }
+}
+
+#[test]
 fn drag_reports_each_crossed_row_while_the_finger_is_down() {
     let mut host = Host::new(5, 20);
     host.take_hold();

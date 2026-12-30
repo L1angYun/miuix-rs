@@ -1069,6 +1069,61 @@ mod tests {
     }
 
     #[test]
+    fn native_zoom_matches_the_first_pointer_wheel_and_touch_batch() {
+        use crate::NativeWindow;
+        let ctx = egui::Context::default();
+        let mut input = Input::default();
+        let size = [960, 1440];
+        let _ = ctx.run(input.take(size, 1., 0.), |ctx| {
+            NativeWindow::request_zoom(ctx, 2.);
+            assert_eq!(ctx.zoom_factor(), 1.);
+        });
+        let native = 1.5;
+        let px = pos2(300., 420.);
+        input.cursor_moved(px, native);
+        input.wheel(
+            MouseScrollDelta::PixelDelta(PhysicalPosition::new(0., 12.)),
+            native,
+        );
+        input.wheel(MouseScrollDelta::LineDelta(0., 2.), native);
+        let ime = Event::Ime(egui::ImeEvent::Commit("字".into()));
+        input.raw.events.push(ime.clone());
+        let touch = |input: &mut Input, phase| {
+            input.touch(TouchDeviceId(1), TouchId(2), phase, px / native, None)
+        };
+        assert!(touch(&mut input, TouchPhase::Start));
+        let (zoom, deferred) = NativeWindow::zoom_for_input(&ctx);
+        assert!(!deferred);
+        let raw = input.take_zoomed(&ctx, size, native, 0.01, zoom);
+        let _ = ctx.run(raw, |ctx| {
+            let ppp = ctx.pixels_per_point();
+            assert_eq!(ppp, 3.);
+            let pos = px / ppp;
+            assert_eq!(ctx.pointer_hover_pos(), Some(pos));
+            ctx.input(|i| {
+                let events = &i.raw.events;
+                assert_eq!(events.len(), 7);
+                assert_eq!(events[0], Event::PointerMoved(pos));
+                assert!(matches!(events[1], Event::MouseWheel { unit: MouseWheelUnit::Point, delta, .. } if delta.y * ppp == 12.));
+                assert!(matches!(events[2], Event::MouseWheel { unit: MouseWheelUnit::Line, delta, .. } if delta.y == 2.));
+                assert_eq!(events[3], ime);
+                assert!(matches!(events[4], Event::Touch { pos: p, .. } if p == pos));
+                assert_eq!(events[5], Event::PointerMoved(pos));
+                assert!(matches!(events[6], Event::PointerButton { pos: p, pressed: true, .. } if p == pos));
+            });
+        });
+        NativeWindow::request_zoom(&ctx, 1.);
+        NativeWindow::request_zoom(&ctx, f32::NAN);
+        assert!(touch(&mut input, TouchPhase::End));
+        let (zoom, deferred) = NativeWindow::zoom_for_input(&ctx);
+        assert_eq!((zoom, deferred), (2., true));
+        let release = input.take_zoomed(&ctx, size, native, 0.02, zoom);
+        assert!(matches!(release.events[0], Event::Touch { pos, .. } if pos * 3. == px));
+        let _ = ctx.run(release, |_| {});
+        assert_eq!(NativeWindow::zoom_for_input(&ctx), (1., false));
+    }
+
+    #[test]
     fn zoom_rescales_touch_pointer_and_pixel_wheel_but_preserves_lines() {
         let ctx = egui::Context::default();
         let mut input = Input::default();

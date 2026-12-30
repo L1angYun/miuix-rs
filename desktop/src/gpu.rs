@@ -17,6 +17,8 @@ pub(crate) mod benchmark;
 #[path = "blur.rs"]
 mod blur;
 mod capabilities;
+#[cfg(all(test, feature = "demo"))]
+pub(crate) mod pressure;
 #[cfg(feature = "demo")]
 pub(crate) mod surface_timing;
 pub use blur::search_fade::{begin_search_fade, end_search_fade};
@@ -888,7 +890,7 @@ impl Gpu {
     }
 
     #[cfg(any(feature = "demo", test))]
-    fn readback(
+    pub(crate) fn readback(
         &mut self,
         size: [u32; 2],
         ctx: &egui::Context,

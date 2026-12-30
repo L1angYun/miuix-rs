@@ -110,6 +110,19 @@ impl Line {
     }
 }
 
+// Painting and optional mouse selection must use the same row boundaries.
+// Compose measures the whole wheel in device pixels. Odd heights retain
+// a half pixel, and the pitch and scroll offset remain fractional.
+pub(super) fn wheel_center(rect: egui::Rect, density: Option<f32>) -> Pos2 {
+    let mut center = rect.center();
+    if let Some(density) = density {
+        let top = (rect.top() * density).round();
+        let height = (rect.height() * density).round();
+        center.y = (top + height * 0.5) / density;
+    }
+    center
+}
+
 pub(super) struct Rows<'a> {
     ui: &'a Ui,
     key: Id,
@@ -147,17 +160,7 @@ impl<'a> Rows<'a> {
     }
 
     pub(super) fn wheel_center(&self, rect: egui::Rect) -> Pos2 {
-        let mut center = rect.center();
-        if self.platform {
-            // Compose places the wheel at an integer pixel and measures its
-            // full height once. Undo egui's point-grid rounding before adding
-            // the fractional row translations. Odd heights keep a half pixel.
-            let density = self.ui.pixels_per_point();
-            let top = (rect.top() * density).round();
-            let height = (rect.height() * density).round();
-            center.y = (top + height * 0.5) / density;
-        }
-        center
+        wheel_center(rect, self.platform.then(|| self.ui.pixels_per_point()))
     }
 
     pub(super) fn paint(
@@ -196,8 +199,12 @@ impl<'a> Rows<'a> {
         let scale = 1. - distance * 0.2;
         let mut anchor = center;
         if self.platform
-            && !line.original.elided
             && let Some(offset) = *line.centered_x.get_or_init(|| {
+                // Truncated Text occupies the full column. The atlas centers
+                // the visible prefix and ellipsis within that same box.
+                if line.original.elided {
+                    return Some(0.);
+                }
                 let advance = self
                     .style
                     .single_line_width(self.ui, line.original.text())?;
@@ -208,7 +215,7 @@ impl<'a> Rows<'a> {
             })
         {
             anchor.x += offset;
-            if distance == 0. {
+            if distance == 0. && !line.original.elided {
                 // An atlas uses the shaped anchor. In egui's fallback the
                 // rounded row origin can put the galley center off zero.
                 // Resolve both paths about the same pivot as moving rows.
@@ -220,7 +227,7 @@ impl<'a> Rows<'a> {
                 return;
             }
         }
-        // Keep scaled egui text for fallback faces and elided labels.
+        // Preserve egui layout and the row tint when a mask is unavailable.
         let galley = line.scaled(self.ui.ctx(), key, scale, self.frame);
         let origin = anchor - galley.rect.center().to_vec2();
         painter.add(egui::Shape::galley_with_override_text_color(
@@ -387,6 +394,91 @@ mod tests {
             assert_eq!(count, 2);
         }
         assert!(nonzero_center, "test needs a pixel-rounded fallback row");
+    }
+
+    #[test]
+    fn clipped_fallback_labels_keep_their_row_center_and_tint() {
+        let ink = Color32::from_rgb(106, 118, 130);
+        for platform in [false, true] {
+            let ctx = crate::typography::test_metrics_context(platform);
+            let out = ctx.run(Default::default(), |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let rows = Rows::new(ui, TextStyle::new(32.), Color32::WHITE, 84.);
+                    for (y, distance) in [(48., 0.), (96., 0.6)] {
+                        rows.paint(
+                            ui.painter(),
+                            9,
+                            Some("September"),
+                            egui::pos2(100., y),
+                            distance,
+                            ink,
+                        );
+                    }
+                });
+            });
+            let mut seen = 0;
+            for entry in &out.shapes {
+                if let Shape::Text(t) = &entry.shape {
+                    assert!(t.galley.elided);
+                    assert_eq!(t.galley.text(), "September");
+                    assert_eq!(t.override_text_color, Some(ink));
+                    let center = t.pos + t.galley.rect.center().to_vec2();
+                    assert!((center - egui::pos2(100., [48., 96.][seen])).length() < 0.01);
+                    seen += 1;
+                }
+            }
+            assert_eq!(seen, 2);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn clipped_misans_labels_use_the_same_mask_before_and_during_motion() {
+        use crate::typography::{FontWeight, MeshLabels, set_platform_metrics};
+        let Ok(bytes) = std::fs::read("C:/Windows/Fonts/MiSans-Semibold.ttf") else {
+            return;
+        };
+        let ctx = Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        fonts
+            .font_data
+            .insert("test".into(), egui::FontData::from_owned(bytes).into());
+        for weight in [FontWeight::Normal, FontWeight::Semibold] {
+            fonts.families.insert(weight.family(), vec!["test".into()]);
+        }
+        ctx.set_fonts(fonts);
+        set_platform_metrics(&ctx, true);
+        let (out, labels) = MeshLabels::capture(|| {
+            ctx.run(Default::default(), |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let rows = Rows::new(ui, TextStyle::new(32.).semibold(), Color32::WHITE, 84.);
+                    for (y, distance) in [(48., 0.), (96., 0.6)] {
+                        rows.paint(
+                            ui.painter(),
+                            11,
+                            Some("闰十一月"),
+                            egui::pos2(100., y),
+                            distance,
+                            Color32::WHITE,
+                        );
+                    }
+                });
+            })
+        });
+        let mut widths = Vec::new();
+        for entry in &out.shapes {
+            if let Shape::Mesh(mesh) = &entry.shape
+                && let Some(line) = labels.get(mesh)
+            {
+                assert!(line.elided);
+                assert_eq!(line.text(), "闰十一月");
+                assert_eq!(line.rows.len(), 1);
+                assert_eq!(line.rows[0].glyphs.last().unwrap().chr, '…');
+                widths.push(mesh.calc_bounds().width());
+            }
+        }
+        assert_eq!(widths.len(), 2);
+        assert!((widths[1] - widths[0] * 0.88).abs() < 0.01);
     }
 
     #[test]

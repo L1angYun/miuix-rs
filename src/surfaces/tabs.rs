@@ -941,7 +941,10 @@ impl Widget for TabRow<'_> {
                 if row.ctx().is_being_dragged(area) {
                     row.ctx().stop_dragging();
                 }
-                row.interact(view, area, Sense::drag());
+                // The strip itself is a keyboard target as well as its tabs.
+                if row.is_enabled() {
+                    row.interact(view, area, Sense::drag());
+                }
             }
             let out = ScrollArea::horizontal()
                 .id_salt("strip")

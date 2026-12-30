@@ -607,11 +607,6 @@ fn editor(
     if ui.is_enabled() && !ui.input(|i| i.focused) && ui.memory(|m| m.has_focus(id)) {
         ui.output_mut(|o| o.ime = None);
     }
-    // Filtering and editor painting already see the live text in this pass.
-    // Only a clear-button visibility change needs another layout pass.
-    if response.changed() && was_empty != query.is_empty() {
-        ui.ctx().request_repaint();
-    }
     if visibility > 0. && layout.trailing > 0. {
         let icon = layout.icon(rect, true);
         let target = Rect::from_center_size(
@@ -637,6 +632,19 @@ fn editor(
             query.clear();
             reset_query(ui.ctx(), id);
             response.request_focus();
+        }
+    }
+    // The first commit needs the trailing slot. A Clear click happens after
+    // TextEdit painted the old line and published the previous IME position.
+    if was_empty != query.is_empty() {
+        ui.ctx()
+            .request_discard("Synchronize icon search text, clear button and IME");
+        if ui.ctx().will_discard() {
+            // Shift+Tab can move focus to Cancel at the start of the retry.
+            // PlatformOutput::append otherwise retains this pass's IME rect
+            // when the final pass has no editor to replace it.
+            ui.output_mut(|o| o.ime = None);
+        } else {
             ui.ctx().request_repaint();
         }
     }
@@ -718,6 +726,94 @@ mod tests {
         }
         assert!(pages.query.is_empty() && pages.searching);
         assert!(ctx.memory(|m| m.has_focus(editor)));
+    }
+
+    #[test]
+    fn plain_search_updates_the_ime_on_commit_and_clear_without_a_stale_frame() {
+        let ctx = desktop_context();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut pages = Pages::default();
+        pages.icon_options(false, false);
+        pages.toggle_search();
+        let editor = Id::new("icon.search.pager").with("query");
+        let frame = |pages: &mut Pages, events| {
+            ctx.run(scaled_input(380., events), |ctx| {
+                pages.show_icon_search(ctx);
+            })
+        };
+        frame(&mut pages, vec![]);
+        let empty = frame(&mut pages, vec![]).platform_output.ime.unwrap();
+        let query = "中文".repeat(24);
+        frame(
+            &mut pages,
+            vec![Event::Ime(ImeEvent::Preedit("zhong".into()))],
+        );
+        let committed = frame(
+            &mut pages,
+            vec![
+                Event::Ime(ImeEvent::Commit(query.clone())),
+                Event::Ime(ImeEvent::Disabled),
+            ],
+        );
+        let settled = frame(&mut pages, vec![]);
+        assert_eq!(pages.query, query);
+        assert_eq!(
+            committed.platform_output.ime.unwrap(),
+            settled.platform_output.ime.unwrap()
+        );
+        assert_eq!(settled.platform_output.num_completed_passes, 1);
+
+        let field = ctx.read_response(editor.with("pad")).unwrap().rect;
+        let pos = field.right_center() - vec2(26., 0.);
+        let pointer = |pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        frame(&mut pages, vec![Event::PointerMoved(pos), pointer(true)]);
+        let cleared = frame(&mut pages, vec![pointer(false)]);
+        assert!(pages.searching && pages.query.is_empty() && pages.last_query.is_empty());
+        assert!(ctx.memory(|m| m.has_focus(editor)));
+        assert_eq!(cleared.platform_output.ime, Some(empty));
+        assert!(!cleared.shapes.iter().any(|s| matches!(&s.shape,
+            Shape::Text(t) if t.galley.text() == query
+        )));
+        frame(&mut pages, vec![Event::Text("Alarm".into())]);
+        assert_eq!(pages.matches.first(), Some(&Symbol::Alarm));
+    }
+
+    #[test]
+    fn shift_tab_on_first_text_does_not_forward_the_discarded_ime_to_cancel() {
+        let ctx = desktop_context();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut pages = Pages::default();
+        pages.icon_options(false, false);
+        pages.toggle_search();
+        let frame = |pages: &mut Pages, events| {
+            ctx.run(scaled_input(380., events), |ctx| {
+                pages.show_icon_search(ctx);
+            })
+        };
+        frame(&mut pages, vec![]);
+        assert!(frame(&mut pages, vec![]).platform_output.ime.is_some());
+        // Ordinary text and a keyboard focus transfer can share one host
+        // batch. egui applies backwards traversal on the following pass.
+        let tab = |pressed| Event::Key {
+            key: Key::Tab,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::SHIFT,
+        };
+        let out = frame(
+            &mut pages,
+            vec![Event::Text("S".into()), tab(true), tab(false)],
+        );
+        assert_eq!(out.platform_output.num_completed_passes, 2);
+        assert!(pages.searching && pages.query == "S" && pages.last_query == "S");
+        assert!(ctx.memory(|m| m.has_focus(Id::new("icon.search.pager").with("cancel"))));
+        assert!(out.platform_output.ime.is_none());
     }
 
     #[test]

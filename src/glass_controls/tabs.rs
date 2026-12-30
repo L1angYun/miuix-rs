@@ -843,6 +843,16 @@ impl Track {
     }
 }
 
+fn tab_sense(ui: &Ui, draggable: bool) -> Sense {
+    if !ui.is_enabled() {
+        Sense::hover()
+    } else if draggable {
+        Sense::click_and_drag()
+    } else {
+        Sense::click()
+    }
+}
+
 impl Widget for GlassTabRow<'_> {
     fn ui(mut self, ui: &mut Ui) -> Response {
         let n = self.labels.len();
@@ -909,12 +919,10 @@ impl Widget for GlassTabRow<'_> {
                     publish(ui, scroll_id, distance);
                 }
             }
-            response.sense |=
-                if segmented || (self.mode != LayoutMode::Scroll && self.drag_to_select) {
-                    Sense::click_and_drag()
-                } else {
-                    Sense::click()
-                };
+            response.sense |= tab_sense(
+                ui,
+                segmented || (self.mode != LayoutMode::Scroll && self.drag_to_select),
+            );
             return response;
         }
         let gap = self.gap.unwrap_or(if segmented { 8. } else { 12. });
@@ -959,7 +967,7 @@ impl Widget for GlassTabRow<'_> {
             if max_scroll > 0. {
                 if let Some(state) = previous_frame::<ScrollState>(ui, id) {
                     state.store(ui.ctx(), strip);
-                } else {
+                } else if child.is_enabled() {
                     child.interact(rect, strip.with("area"), Sense::drag());
                 }
             }
@@ -1381,6 +1389,7 @@ impl GlassTabRow<'_> {
             // The viewport's shadow outsets are paint-only.
             ui.shrink_clip_rect(rect);
         }
+        let sense = tab_sense(ui, draggable);
         let mut hits = Vec::with_capacity(count);
         for (i, &row) in rows.iter().enumerate() {
             let mut area = if segmented || scroll {
@@ -1391,11 +1400,6 @@ impl GlassTabRow<'_> {
             if segmented && i + 1 < count {
                 area.max.x = rows[i + 1].left();
             }
-            let sense = if draggable {
-                Sense::click_and_drag()
-            } else {
-                Sense::click()
-            };
             let item = keys.map_or_else(|| id.with(i), |keys| keys[i]);
             let mut hit = ui.interact(track.place(area), item, sense);
             if hit

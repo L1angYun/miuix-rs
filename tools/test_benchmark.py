@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Check latency reporting with deterministic counters. No GPU required."""
+import argparse
 import csv
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from benchmark import stats, summarize
+from benchmark import DEFAULT_SCENES, TRACE_CYCLES, add_scenes, check_frames, stats, summarize
 
 
 class MeasurementTest(unittest.TestCase):
@@ -46,6 +47,35 @@ class MeasurementTest(unittest.TestCase):
                         if scenes:
                             row.extend([3, 2 * (1 - full), 50, 20 * (1 - full)])
                 writer.writerow(row)
+
+    def test_traces_are_opt_in_and_allow_complete_cycles(self):
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--frames", type=int, default=120)
+        add_scenes(parser)
+        self.assertEqual(parser.parse_args([]).scenes, list(DEFAULT_SCENES))
+        self.assertTrue(set(DEFAULT_SCENES).isdisjoint(TRACE_CYCLES))
+        for scene, frames in (("icon-clear", 12), ("licenses-a11y", 120)):
+            args = parser.parse_args(["--scenes", scene, "--frames", str(frames)])
+            check_frames(parser, args)
+            self.assertEqual(len(TRACE_CYCLES[scene]), frames)
+
+    def test_opt_in_search_trace_needs_real_workload_and_complete_input(self):
+        self.write(False, sequence=range(12), order=(0,) * 12)
+        with self.assertRaisesRegex(ValueError, "incomplete icon-clear"):
+            summarize(self.file, 12, False, scene="icon-clear")
+        header, columns, *rows = self.file.read_text(encoding="utf-8").splitlines()
+        lines = [header, "# trace=icon-clear", columns + ",trace_action"]
+        actions = (5, 1, 1, 2, 5, 5, 5, 6, 7, 8, 0, 0)
+        lines.extend(f"{row},{action}" for row, action in zip(rows, actions))
+        self.file.write_text("\n".join(lines), encoding="utf-8")
+        result = summarize(self.file, 12, False, scene="icon-clear")["by_input"]
+        self.assertEqual(result["clear"]["frames"], 1)
+        self.assertEqual(result["type"]["multi_pass_frames"], 1)
+        self.assertEqual(result["wheel_down"]["upload_pixels"], 512)
+        lines[-1] = rows[-1] + ",5"
+        self.file.write_text("\n".join(lines), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "incomplete icon-clear"):
+            summarize(self.file, 12, False, scene="icon-clear")
 
     def test_scene_reuse_follows_the_renderer_not_the_run_order(self):
         self.write(work=True, scenes=True)

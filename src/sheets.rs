@@ -515,7 +515,9 @@ impl<'a> BottomSheet<'a> {
             .map_or(window, |f| f.bounds(window))
             .intersect(self.bounds);
         let pane = self.host.pane();
-        if !screen.is_positive() {
+        // The visible client can be finite even when the viewport is not.
+        // The slide distance and the modal hit area still use the full window.
+        if !screen.is_positive() || !window.size().is_finite() {
             if *open && let Some(state) = previous {
                 // A temporarily clipped pane is still mounted.
                 self.release_drag(ctx, &state);
@@ -591,7 +593,8 @@ impl<'a> BottomSheet<'a> {
         let handle_id = self.id.with("handle");
         let body_id = self.id.with("body");
         let mut corner_tap = false;
-        let frame = ctx.cumulative_frame_nr();
+        // Match the preview owner across sizing passes and manual begin/end.
+        let frame = crate::dismiss::OverlayClock::frame(ctx);
         // A click-only child may never start a drag. The press origin has
         // already been cleared on a same-pass release, so use the down event.
         if state.frame != frame
@@ -658,6 +661,7 @@ impl<'a> BottomSheet<'a> {
                 state.y = self.back * state.height() * if self.dismissible { 1. } else { 0.1 };
                 state.velocity = 0.;
                 state.back_from = state.y;
+                state.back_dim_from = if self.dismissible { self.back } else { 0. };
             } else if state.phase == Phase::Back {
                 state.begin(Phase::BackCancel);
             } else if *open
@@ -1011,6 +1015,7 @@ impl<'a> BottomSheet<'a> {
                 scroll.inner
             });
         let rect = modal.response.rect;
+        let previous_height = state.height();
         state.measured = rect.height().max(1.);
         // Changing the IME inset or stretching past the top does not redefine
         // the distance used for predictive back, dimming and drag dismissal.
@@ -1019,8 +1024,10 @@ impl<'a> BottomSheet<'a> {
         }
         let tolerance = 0.5 / ctx.pixels_per_point();
         let mut resized = (state.measured - predicted).abs() > tolerance;
-        if state.phase == Phase::Back {
-            let y = self.back * state.height() * if self.dismissible { 1. } else { 0.1 };
+        if state.phase == Phase::Back && state.height() != previous_height {
+            // Extra sizing passes may no longer carry the preview event.
+            // Rescale only the displacement accepted alongside the scrim.
+            let y = state.y / previous_height * state.height();
             resized |= (y - state.y).abs() > tolerance;
             state.y = y;
             state.back_from = y;
@@ -1393,6 +1400,7 @@ struct State {
     header: HeaderMotion,
     header_h: f32,
     back_from: f32,
+    back_dim_from: f32,
     scroll_y: f32,
     body_offset: Option<f32>,
     scroll_area: Option<Id>,
@@ -1430,6 +1438,7 @@ impl State {
             header: HeaderMotion::default(),
             header_h: 24.,
             back_from: 0.,
+            back_dim_from: 0.,
             scroll_y: 0.,
             body_offset: None,
             scroll_area: None,
@@ -1562,6 +1571,7 @@ impl State {
             return input.stable_dt;
         }
         let start = match self.phase {
+            Phase::BackCancel => *self.animation_start.get_or_insert(input.time),
             Phase::Settling | Phase::Fling if self.drag.is_none_or(|d| d.pending) => {
                 // onDragStopped starts animateTo on UP. A held drag may
                 // already have advanced the dim, but never the spring.
@@ -1599,12 +1609,13 @@ impl State {
         if self.phase == Phase::Closing {
             return self.exit.drag_alpha;
         }
-        if dismissible
-            && matches!(
-                self.phase,
-                Phase::Settling | Phase::Fling | Phase::Back | Phase::BackCancel
-            )
-        {
+        if self.phase == Phase::BackCancel {
+            // resetGesture starts the scrim tween only after dragOffsetY
+            // returns to zero. A remeasurement must not change its start.
+            let t = ((self.elapsed - 0.15) / 0.15).clamp(0., 1.);
+            return 1. - self.back_dim_from * (1. - crate::fast_out_slow_in(t));
+        }
+        if dismissible && matches!(self.phase, Phase::Settling | Phase::Fling | Phase::Back) {
             (1. - self.y / self.height()).clamp(0., 1.)
         } else {
             1.
@@ -1614,6 +1625,7 @@ impl State {
     fn moving(&self) -> bool {
         self.entry.is_some()
             || self.phase.closing()
+            || self.phase == Phase::BackCancel
             || self.dim < 1.
             || (self.phase != Phase::Back
                 && self.drag.is_none_or(|d| d.pending)
@@ -1880,8 +1892,7 @@ impl State {
 
     fn advance(&mut self, dt: f32, viewport: f32, motion: SheetMotion, animate: bool) {
         // A held drag or predictive back is driven by input, not the timer.
-        // Keep the final BackCancel transition even at an exactly zero offset.
-        if self.phase != Phase::BackCancel && !self.moving() {
+        if !self.moving() {
             return;
         }
         let glass = motion == SheetMotion::Glass;
@@ -1928,14 +1939,13 @@ impl State {
             return;
         }
         if self.phase == Phase::BackCancel {
-            let t = if animate {
-                (self.elapsed / 0.15).min(1.)
-            } else {
-                1.
-            };
-            self.y = self.back_from * (1. - t * t * (3. - 2. * t));
-            if t >= 1. {
+            let t = (self.elapsed / 0.15).min(1.);
+            self.y = self.back_from * (1. - crate::fast_out_slow_in(t));
+            let duration = if self.back_dim_from > 0. { 0.30 } else { 0.15 };
+            if !animate || self.elapsed >= duration {
+                self.y = 0.;
                 self.phase = Phase::Settling;
+                self.animation_start = None;
             }
             return;
         }

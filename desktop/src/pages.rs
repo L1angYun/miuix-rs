@@ -109,6 +109,11 @@ impl Pages {
         self.searching || self.preview.is_some()
     }
 
+    // Read by the opt-in benchmark after timing, to reject missed input.
+    pub(crate) fn benchmark_query(&self) -> &str {
+        &self.query
+    }
+
     pub fn toggle_search(&mut self) {
         if self.preview.is_some() {
             return;

@@ -273,6 +273,96 @@ fn repeated_acquisition_failures_back_off_per_window_and_keep_the_last_frame() {
 }
 
 #[test]
+fn a_saved_animation_deadline_cannot_keep_failed_acquisitions_at_full_rate() {
+    let mut view = Repaint::default();
+    let mut now = Instant::now();
+    let deadline = Some(now);
+    let texture = egui::TextureId::Managed(71);
+    let mut output = egui::FullOutput::default();
+    output.textures_delta.free.push(texture);
+    let mut frame = (output, true);
+    for delay in [33, 33, 33, 66, 132, 264, 528, 1000, 1000] {
+        view.timed_out(now, frame, deadline);
+        now += Duration::from_millis(delay);
+        assert_eq!(view.next, Some(now));
+        let saved = view.pending.take().unwrap();
+        assert_eq!(saved.after_present, deadline);
+        frame = saved.output;
+    }
+    // Prolonged failure must not roll the counter around to fast retries.
+    view.retry_count = u32::MAX;
+    view.timed_out(now, frame, deadline);
+    assert_eq!(view.next, Some(now + Repaint::MAX_RETRY));
+    let input = now + Duration::from_millis(5);
+    view.request(input, false);
+    let retry = input + Repaint::RETRY;
+    assert_eq!(view.next, Some(retry));
+    let saved = view.pending.take().unwrap();
+    assert_eq!(saved.after_present, Some(input));
+    assert!(saved.output.1);
+    assert_eq!(saved.output.0.textures_delta.free, [texture]);
+    view.timed_out(retry, saved.output, saved.after_present);
+    assert_eq!(view.next, Some(retry + Repaint::RETRY));
+}
+
+#[test]
+fn delayed_repaint_advances_one_retry_without_cancelling_backoff() {
+    let start = Instant::now();
+    for (timer, expected) in [(200, 200), (170, 198)] {
+        let mut view = Repaint::default();
+        let deadline = Repaint::deadline(start, Duration::from_millis(timer));
+        let mut now = start;
+        let mut output = (egui::FullOutput::default(), false);
+        // At 165 ms the next retry would be 297 ms. Accommodate the timer
+        // once while retaining a minimum of 33 ms between failed attempts.
+        for elapsed in [33, 66, 99, 165, expected, expected + 264] {
+            view.timed_out(now, output, deadline);
+            now = start + Duration::from_millis(elapsed);
+            assert_eq!(view.next, Some(now));
+            assert!(!view.wait_for_retry(now));
+            let saved = view.pending.take().unwrap();
+            assert_eq!(saved.after_present, deadline);
+            output = saved.output;
+        }
+    }
+}
+
+#[test]
+fn resizing_a_blocked_window_cannot_postpone_its_first_fresh_layout() {
+    use super::{WindowEvent, dispatch};
+    let mut view = Repaint {
+        retry_count: 8,
+        ..Default::default()
+    };
+    let start = Instant::now();
+    view.timed_out(start, (egui::FullOutput::default(), true), None);
+    assert_eq!(view.next, Some(start + Repaint::MAX_RETRY));
+    let mut size = [480, 800];
+    let mut scale = 1.;
+    let retry = start + Duration::from_millis(1) + Repaint::RETRY;
+    for (ms, width) in [(1, 500), (6, 510), (30, 520)] {
+        let event = WindowEvent::Resized(tauri::PhysicalSize::new(width, 800));
+        assert!(dispatch::update_viewport(
+            false, &event, &mut size, &mut scale
+        ));
+        view.invalidate_layout();
+        let now = start + Duration::from_millis(ms);
+        view.request(now, true);
+        assert_eq!(view.next, Some(now));
+        assert!(view.wait_for_retry(now));
+        assert_eq!(view.next, Some(retry));
+    }
+    assert!(!view.wait_for_retry(retry));
+    assert_eq!(size, [520, 800]);
+    let saved = view.pending.take().unwrap();
+    assert!(saved.stale);
+    let output = saved.refresh((egui::FullOutput::default(), false));
+    view.timed_out(retry, output, None);
+    assert_eq!(view.next, Some(retry + Repaint::RETRY));
+    assert!(!view.pending.unwrap().stale);
+}
+
+#[test]
 fn visible_exposure_and_input_shorten_only_extended_retries() {
     for check in [None, Some(false), Some(true)] {
         let mut view = Repaint::default();

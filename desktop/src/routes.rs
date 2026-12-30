@@ -728,26 +728,30 @@ impl Destination {
             NESTED_ROUTE => "Nested Navigation",
             _ => route,
         };
-        let back = chrome.show(ui, route, title, |ui| match route {
-            NESTED_ROUTE => self.show_nested(ui, p, nav),
-            "Navigation test" | "Expansion detail" => self.navigation_page(ui, nav),
-            route if route.ends_with("Blur") => {
-                Frame::NONE
-                    .inner_margin(egui::Margin::same(12))
-                    .show(ui, |ui| {
-                        self.effects.get_or_insert_default().show(ui, route)
-                    });
-                ui.add_space(12.);
-            }
-            _ => {
-                if let Some(text) = self
-                    .examples
-                    .get_or_insert_default()
-                    .show_content(ui, route)
-                {
-                    self.message = Some(Snackbar::new(text));
+        let back = chrome.show(ui, route, title, |ui| {
+            match route {
+                NESTED_ROUTE => self.show_nested(ui, p, nav),
+                "Navigation test" | "Expansion detail" => self.navigation_page(ui, nav),
+                route if route.ends_with("Blur") => {
+                    Frame::NONE
+                        .inner_margin(egui::Margin::same(12))
+                        .show(ui, |ui| {
+                            self.effects.get_or_insert_default().show(ui, route)
+                        });
+                    ui.add_space(12.);
+                }
+                _ => {
+                    let output = self
+                        .examples
+                        .get_or_insert_default()
+                        .show_content(ui, route);
+                    if let Some(text) = output.message {
+                        self.message = Some(Snackbar::new(text));
+                    }
+                    return output.page_edge;
                 }
             }
+            None
         });
         self.navigation_title = navigation_title;
         if let Some(examples) = self.examples.as_mut() {

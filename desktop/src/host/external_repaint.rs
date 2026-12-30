@@ -189,14 +189,18 @@ fn merge(repaint: &mut Repaint, now: Instant, at: Instant) {
         // Keep visibility and focus checks due even during a surface retry.
         let due = repaint.next.is_some_and(|t| t <= now);
         repaint.request(now, due);
+        // Draining an already due worker request must not start a new 33 ms
+        // wait. The saved frame still enforces its original retry floor.
+        repaint.advance_retry(now);
     } else {
-        // A retry presents saved output without running egui. Keep a delayed
-        // external request with that frame, not in place of the retry timer.
+        // A retry presents saved output without running egui. Keep the request
+        // due after presentation, even when it shortens an extended retry.
         let next = match &mut repaint.pending {
             Some(frame) => &mut frame.after_present,
             None => &mut repaint.next,
         };
         *next = Some(next.map_or(at, |old| old.min(at)));
+        repaint.honor_timer(now);
     }
 }
 
@@ -332,6 +336,61 @@ mod tests {
         merge(&mut repaint, now, now);
         assert_eq!(repaint.next, retry);
         assert_eq!(repaint.pending.as_ref().unwrap().after_present, Some(now));
+    }
+
+    #[test]
+    fn external_egui_timer_advances_a_long_retry_without_overwriting_a_window_check() {
+        let (ctx, wake, _) = owner();
+        ctx.request_repaint_after(Duration::from_millis(250));
+        let Some(Request::Paint(at)) = wake.0.pending.lock().unwrap().request else {
+            panic!("expected an external repaint");
+        };
+        // Use the callback's actual deadline, including egui's predicted dt.
+        let now = at - Duration::from_millis(200);
+        let mut repaint = Repaint {
+            retry_count: 8,
+            ..Default::default()
+        };
+        repaint.timed_out(now, (Default::default(), false), None);
+        assert_eq!(repaint.next, Some(now + Repaint::MAX_RETRY));
+        merge(&mut repaint, now, at);
+        assert_eq!(repaint.next, Some(at));
+        assert_eq!(repaint.pending.as_ref().unwrap().after_present, Some(at));
+        repaint.next = Some(now);
+        merge(&mut repaint, now, at + Duration::from_secs(1));
+        assert_eq!(repaint.next, Some(now));
+        assert!(repaint.wait_for_retry(now));
+        assert_eq!(repaint.next, Some(at));
+        let frame = repaint.pending.take().unwrap();
+        repaint.timed_out(at, frame.output, frame.after_present);
+        assert_eq!(repaint.next, Some(at + Repaint::MAX_RETRY));
+    }
+
+    #[test]
+    fn delayed_mailbox_drain_does_not_restart_the_surface_retry_interval() {
+        let start = Instant::now();
+        for (deadline, drained, expected) in [
+            (100, 0, 100),
+            (100, 98, 100),
+            (100, 100, 100),
+            (100, 108, 108),
+            (15, 10, 33),
+            (15, 25, 33),
+        ] {
+            let mut repaint = Repaint {
+                retry_count: 8,
+                ..Default::default()
+            };
+            repaint.timed_out(start, (Default::default(), false), None);
+            let now = start + Duration::from_millis(drained);
+            let at = start + Duration::from_millis(deadline);
+            merge(&mut repaint, now, at);
+            let retry = start + Duration::from_millis(expected);
+            assert_eq!(repaint.next, Some(retry));
+            assert!(!repaint.wait_for_retry(retry));
+            let frame = repaint.pending.take().unwrap();
+            assert!(frame.after_present.is_some_and(|next| next <= retry));
+        }
     }
 
     #[test]

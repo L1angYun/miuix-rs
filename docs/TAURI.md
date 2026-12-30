@@ -10,11 +10,12 @@
 cargo run --locked -p miuix-desktop --example native
 cargo run --locked -p miuix-desktop --example glass
 cargo run --locked -p miuix-desktop --example runtime_shader
+cargo run --locked -p miuix-desktop --example backdrop_shader
 ```
 
 [设置窗口](../desktop/examples/native.rs)包括昵称输入框、通知开关和系统明暗主题。[玻璃面板](../desktop/examples/glass.rs)在彩色图形上叠加背景模糊，关闭开关即可观察差异。
 
-[双色壁纸](../desktop/examples/runtime_shader.rs)用滑块调整右半张图片的着色强度。示例依赖默认的 `demo` 功能，关闭默认功能后仍可在自己的应用中使用 [WGSL 画刷](SHADERS.md)。在绘制回调中查询 `RuntimeShader::is_supported(ctx)`，`configure` 执行时渲染器尚未就绪。
+[双色壁纸](../desktop/examples/runtime_shader.rs)用滑块调整右半张图片的着色强度。[折射透镜](../desktop/examples/backdrop_shader.rs)用两段 WGSL 放大指针下的背景并绘制透镜边缘。示例窗口依赖默认的 `demo` 功能，关闭默认功能后仍可在自己的应用中使用 [WGSL 画刷](SHADERS.md)。在绘制回调中查询 `RuntimeShader::is_supported(ctx)`，`configure` 执行时渲染器尚未就绪。
 
 ## 在已有项目中使用
 
@@ -42,13 +43,21 @@ use miuix_tauri::{
 
 fn add_settings(app: &mut tauri::App) -> miuix_tauri::Result<()> {
     let mut enabled = true;
+    let mut enlarged = true;
     NativeWindow::new("通知设置")
         .inner_size(420., 300.)
+        .configure(|ctx| NativeWindow::request_zoom(ctx, 1.25))
         .attach(app, move |ctx, _window| {
             ThemeController::default().apply(ctx);
             egui::CentralPanel::default().show(ctx, |ui| {
                 Card::new().show(ui, |ui| {
                     ui.add(SwitchPreference::new("消息通知", &mut enabled));
+                    if ui
+                        .add(SwitchPreference::new("放大界面", &mut enlarged))
+                        .changed()
+                    {
+                        NativeWindow::request_zoom(ctx, if enlarged { 1.25 } else { 1.0 });
+                    }
                 });
             });
         })?;
@@ -61,7 +70,7 @@ fn add_settings(app: &mut tauri::App) -> miuix_tauri::Result<()> {
 - 一次应用运行只可安装一个宿主。预留 `miuix` 和 `miuix-popup` 两个窗口名。前者是返回的带系统窗框的主窗口，后者只在原生弹层需要呈现时显示。两者共享一个 egui 上下文。安装前会拒绝非法尺寸和重名窗口。关闭后不能再次挂载，频繁打开的设置窗口可改为隐藏和显示。
 - 绘制回调在事件线程上运行。锁定的模型应先复制出当前视图需要的数据。文件处理、网络访问等耗时工作放在后台。不要在绘制中创建其他窗口、运行第二个事件循环或替换 egui 的重绘回调。
 - 在第一帧前用 `configure` 设置 egui。`system_fonts(true)` 默认开启，优先查找 `MIUIX_FONT`。要安装自己的字体，可设置 `system_fonts(false)` 并在 `configure` 中调用 `ctx.set_fonts(...)`。详见[字体选择与实测](FONTS.md)。
-- 要让首帧使用自定义缩放，在 `.attach(...)` 前加 `.configure(move |ctx| ctx.options_mut(|o| o.zoom_factor = zoom))`。`zoom` 取有限正数，类型为 `f32`。`inner_size` 仍用 Tauri 逻辑像素，绘制和指针坐标由宿主统一换算。参见[缩放与弹层检查](../tools/native-window-wake.rs)。
+- 在 `configure` 中用 `NativeWindow::request_zoom(ctx, 1.25)` 设置首帧倍率，运行中用同一接口调整。宿主在下一批输入前应用最后一次有效请求，若鼠标按键或触点仍按下，则等释放后再切换。倍率须为有限正数，`1.0` 恢复系统缩放。`inner_size` 始终使用 Tauri 逻辑像素。不要混用 `ctx.set_zoom_factor`，以免首帧指针和画面倍率不一致。参见[缩放与弹层检查](../tools/native-window-wake.rs)。
 - 文字复制、粘贴、鼠标光标、键盘和 Windows 输入法由原生宿主处理。打开外链需要应用自己处理。画面内容使用的是 egui 控件。调用 Tauri 的 HTML 或 CSS 样式接口不会改变它们。
 - `attach` 将初始化错误返回给调用者。运行期间发生渲染错误时，宿主清理附加窗口并调用 `on_error`。如果该窗是应用最后一个窗口，Tauri 自身的退出策略仍然生效。
 

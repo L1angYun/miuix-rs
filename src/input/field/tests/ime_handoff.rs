@@ -261,6 +261,173 @@ fn first_preedit_belongs_only_to_the_focused_editor() {
 }
 
 #[test]
+fn identical_editors_in_two_viewports_keep_independent_compositions() {
+    let ctx = Context::default();
+    let child = egui::ViewportId::from_hash_of("secondary");
+    let root = egui::ViewportId::ROOT;
+    let id = Id::new("editor");
+    let mut buffers = [String::from("A旧B"), String::from("A旧B")];
+    let mut states = buffers.each_ref().map(|_| {
+        let mut state = TextEditState::default();
+        state
+            .cursor
+            .set_char_range(Some(CCursorRange::two(CCursor::new(2), CCursor::new(1))));
+        state
+    });
+    let mut draw = |viewport_id, read_only, events| {
+        let mut raw = RawInput {
+            viewport_id,
+            events,
+            ..Default::default()
+        };
+        raw.viewports.entry(child).or_default().parent = Some(root);
+        let index = usize::from(viewport_id == child);
+        let mut layout = None;
+        let _ = ctx.run(raw, |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                ctx.memory_mut(|m| m.request_focus(id));
+                let field = TextField::new(&mut buffers[index])
+                    .id(id)
+                    .state(&mut states[index])
+                    .single_line(true)
+                    .read_only(read_only)
+                    .on_text_layout(|l| layout = Some(l));
+                ui.add(field);
+            });
+        });
+        let layout = layout.unwrap();
+        layout.galley.text().to_owned()
+    };
+    let mark = |s: &str| vec![Event::Ime(ImeEvent::Preedit(s.into()))];
+    let commit = |s: &str| vec![Event::Ime(ImeEvent::Commit(s.into()))];
+    // Equal frame counters, ids, selections and values are all intentional.
+    assert_eq!(draw(root, false, mark("かな")), "AかなB");
+    assert_eq!(draw(child, false, vec![]), "A旧B");
+    assert_eq!(draw(child, false, mark("ㅎ")), "AㅎB");
+    assert_eq!(draw(child, true, commit("한")), "A旧B");
+    assert_eq!(draw(root, false, vec![]), "AかなB");
+    assert_eq!(draw(root, false, vec![Event::Paste("米".into())]), "A米B");
+    assert_eq!(draw(child, false, mark("han")), "AhanB");
+    assert_eq!(draw(child, false, commit("汉")), "A汉B");
+    assert_eq!(buffers, ["A米B", "A汉B"]);
+}
+
+#[test]
+fn implicit_editor_state_survives_a_sibling_and_a_changed_ime_transform() {
+    use egui::{ViewportId, emath::TSTransform};
+    let ctx = Context::default();
+    let child = ViewportId::from_hash_of("secondary");
+    let root = ViewportId::ROOT;
+    let id = Id::new("shared editor");
+    let mut buffers = ["m".repeat(40), "B".to_owned()];
+    let mut draw = |viewport_id, events, transform: TSTransform| {
+        let mut raw = RawInput {
+            viewport_id,
+            events,
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420., 640.))),
+            ..Default::default()
+        };
+        raw.viewports.entry(child).or_default().parent = Some(root);
+        raw.viewports
+            .entry(viewport_id)
+            .or_default()
+            .native_pixels_per_point = Some(1.75);
+        // A popup may put the recorded layer at its final position after
+        // the editor has already produced the IME rectangle.
+        let painted = if transform == TSTransform::IDENTITY {
+            transform
+        } else {
+            transform * TSTransform::new(vec2(7., 3.), 0.9)
+        };
+        let mut layout = None;
+        let out = ctx.run(raw, |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                ctx.memory_mut(|m| m.request_focus(id));
+                ctx.set_transform_layer(ui.layer_id(), transform);
+                // No external .state() to replace a sibling's native cursor.
+                let response = ui.add(
+                    GlassTextField::new(&mut buffers[usize::from(viewport_id == child)])
+                        .id(id)
+                        .width(180.)
+                        .single_line(true)
+                        .on_text_layout(|l| layout = Some(l)),
+                );
+                assert_eq!(response.id, id);
+                ctx.set_transform_layer(ui.layer_id(), painted);
+                crate::input::transform::replay_ime(ctx, ui.layer_id(), transform, painted);
+            });
+        });
+        let layout = layout.unwrap();
+        let actual = out.platform_output.ime.unwrap().cursor_rect;
+        let expected = painted * layout.cursor_rect.unwrap();
+        assert!(actual.min.distance(expected.min) < 0.001);
+        assert!(actual.max.distance(expected.max) < 0.001);
+        layout
+    };
+    let base = TSTransform::IDENTITY;
+    draw(root, key(Key::End, Modifiers::NONE), base);
+    let moves = (0..5)
+        .flat_map(|_| key(Key::ArrowLeft, Modifiers::NONE))
+        .collect();
+    let before = draw(root, moves, base);
+    assert_eq!(before.cursor_range.unwrap().primary.index, 35);
+    assert!(before.galley_pos.x < before.text_clip_rect.left());
+    draw(child, key(Key::Home, Modifiers::NONE), base);
+    let shifted = TSTransform::new(vec2(24., 18.), 1.25);
+    let preview = draw(
+        root,
+        vec![Event::Ime(ImeEvent::Preedit("mi".into()))],
+        shifted,
+    );
+    assert_eq!(preview.cursor_range.unwrap().as_sorted_char_range(), 35..37);
+    assert!((preview.galley_pos.x - before.galley_pos.x).abs() < 0.001);
+    let other = draw(child, vec![], base);
+    assert_eq!(other.cursor_range.unwrap().primary.index, 0);
+    let done = draw(
+        root,
+        vec![Event::Ime(ImeEvent::Commit("米".into()))],
+        shifted,
+    );
+    assert_eq!(done.cursor_range.unwrap().primary.index, 36);
+    assert_eq!(buffers[0], format!("{}米{}", "m".repeat(35), "m".repeat(5)));
+    assert_eq!(buffers[1], "B");
+}
+
+#[test]
+fn implicit_multiline_scroll_is_local_to_each_viewport() {
+    let ctx = Context::default();
+    let child = egui::ViewportId::from_hash_of("secondary");
+    let root = egui::ViewportId::ROOT;
+    let mut value = "a\n".repeat(20);
+    let mut draw = |viewport_id, mut offset: Option<f32>| {
+        let mut raw = RawInput {
+            viewport_id,
+            ..Default::default()
+        };
+        raw.viewports.entry(child).or_default().parent = Some(root);
+        let mut layout = None;
+        let _ = ctx.run(raw, |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let mut field = TextField::new(&mut value)
+                    .id(Id::new("multiline"))
+                    .width(180.)
+                    .max_lines(2);
+                if let Some(y) = &mut offset {
+                    field = field.scroll_offset(y);
+                }
+                ui.add(field.on_text_layout(|l| layout = Some(l)));
+            });
+        });
+        let layout = layout.unwrap();
+        layout.text_clip_rect.top() - layout.galley_pos.y
+    };
+    let first = draw(root, Some(56.));
+    assert!(first > 0.);
+    assert_eq!(draw(child, None), 0.);
+    assert_eq!(draw(root, None), first);
+}
+
+#[test]
 fn a_remounted_editor_does_not_restore_the_previous_sessions_mark() {
     for glass in [false, true] {
         let ctx = Context::default();

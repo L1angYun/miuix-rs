@@ -19,7 +19,7 @@ from functools import cache
 from itertools import combinations
 from pathlib import Path
 
-SCOPE_DIGEST = "aad1df573522902594ee21189c20d5bc73ec40593a73b4cac15c1cd765d278a0"
+SCOPE_DIGEST = "d97b0333a29cbae84802daef694e4e01d8c33ac614e53a83532299fac4f3fbcb"
 PAGES = dict(C="COVERAGE", F="FOUNDATIONS", A="ADDITIONAL", P="PREFERENCES")
 RUST = re.compile(r"\.\./((?:desktop/)?src/[\w/-]+\.rs)(?:#L([1-9]\d*)(?:-L([1-9]\d*))?)?")
 KOTLIN = re.compile(r"([\w./-]+\.kt)#L([1-9]\d*)")

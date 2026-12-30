@@ -17,6 +17,7 @@
 //!
 //! `RuntimeShader::new` validates the source without a GPU. Actual pipeline
 //! creation on the host device is deferred until the first visible paint.
+//! For a recorded layer, see [BackdropInput] and [RuntimeShader::with_backdrop].
 //!
 //! ```
 //! use miuix_tauri::{RuntimeShader, ShaderError, egui};
@@ -35,12 +36,14 @@ use egui::{Color32, ColorImage, Painter, Rect};
 use std::{fmt, sync::Arc};
 use wgpu::naga::ScalarKind;
 
+mod backdrop;
 mod pipeline;
 mod program;
 mod render;
 #[cfg(test)]
 mod tests;
 
+pub use backdrop::{BackdropBrush, BackdropInput};
 use program::Program;
 pub(crate) use render::Target;
 
@@ -92,7 +95,16 @@ struct Snapshot {
 #[derive(Clone)]
 enum Input {
     Image(Arc<ColorImage>),
+    Backdrop(Arc<dyn backdrop::CapturedView>),
     Brush(ShaderBrush, [u32; 2]),
+}
+
+fn valid_image(image: &ColorImage) -> bool {
+    let [w, h] = image.size;
+    w != 0
+        && h != 0
+        && w.max(h) <= u32::MAX as usize
+        && w.checked_mul(h) == Some(image.pixels.len())
 }
 
 impl RuntimeShader {
@@ -174,12 +186,7 @@ impl RuntimeShader {
         image: impl Into<Arc<ColorImage>>,
     ) -> Result<(), ShaderError> {
         let image = image.into();
-        let [w, h] = image.size;
-        if w == 0
-            || h == 0
-            || w.max(h) > u32::MAX as usize
-            || w.checked_mul(h) != Some(image.pixels.len())
-        {
+        if !valid_image(&image) {
             return Err(ShaderError::Input(format!("malformed image for {name}")));
         }
         self.bind(name, Input::Image(image))
@@ -217,18 +224,24 @@ impl RuntimeShader {
 
     /// Subsequent field edits or image replacements never affect this snapshot.
     pub fn as_brush(&self) -> Result<ShaderBrush, ShaderError> {
+        self.clone().into_brush()
+    }
+
+    // Per-pass backdrop bindings already own a private copy of the uniforms.
+    fn into_brush(self) -> Result<ShaderBrush, ShaderError> {
         if let Some(i) = self.0.inputs.iter().position(Option::is_none) {
             return Err(ShaderError::Input(format!(
                 "missing {}",
                 self.0.program.textures[i].0
             )));
         }
-        let mut snapshot = self.0.clone();
+        let mut snapshot = self.0;
         // Carry the full input tree's requirement into each immutable snapshot.
         // The renderer and its limit may change between construction and paint.
         for input in snapshot.inputs.iter().flatten() {
             let side = match input {
                 Input::Image(image) => image.width().max(image.height()) as u32,
+                Input::Backdrop(capture) => capture.max_side(),
                 Input::Brush(child, [w, h]) => {
                     snapshot.depth = snapshot.depth.max(child.0.depth + 1);
                     child.0.max_input_side.max(*w).max(*h)
@@ -244,6 +257,10 @@ impl ShaderBrush {
     /// Paint during the native UI callback. Hidden or empty regions are skipped.
     /// Validation and device errors are returned before adding the draw.
     pub fn paint(&self, painter: &Painter, rect: Rect) -> Result<(), ShaderError> {
+        self.paint_in(painter, rect, painter.ctx().screen_rect())
+    }
+
+    fn paint_in(&self, painter: &Painter, rect: Rect, screen: Rect) -> Result<(), ShaderError> {
         if !rect.is_finite() {
             return Err(ShaderError::Input("non-finite rectangle".into()));
         }
@@ -251,7 +268,6 @@ impl ShaderBrush {
         // A fractional scissor must not resize or translate a shader's UVs.
         // egui transforms callback rectangles and scissors after recording.
         // Clip in the painter's coordinate system to preserve the original UVs.
-        let screen = painter.ctx().screen_rect();
         let local_screen = painter
             .ctx()
             .layer_transform_from_global(painter.layer_id())

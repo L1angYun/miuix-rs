@@ -134,6 +134,12 @@ class ComparisonTest(unittest.TestCase):
             self.assertFalse(self.summary.exists())
             self.assertEqual(list(self.output.iterdir()), [])
 
+    def test_trace_cycles_must_be_complete_before_starting_any_scene(self):
+        for name, frames in (("licenses-a11y", 12), ("icon-clear", 4)):
+            with self.subTest(name=name), self.assertRaises(SystemExit):
+                self.compare("--scenes", "icons", name, "--frames", str(frames))
+        self.run_mock.assert_not_called()
+
     def test_invalid_arguments_do_not_start_measurement(self):
         for key, value in [("--rounds", "0"), ("--frames", "0"), ("--frames", "3601")]:
             with self.assertRaises(SystemExit):

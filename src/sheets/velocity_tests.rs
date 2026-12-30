@@ -189,6 +189,66 @@ fn glass_handle_and_nested_body_use_the_final_release_velocity() {
 }
 
 #[test]
+fn cancelled_back_restores_the_offset_then_the_scrim_under_a_new_sheet() {
+    // BottomSheetContentLayout.resetGesture runs two 150 ms tweens in sequence.
+    for glass in [false, true] {
+        let ctx = Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let mut open = true;
+        let mut top = false;
+        let mut draw = |ms, progress, mount| {
+            top |= mount;
+            let mut layer = None;
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(480., 720.))),
+                    time: Some(1. + f64::from(ms) / 1000.),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let body = |ui: &mut Ui| {
+                        ui.add_space(220.);
+                        ui.layer_id()
+                    };
+                    let response = if glass {
+                        GlassBottomSheet::new("preview")
+                            .back_progress(progress)
+                            .show(ctx, &mut open, body)
+                    } else {
+                        BottomSheet::new("preview")
+                            .back_progress(progress)
+                            .show(ctx, &mut open, body)
+                    };
+                    layer = response.inner;
+                    BottomSheet::new("top").show(ctx, &mut top, |ui| ui.add_space(120.));
+                },
+            );
+            assert!(open);
+            let key = layer.unwrap().id.with("motion");
+            ctx.data(|d| d.get_temp::<State>(key)).unwrap()
+        };
+        draw(-60, 0., false);
+        draw(-40, 0., false);
+        ctx.style_mut(|style| style.animation_time = 0.2);
+        let preview = draw(-20, 0.5, false);
+        assert_eq!(preview.y, 0.5 * preview.height());
+        let start = draw(0, 0., true);
+        assert_eq!(start.y, preview.y);
+        let mid = draw(75, 0., false);
+        assert!((mid.y / preview.y - 0.2244).abs() < 0.001);
+        assert_eq!(mid.opacity(true), 0.5);
+        let aligned = draw(150, 0., false);
+        assert_eq!((aligned.y, aligned.opacity(true)), (0., 0.5));
+        assert!(aligned.moving());
+        let fading = draw(225, 0., false);
+        assert!((fading.opacity(true) - 0.8878).abs() < 0.001);
+        let idle = draw(300, 0., false);
+        assert_eq!((idle.y, idle.opacity(true)), (0., 1.));
+        assert!(!idle.moving());
+    }
+}
+
+#[test]
 fn released_springs_sample_whole_milliseconds_from_pointer_up() {
     // sheet-dismiss and half-sheet-rebound: the finger stopped before UP.
     let viewport = 1563. / 1.75;

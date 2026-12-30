@@ -122,6 +122,7 @@ impl<'a> BackdropEffectChain<'a> {
             pixels_per_point,
             Rect::from_min_size(Pos2::ZERO, size),
             Vec2::ZERO,
+            Vec2::ZERO,
             true,
         );
     }
@@ -180,10 +181,12 @@ impl Plan<'_> {
         self,
         image: &mut ColorImage,
         density: f32,
-        rect: Rect,
+        surface: Rect,
+        origin: Vec2,
         offset: Vec2,
         source_over: bool,
     ) {
+        let rect = surface.translate(-origin);
         self.first
             .apply_tile(image, density, rect, offset, source_over);
         let mut scratch = Vec::new();
@@ -193,6 +196,10 @@ impl Plan<'_> {
                     effects.apply_tile(image, density, rect, offset, source_over)
                 }
                 Stage::Custom(radius, filter) => {
+                    // Reuse the unclipped recording's coordinate system. Moving
+                    // fractional panel edges into each tile first can round the
+                    // reported size and pixel positions differently per tile.
+                    let reference = surface.translate(offset - origin);
                     let radius = radius_px(*radius, density);
                     let width = image.width();
                     let evaluate = |input: &ColorImage, i: usize| {
@@ -201,8 +208,9 @@ impl Plan<'_> {
                             input,
                             xy: [x, y],
                             radius,
-                            position: pos2(x as f32 + 0.5, y as f32 + 0.5) - rect.min.to_vec2(),
-                            size: rect.size(),
+                            position: pos2(x as f32 + 0.5, y as f32 + 0.5) + offset
+                                - reference.min.to_vec2(),
+                            size: reference.size(),
                             pixels_per_point: density,
                         })
                     };

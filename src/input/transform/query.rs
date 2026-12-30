@@ -10,9 +10,12 @@ use egui::{Context, Event, FontId, Id, Key, Margin, Modifiers, Response, TextEdi
 /// Forget the cursor, history and composition on clear or dismissal.
 /// The caller owns the query string and focus.
 pub fn reset_query(ctx: &Context, id: Id) {
+    super::activate_editor(ctx, id);
+    let mark = super::mark_key(ctx, id);
+    let offset = super::offset_key(ctx, id);
     ctx.data_mut(|data| {
-        data.remove::<Mark>(id.with("marked-input"));
-        data.remove::<f32>(id.with("editor-offset"));
+        data.remove::<Mark>(mark);
+        data.remove::<f32>(offset);
         data.remove::<egui::text_edit::TextEditState>(id);
     });
 }
@@ -47,8 +50,9 @@ pub fn prepare_query_escape(ctx: &Context, id: Id) {
     if ctx.memory(|m| m.focused().is_none() && m.had_focus_last_frame(id)) {
         ctx.memory_mut(|m| m.request_focus(id));
     }
+    let key = super::mark_key(ctx, id);
     if ctx.memory(|m| m.has_focus(id))
-        && ctx.data_mut(|data| data.remove_temp::<Mark>(id.with("marked-input")).is_some())
+        && ctx.data_mut(|data| data.remove_temp::<Mark>(key).is_some())
     {
         ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
     }
@@ -83,6 +87,7 @@ pub fn edit_query(
     font: FontId,
     configure: impl for<'a> FnOnce(TextEdit<'a>) -> TextEdit<'a>,
 ) -> (Response, bool, bool) {
+    super::activate_editor(ui.ctx(), id);
     let mut preview = preview_with_mode(ui, id, query, enabled, true, false);
     let pending = preview.is_some();
     let needs_filter = pending

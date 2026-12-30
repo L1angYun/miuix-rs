@@ -5,6 +5,7 @@ use super::*;
 use crate::color_space::{OkLab, Rgb};
 use crate::{motion::spring_with, nav::mix_oklab};
 use egui::{Id, Rgba};
+use std::sync::Arc;
 
 #[derive(Clone, Copy)]
 struct Grab {
@@ -89,7 +90,7 @@ pub(crate) fn cancel_press_ctx(ctx: &egui::Context, hit: &mut Response) -> bool 
 }
 
 pub(super) fn hit(ui: &mut Ui, size: Vec2, interactive: bool) -> Response {
-    let sense = if interactive {
+    let sense = if interactive && ui.is_enabled() {
         Sense::click()
     } else {
         Sense::hover()
@@ -130,7 +131,7 @@ pub(super) fn show_switch(
     );
     let (old, target) = value.split();
     let interactive = target.is_some();
-    let sense = if interactive {
+    let sense = if interactive && ui.is_enabled() {
         Sense::click()
     } else {
         Sense::hover()
@@ -196,7 +197,11 @@ pub(super) fn show_switch(
         let thumb = ui.interact(
             Rect::from_center_size(center(position), Vec2::splat(diameter)),
             id.with("switch_thumb"),
-            Sense::click_and_drag() - Sense::focusable_noninteractive(),
+            if ui.is_enabled() {
+                Sense::click_and_drag() - Sense::focusable_noninteractive()
+            } else {
+                Sense::hover()
+            },
         );
         // Desktop draggable consumes 1/8 physical pixel on mouse drag start.
         // Keep the host's touch slop, including on a touch-up frame.
@@ -402,7 +407,12 @@ pub(super) fn paint_switch_track(
         corners.fill_with_overlay(painter, rect, 14., base, tint);
         return;
     }
-    let center = track_interior(base, tint);
+    // Rect::intersects also accepts a zero-width or zero-height clip through
+    // a visible row. Never build or keep an AA mesh alive in an empty viewport.
+    let clip = painter.clip_rect();
+    if !clip.is_positive() || !clip.intersects(rect) {
+        return;
+    }
     let feather = ui.ctx().tessellation_options(|opts| {
         if opts.feathering {
             opts.feathering_size_in_pixels * (1. / painter.pixels_per_point())
@@ -411,27 +421,106 @@ pub(super) fn paint_switch_track(
         }
     });
     if feather <= 0. {
-        corners.fill(painter, rect, 14., center);
+        corners.fill(painter, rect, 14., track_interior(base, tint));
         return;
     }
 
-    // Tessellate the capsule once. Keep its interior triangles, but draw the
-    // original base and indication separately wherever coverage is partial.
-    let points = corners.points(rect, 14.);
-    if points.len() < 3 {
-        return;
-    }
-    let mut path = egui::epaint::tessellator::Path::default();
-    path.add_line_loop(&points);
-    let mut mesh = egui::Mesh::default();
-    mesh.reserve_vertices(4 * points.len());
-    mesh.reserve_triangles(5 * points.len());
-    path.fill(feather, center, &mut mesh);
-
-    if let Some(mesh) = split_switch_fringe(mesh, base, tint) {
+    let mesh = crate::presented::with_cache(
+        ui.ctx(),
+        |_| (rect, corners, feather),
+        |cache: &mut SwitchTrackCache, geometry| cache.paint(geometry, base, tint),
+    );
+    if let Some(mesh) = mesh {
         painter.add(Shape::mesh(mesh));
     } else {
         corners.fill_with_overlay(painter, rect, 14., base, tint);
+    }
+}
+
+// One active track per context, independent of list length and animation
+// duration. Drop its buffers after the first unused presented frame.
+#[derive(Default)]
+struct SwitchTrackCache {
+    last: Option<SwitchTrack>,
+    used: bool,
+}
+
+impl egui::cache::CacheTrait for SwitchTrackCache {
+    fn update(&mut self) {
+        if !std::mem::take(&mut self.used) {
+            self.last = None;
+        }
+    }
+
+    fn len(&self) -> usize {
+        usize::from(self.last.is_some())
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+struct SwitchTrack {
+    geometry: (Rect, Squircle, f32),
+    colors: (Color32, Color32),
+    edge_start: usize,
+    mesh: Arc<egui::Mesh>,
+}
+
+impl SwitchTrackCache {
+    fn paint(
+        &mut self,
+        geometry: (Rect, Squircle, f32),
+        base: Color32,
+        tint: Color32,
+    ) -> Option<Arc<egui::Mesh>> {
+        self.used = true;
+        if let Some(track) = &mut self.last
+            && track.geometry == geometry
+        {
+            if track.colors != (base, tint) {
+                // Retained transition snapshots must keep their original colors.
+                // split_switch_fringe appends exactly one base/tint pair per
+                // solid endpoint. The original transparent vertices stay shared.
+                let mesh = Arc::make_mut(&mut track.mesh);
+                let (original, edges) = mesh.vertices.split_at_mut(track.edge_start);
+                let center = track_interior(base, tint);
+                for v in original {
+                    if v.color != Color32::TRANSPARENT {
+                        v.color = center;
+                    }
+                }
+                for pair in edges.as_chunks_mut::<2>().0 {
+                    pair[0].color = base;
+                    pair[1].color = tint;
+                }
+                track.colors = (base, tint);
+            }
+            return Some(Arc::clone(&track.mesh));
+        }
+
+        self.last = None;
+        let (rect, corners, feather) = geometry;
+        let points = corners.points(rect, 14.);
+        if points.len() < 3 {
+            return None;
+        }
+        let mut path = egui::epaint::tessellator::Path::default();
+        path.add_line_loop(&points);
+        let mut mesh = egui::Mesh::default();
+        mesh.reserve_vertices(4 * points.len());
+        mesh.reserve_triangles(5 * points.len());
+        path.fill(feather, track_interior(base, tint), &mut mesh);
+        let edge_start = mesh.vertices.len();
+        let mesh = Arc::new(split_switch_fringe(mesh, base, tint)?);
+        self.last = Some(SwitchTrack {
+            geometry,
+            colors: (base, tint),
+            edge_start,
+            mesh: Arc::clone(&mesh),
+        });
+        Some(mesh)
     }
 }
 

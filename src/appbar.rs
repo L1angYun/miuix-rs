@@ -865,6 +865,12 @@ impl Titles {
 
 impl TitleLine {
     pub(crate) fn paint(&self, ui: &Ui, painter: &egui::Painter, top: egui::Pos2) {
+        crate::typography::MeshLabels::paint_title(painter, &self.galley, || {
+            self.paint_line(ui, painter, top)
+        });
+    }
+
+    fn paint_line(&self, ui: &Ui, painter: &egui::Painter, top: egui::Pos2) {
         let line = &self.galley;
         // BasicText clips overflow to its own measured width inside the
         // bar viewport. egui keeps at least one glyph (or the ellipsis)

@@ -438,6 +438,7 @@ pub struct PullToRefreshState {
     velocity: f32,
     spline: Option<fling::Spline>,
     pending_header: f32,
+    coast_header_pass: Option<u64>,
     spring_velocity: f32,
     spring_time: Option<f64>,
     completed: f64,
@@ -1182,6 +1183,37 @@ mod tests {
             draw(vec![], &mut refreshing).state.phase,
             RefreshState::Idle
         );
+    }
+
+    #[test]
+    fn measuring_the_release_again_does_not_request_a_second_refresh() {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut refreshing = false;
+        let mut draw = |events, retry| {
+            let mut requests = Vec::new();
+            frame(&ctx, events, |ui| {
+                let out = PullToRefresh::new(&mut refreshing).show(ui, |_| ());
+                requests.push((out.state.phase, out.refresh_requested));
+                if retry && requests.len() == 1 {
+                    ui.ctx().request_discard("measure again on refresh release");
+                }
+            });
+            requests
+        };
+        let start = pos2(120., 80.);
+        let end = pos2(120., 180.);
+        draw(vec![], false);
+        draw(vec![Event::PointerMoved(start), button(start, true)], false);
+        draw(vec![Event::PointerMoved(end)], false);
+        assert_eq!(
+            draw(vec![button(end, false)], true),
+            [
+                (RefreshState::Refreshing, true),
+                (RefreshState::Refreshing, false)
+            ]
+        );
+        assert_eq!(draw(vec![], false), [(RefreshState::Refreshing, false)]);
     }
 
     #[test]

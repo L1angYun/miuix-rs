@@ -1417,30 +1417,35 @@ mod title_handoff {
     use super::*;
     use egui::TouchPhase::{self, End, Move, Start};
 
+    fn touch_events(batch: &[(TouchPhase, f32)]) -> Vec<Event> {
+        let mut events = Vec::new();
+        for &(phase, y) in batch {
+            let pos = pos2(100., y);
+            events.push(Event::Touch {
+                device_id: egui::TouchDeviceId(1),
+                id: egui::TouchId(1),
+                phase,
+                pos,
+                force: None,
+            });
+            if phase == End {
+                events.extend([button(pos, false), Event::PointerGone]);
+            } else {
+                events.push(Event::PointerMoved(pos));
+                if phase == Start {
+                    events.push(button(pos, true));
+                }
+            }
+        }
+        events
+    }
+
     // At 1 px/point return (logical travel, painted travel, clipped bottom).
     fn trace() -> impl FnMut(&[(TouchPhase, f32)]) -> (f32, f32, f32) {
         let mut scene = Scene::new();
         let mut offset = 0.;
         let mut draw = move |batch: &[(TouchPhase, f32)]| {
-            let mut events = Vec::new();
-            for &(phase, y) in batch {
-                let pos = pos2(100., y);
-                events.push(Event::Touch {
-                    device_id: egui::TouchDeviceId(1),
-                    id: egui::TouchId(1),
-                    phase,
-                    pos,
-                    force: None,
-                });
-                if phase == End {
-                    events.extend([button(pos, false), Event::PointerGone]);
-                } else {
-                    events.push(Event::PointerMoved(pos));
-                    if phase == Start {
-                        events.push(button(pos, true));
-                    }
-                }
-            }
+            let events = touch_events(batch);
             let out = scene.draw(events, |ui| {
                 OverscrollArea::vertical()
                     .scroll_offset(offset)
@@ -1458,6 +1463,108 @@ mod title_handoff {
         draw(&[]);
         draw(&[(Start, 300.)]);
         draw
+    }
+
+    #[test]
+    fn measuring_again_changes_only_the_pending_title_padding_through_impact() {
+        let replay = |mut offset: f32, retry: bool| {
+            let mut scene = Scene::new();
+            let mut draw = |batch: &[(TouchPhase, f32)], repeat: bool| {
+                let mut passes = Vec::new();
+                scene.draw(touch_events(batch), |ui| {
+                    let out = OverscrollArea::vertical()
+                        .scroll_offset(offset)
+                        .touch_slop(0.)
+                        .collapsing_header(74.)
+                        .show(ui, |list| {
+                            list.set_min_height(1600.);
+                            -list.min_rect().top()
+                        });
+                    offset = out.scroll.state.offset.y;
+                    passes.push((offset, out.scroll.inner, out.scrolling, out.rebounding));
+                    if repeat && passes.len() == 1 {
+                        ui.ctx().request_discard("measure with the updated title");
+                    }
+                });
+                passes
+            };
+            draw(&[], false);
+            draw(&[(Start, 40.)], false);
+            let up = draw(&[(Move, 60.), (End, 60.)], false);
+            let mut frames = Vec::new();
+            for _ in 0..12 {
+                let passes = draw(&[], retry);
+                let hit = passes[0].3;
+                frames.push(passes);
+                if hit {
+                    break;
+                }
+            }
+            (up.last().unwrap().0, frames)
+        };
+        // The same movement either stays inside the title or starts in the body.
+        for (start, handoff) in [(72., false), (80., true)] {
+            let (mut previous, single) = replay(start, false);
+            let (release, repeated) = replay(start, true);
+            assert_eq!(previous, release);
+            assert_eq!(single.len(), repeated.len());
+            assert!(single.len() > 2 && single.last().unwrap()[0].3);
+            for (i, (a, b)) in single.iter().zip(&repeated).enumerate() {
+                assert_eq!(a.len(), 1);
+                assert_eq!(b.len(), 2);
+                assert_eq!(a[0], b[0]);
+                let (target, painted, moving, hit) = a[0];
+                let expected = if handoff && i > 0 { target } else { previous };
+                // The terminal sample no longer has a spline, so the first
+                // placement can retain the previous fractional position.
+                let expected = if hit { expected } else { expected.round() };
+                assert!((painted - expected).abs() < 0.04);
+                assert_eq!(b[1], (target, target.round(), moving, hit));
+                previous = target;
+            }
+        }
+    }
+
+    #[test]
+    fn a_dormant_title_remainder_reports_rebound_only_after_impact() {
+        for (end, hits_top) in [(48.3, false), (54.3, true)] {
+            let mut scene = Scene::new();
+            let mut offset = 80.;
+            let mut draw = |scene: &mut Scene, batch: &[(TouchPhase, f32)]| {
+                let out = scene.draw(touch_events(batch), |ui| {
+                    OverscrollArea::vertical()
+                        .scroll_offset(offset)
+                        .touch_slop(0.)
+                        .collapsing_header(74.)
+                        .show(ui, |list| list.set_min_height(1600.))
+                });
+                offset = out.scroll.state.offset.y;
+                out
+            };
+            draw(&mut scene, &[]);
+            draw(&mut scene, &[(Start, 40.)]);
+            // Six pixels of body, then the title. Its reported consumption
+            // leaves a negative rounding remainder in both touch paths.
+            let up = draw(&mut scene, &[(Move, end), (End, end)]);
+            assert!(up.scrolling && !up.rebounding);
+            assert!(up.overscroll_offset < 0. && up.overscroll_offset > -1.);
+            let coast = draw(&mut scene, &[]);
+            assert!(coast.scrolling && !coast.rebounding);
+            assert!(coast.scroll.state.offset.y < up.scroll.state.offset.y);
+            assert_eq!(coast.overscroll_offset, up.overscroll_offset);
+
+            // Skip past the end of the decay. Contact queues a spring even
+            // before its first integration step. An in-range stop stays idle.
+            scene.now += 1.;
+            let late = draw(&mut scene, &[]);
+            assert!(!late.scrolling);
+            assert_eq!(late.scroll.state.offset.y == 0., hits_top);
+            assert_eq!(late.rebounding, hits_top);
+            assert_eq!(draw(&mut scene, &[]).rebounding, hits_top);
+            let settled = draw(&mut scene, &[]);
+            assert!(!settled.rebounding);
+            assert_eq!(settled.overscroll_offset, 0.);
+        }
     }
 
     #[test]

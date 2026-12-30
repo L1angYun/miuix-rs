@@ -35,7 +35,7 @@ pub struct TooltipPosition {
     pub anchor: Rect,
     /// Full viewport, including its origin.
     pub window: Rect,
-    /// Available rectangle after window frame and explicit safe insets.
+    /// Available rectangle after system, frame and explicit safe insets.
     pub bounds: Rect,
     /// Measured size including padding and caret, before animation.
     pub size: Vec2,
@@ -235,7 +235,9 @@ impl<'a, const RICH: bool> AnchoredTooltip<'a, RICH> {
         self
     }
 
-    /// Pass system bars, display cutout and host-frame insets in egui points.
+    /// Reserve additional edges in egui points, e.g. an overlay keyboard.
+    /// Each edge is combined by maximum with [crate::WindowInsets] and
+    /// [crate::WindowComponentFrame]. A resized viewport already excludes its keyboard.
     pub fn safe_insets(mut self, insets: SafeInsets) -> Self {
         self.safe_insets = insets;
         self
@@ -324,7 +326,11 @@ impl<'a, const RICH: bool> AnchoredTooltip<'a, RICH> {
             .unwrap_or_else(|| TooltipState::for_anchor(anchor))
             .key(ctx);
         let window = ctx.screen_rect();
-        let mut safe = self.safe_insets.apply(window);
+        // The popup has its own window-relative layout even when the anchor's
+        // ancestors have already consumed the system bars and display cutout.
+        let mut safe = crate::WindowInsets::safe_insets(ui)
+            .apply(window)
+            .intersect(self.safe_insets.apply(window));
         if let Some(frame) = crate::WindowComponentFrame::of(ui) {
             safe = safe.intersect(frame.bounds(window));
         }
@@ -358,27 +364,14 @@ impl<'a, const RICH: bool> AnchoredTooltip<'a, RICH> {
         } else {
             state.size.min(limit)
         };
-        let placement = TooltipPosition {
-            anchor: anchor.rect,
-            window,
-            bounds: safe,
-            size: estimate,
-            rtl: crate::controls::reading_rtl(ui),
-            gap,
-            positioning: self.position,
-        };
-        // Give a custom body the entire safe area for measurement. Never
-        // expose the estimated size to a provider or clip a newly wrapped row.
-        let initial = if self.provider.is_some() {
-            safe.min
-        } else {
-            placement.default_position()
-        };
         let layer = LayerId::new(Order::Tooltip, id);
         let active = state.open() && self.focusable;
         let measured = Area::new(id)
             .order(layer.order)
-            .fixed_pos(initial)
+            // Area clips children before the layer is moved. Measuring at a
+            // position based on the previous size can cut off newly wrapped
+            // rows when the viewport shrinks and the popup changes sides.
+            .fixed_pos(safe.min)
             .default_size(estimate)
             .constrain_to(safe)
             .interactable(active)
@@ -398,7 +391,7 @@ impl<'a, const RICH: bool> AnchoredTooltip<'a, RICH> {
                 // across that boundary for both built-in and custom content.
                 TextStyles::of(ui)
                     .scope(popup, |popup| {
-                        self.surface(popup, limit, colors, content, on_action)
+                        self.surface(popup, ui, limit, colors, content, on_action)
                     })
                     .inner
             });
@@ -415,8 +408,13 @@ impl<'a, const RICH: bool> AnchoredTooltip<'a, RICH> {
             ctx.request_repaint();
         }
         let target = TooltipPosition {
+            anchor: anchor.rect,
+            window,
+            bounds: safe,
             size: state.size,
-            ..placement
+            rtl: crate::controls::reading_rtl(ui),
+            gap,
+            positioning: self.position,
         }
         .resolve(self.provider);
         let shift = target.min - out.response.rect.min;
@@ -433,6 +431,12 @@ impl<'a, const RICH: bool> AnchoredTooltip<'a, RICH> {
             target.center().to_vec2() - out.response.rect.center().to_vec2() * scale,
             scale,
         );
+        if active {
+            // A focused editor emitted screen coordinates while measuring,
+            // before this pass resolved the anchor and the animation scale.
+            let recorded = ctx.layer_transform_to_global(layer).unwrap_or_default();
+            crate::input::transform::replay_ime(ctx, layer, recorded, transform);
+        }
         ctx.set_transform_layer(layer, transform);
         state.bounds = Some(transform * out.response.rect);
         out.response.rect = target;
@@ -451,6 +455,7 @@ impl<'a, const RICH: bool> AnchoredTooltip<'a, RICH> {
     fn surface<R>(
         self,
         ui: &mut Ui,
+        owner: &Ui,
         limit: Vec2,
         colors: RichTooltipColors,
         content: impl FnOnce(&mut Ui, Color32) -> R,
@@ -474,6 +479,7 @@ impl<'a, const RICH: bool> AnchoredTooltip<'a, RICH> {
         let bg = ui.painter().add(Shape::Noop);
         let mut inner = ui.new_child(
             UiBuilder::new()
+                .ui_stack_info(crate::window::insets::overlay_info(owner))
                 .max_rect(space)
                 .layout(Layout::top_down(Align::Min)),
         );

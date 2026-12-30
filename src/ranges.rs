@@ -332,10 +332,14 @@ impl RangeSlider<'_> {
         let mut regions = [rect; 2];
         regions[usize::from(rtl)].max.x = split;
         regions[usize::from(!rtl)].min.x = split;
-        let mut thumbs = [0_usize, 1]
-            .map(|i| ui.interact(regions[i], layout.id.with(i), Sense::click_and_drag()));
-
         let enabled = ui.is_enabled();
+        let sense = if enabled {
+            Sense::click_and_drag()
+        } else {
+            Sense::hover()
+        };
+        let mut thumbs = [0_usize, 1].map(|i| ui.interact(regions[i], layout.id.with(i), sense));
+
         let mut active = None;
         let mut pressing = None;
         let gesture = thumbs

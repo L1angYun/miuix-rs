@@ -39,6 +39,13 @@ pub struct Examples {
     pub preferences_fields: bool,
 }
 
+#[derive(Default)]
+pub(crate) struct ContentOutput {
+    pub message: Option<String>,
+    /// Home and End move the entire page, including its adaptive title.
+    pub page_edge: Option<egui::Align>,
+}
+
 const COMPONENT_END: f32 = 12.;
 
 impl Examples {
@@ -52,11 +59,11 @@ impl Examples {
     #[cfg(test)]
     pub fn show(&mut self, ui: &mut Ui, route: &str) -> Option<String> {
         if route == "PullToRefresh" {
-            return self.show_content(ui, route);
+            return self.show_content(ui, route).message;
         }
         let feedback = miuix::VerticalScrollBar::new()
             .id_salt(route)
-            .show(ui, |ui| self.show_content(ui, route))
+            .show(ui, |ui| self.show_content(ui, route).message)
             .inner;
         self.show_overlay(ui, route);
         feedback
@@ -69,28 +76,29 @@ impl Examples {
         }
     }
 
-    pub(crate) fn show_content(&mut self, ui: &mut Ui, route: &str) -> Option<String> {
+    pub(crate) fn show_content(&mut self, ui: &mut Ui, route: &str) -> ContentOutput {
         ui.spacing_mut().item_spacing = vec2(12., 0.);
         ui.style_mut().override_font_id = Some(FontId::proportional(17.));
         if route == "PullToRefresh" {
             self.show_refresh(ui, true);
-            return None;
+            return ContentOutput::default();
         }
         ui.set_width(ui.available_width());
-        let mut feedback = None;
+        let mut output = ContentOutput::default();
         match route {
             "Dialog" => self.dialog.show(ui),
             "BottomSheet" => self.sheet.show(ui),
             "Snackbar" => self.snacks.show(ui),
             "Slider" => self.sliders.show(ui),
-            "ColorPicker" => feedback = self.picker.show(ui, false),
-            "ColorPalette" => feedback = self.palette.show(ui, true),
+            "ColorPicker" => output.message = self.picker.show(ui, false),
+            "ColorPalette" => output.message = self.palette.show(ui, true),
             "NumberPicker" => self.numbers.show(ui),
             "Preferences" => {
                 let end = std::mem::take(&mut self.preferences_end);
                 let fields = std::mem::take(&mut self.preferences_fields);
-                let offset = self.preferences.show(ui, end);
-                if fields && !end {
+                let (offset, edge) = self.preferences.show(ui, end);
+                output.page_edge = edge;
+                if fields && edge.is_none() {
                     // LazyColumn.scrollToItem keeps the leading content padding.
                     // Align with the first heading even below an adaptive bar.
                     let mut section = ui.min_rect();
@@ -105,7 +113,7 @@ impl Examples {
             _ => {}
         }
         ui.add_space(COMPONENT_END);
-        feedback
+        output
     }
 }
 
@@ -323,7 +331,14 @@ fn slider_row<T: Copy + PartialEq>(
             bottom: if label.is_some() { 0 } else { 16 },
             ..Margin::same(16)
         })
-        .bottom_action(|ui| slider(ui, value))
+        .bottom_action(|ui| {
+            use egui::emath::GuiRounding;
+            // Compose places the track on a physical pixel. Snap the slot
+            // before allocation so the thumb and both caps move together.
+            let top = ui.cursor().top().round_ui();
+            ui.add_space(miuix::typography::platform_dp(ui, top) - top);
+            slider(ui, value);
+        })
         .show(ui, |ui| {
             let format = label?;
             let style = miuix::typography::TextStyles::of(ui).body2;
@@ -638,7 +653,24 @@ impl Numbers {
                                 separator(ui);
                                 let last = last_day(self.year, self.month);
                                 self.day = self.day.min(last);
-                                pick(ui, &mut self.day, 1..=last, day);
+                                // A month scroll can still be settling when the day
+                                // drag starts. Keep its raw index across shorter months.
+                                let mut supplied = self.day;
+                                let mut days = NumberPicker::new(&mut supplied, 1..=last)
+                                    .controlled(true)
+                                    .on_value_change(|d| self.day = d);
+                                if self.leading_zero {
+                                    days = days.label(|d| format!("{d:02}"));
+                                }
+                                column(ui, days, day);
+                                // Dragging already paints the preview. Echo discrete
+                                // inputs before painting the selected date and wheel.
+                                if self.day != supplied && !ui.input(|i| i.pointer.primary_down()) {
+                                    ui.ctx().request_discard("Confirm the selected day");
+                                    if !ui.ctx().will_discard() {
+                                        ui.ctx().request_repaint();
+                                    }
+                                }
                             }
                             _ => pick(ui, &mut self.weekday, 1..=7, width),
                         }
@@ -773,8 +805,8 @@ impl Preferences {
         ]
     };
 
-    /// Return the measured distance from the first heading to TextFieldPreference.
-    fn show(&mut self, ui: &mut Ui, jump_to_menus: bool) -> f32 {
+    /// Return the measured distance to TextFieldPreference and any page shortcut.
+    fn show(&mut self, ui: &mut Ui, jump_to_menus: bool) -> (f32, Option<egui::Align>) {
         let first = ui.cursor().top();
         self.field_scope = ui.make_persistent_id("network-fields");
         let jump = self.scroll_shortcut(ui, jump_to_menus);
@@ -966,7 +998,7 @@ impl Preferences {
             contents.max.y += COMPONENT_END;
             ui.scroll_to_rect_animation(contents, Some(edge), egui::style::ScrollAnimation::none());
         }
-        fields_offset
+        (fields_offset, jump)
     }
 
     fn volume_dialog(&mut self, ctx: &egui::Context) {
@@ -1255,6 +1287,87 @@ mod tests {
                 .collect();
             frame(&mut picker, moves);
             assert_eq!((picker.year, picker.month, picker.day), expected);
+        }
+    }
+
+    #[test]
+    fn a_month_scroll_finishing_under_a_day_drag_keeps_the_wrapped_index() {
+        use egui::{Event, Modifiers, MouseWheelUnit, PointerButton, Pos2, RawInput};
+
+        for (year, expected_day) in [(1900, 5), (2000, 4)] {
+            let ctx = egui::Context::default();
+            let mut picker = Numbers {
+                demo: 1,
+                year,
+                month: 1,
+                day: 31,
+                ..Default::default()
+            };
+            let frame = |picker: &mut Numbers, events| {
+                ctx.run(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(360., 840.))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| picker.show(ui));
+                    },
+                )
+            };
+            let idle = frame(&mut picker, vec![]);
+            let center = |label: &str| {
+                idle.shapes
+                    .iter()
+                    .find_map(|item| match &item.shape {
+                        egui::Shape::Text(t) if t.galley.text() == label => {
+                            Some(t.pos + t.galley.rect.center().to_vec2())
+                        }
+                        _ => None,
+                    })
+                    .expect("selected date column")
+            };
+            let month = center("01");
+            let day = center("31");
+            let step = vec2(0., picker.height);
+            // One smoothed wheel packet crosses half a row after the day
+            // drag starts. No synthetic writes to the month or day model.
+            frame(
+                &mut picker,
+                vec![
+                    Event::PointerMoved(month),
+                    Event::MouseWheel {
+                        unit: MouseWheelUnit::Point,
+                        delta: vec2(0., -26.),
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+            frame(
+                &mut picker,
+                vec![
+                    Event::PointerMoved(day),
+                    Event::PointerButton {
+                        pos: day,
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+            frame(&mut picker, vec![Event::PointerMoved(day - step)]);
+            assert_eq!((picker.month, picker.day), (1, 1));
+            for _ in 0..10 {
+                frame(&mut picker, vec![]);
+                if picker.month == 2 {
+                    break;
+                }
+            }
+            assert_eq!((picker.month, picker.day), (2, 1));
+            // The second movement reaches raw index 32. In February its
+            // label is 1 + (32 % 28) or 1 + (32 % 29), without another DOWN.
+            frame(&mut picker, vec![Event::PointerMoved(day - step * 2.)]);
+            assert_eq!((picker.month, picker.day), (2, expected_day));
         }
     }
 

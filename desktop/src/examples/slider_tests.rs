@@ -21,8 +21,7 @@ fn demo_columns_distribute_both_signs_of_pixel_remainder() {
     }
 }
 
-#[test]
-fn vertical_tracks_and_two_line_captions_use_the_same_weighted_columns() {
+fn compact_slider_frame() -> (Context, RawInput, f32) {
     use miuix::typography::{FontWeight, set_platform_metrics};
     let ctx = Context::default();
     let mut fonts = egui::FontDefinitions::default();
@@ -40,6 +39,42 @@ fn vertical_tracks_and_two_line_captions_use_the_same_weighted_columns() {
         .get_mut(&input.viewport_id)
         .unwrap()
         .native_pixels_per_point = Some(scale);
+    (ctx, input, scale)
+}
+
+#[test]
+fn horizontal_track_edges_land_on_physical_rows_after_fractional_headers() {
+    let (ctx, input, scale) = compact_slider_frame();
+    let out = ctx.run(input, |ctx| {
+        CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+            ui.add_space(25.75 / scale);
+            slider_row(ui, "Value", &mut 0.3, Some(percent), |ui, value| {
+                ui.add(Slider::new(value, 0.0..=1.0));
+            });
+            slider_row(ui, "Range", &mut [0.2, 0.8], None, |ui, value| {
+                ui.add(RangeSlider::new(value, 0.0..=1.0));
+            });
+        });
+    });
+    let mut count = 0;
+    for shape in out.shapes {
+        if let Shape::Path(path) = shape.shape {
+            let r = Rect::from_points(&path.points);
+            if r.width() * scale > 500. && (r.height() * scale - 49.).abs() < 0.1 {
+                for edge in [r.top(), r.bottom()] {
+                    let px = edge * scale;
+                    assert!((px - px.round()).abs() < 0.03, "{px}");
+                }
+                count += 1;
+            }
+        }
+    }
+    assert_eq!(count, 2);
+}
+
+#[test]
+fn vertical_tracks_and_two_line_captions_use_the_same_weighted_columns() {
+    let (ctx, input, scale) = compact_slider_frame();
     let out = ctx.run(input, |ctx| {
         CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
             // Preserve the fractional start of the compact demo after its

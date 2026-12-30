@@ -30,6 +30,7 @@
 //! # }
 //! ```
 
+mod affine;
 mod blend;
 mod capabilities;
 mod chain;
@@ -42,6 +43,7 @@ mod software;
 #[cfg(test)]
 mod tests;
 
+pub use affine::{BackdropQuad, BackdropTransform};
 pub use capabilities::{
     RenderAdapter, RenderCapabilities, RenderDevice, RenderTarget, is_render_effect_supported,
 };

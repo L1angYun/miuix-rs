@@ -527,7 +527,11 @@ fn committing_a_cascading_popup_preview_does_not_move_the_sheet_below() {
         let parent = (true, true, None, Some(rest));
         assert_eq!(draw(false, 0., Some(Key::ArrowRight)), child);
         assert_eq!(draw(false, 0.5, None), child);
+        assert_eq!(draw(false, 0., None), child);
+        assert_eq!(draw(false, 0.5, None), child);
         assert_eq!(draw(false, 0.5, Some(key)), parent);
+        assert_eq!(draw(false, 0., None), parent);
+        assert_eq!(draw(false, 0.5, None), parent);
         assert_eq!(draw(false, 0., None), parent);
         assert_eq!(draw(false, 0.5, None), parent);
         let committed = draw(false, 0.5, Some(key));

@@ -319,6 +319,87 @@ fn activating_keys_commit_only_on_matched_release_and_report_one_accessible_clic
 }
 
 #[test]
+fn reordered_destinations_keep_focus_held_keys_and_tint_but_replaced_labels_do_not() {
+    use std::cell::Cell;
+    for duplicate_labels in [false, true] {
+        let ctx = Context::default();
+        let draw = |labels: [&str; 3], mut selected: usize, events: Vec<Event>| {
+            let mut id = None;
+            let mut activated = Vec::new();
+            let tint = Cell::new(None);
+            let _ = ctx.run(
+                RawInput {
+                    events,
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(256., 180.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        ui.style_mut().animation_time = 0.15;
+                        let titles = if duplicate_labels {
+                            ["Page"; 3]
+                        } else {
+                            labels
+                        };
+                        let mut bar = GlassNavigationBar::new(&mut selected, &titles)
+                            .selected_color(Color32::BLUE)
+                            .unselected_color(Color32::GRAY)
+                            .controlled(true)
+                            .on_select(|i| activated.push(i))
+                            .icon_painter(|_, _, _, color, active| {
+                                if active {
+                                    tint.set(Some(color));
+                                }
+                            });
+                        if duplicate_labels {
+                            for (i, label) in labels.iter().enumerate() {
+                                bar = bar.content_description(i, label);
+                            }
+                        }
+                        let response = ui.add(bar);
+                        id = Some(response.id.with(("glass", 3usize, false, false)));
+                    });
+                },
+            );
+            (id.unwrap(), tint.get(), activated)
+        };
+        let before = ["Home", "Icon", "Color"];
+        let after = ["Home", "Color", "Icon"];
+        let (id, _, _) = draw(before, 1, vec![]);
+        // Move Icon left on the very frame Tab is pressed. Home now
+        // occupies Icon's old slot and must not be skipped by focus wrap.
+        let left = ["Icon", "Home", "Color"];
+        ctx.memory_mut(|m| m.request_focus(id.with(1usize)));
+        draw(left, 0, vec![key(Key::Tab, true), key(Key::Tab, false)]);
+        let events = vec![key(Key::Enter, true), key(Key::Enter, false)];
+        assert_eq!(draw(left, 0, events).2, [1]);
+        draw(before, 1, vec![]);
+        ctx.memory_mut(|m| m.request_focus(id.with(1usize)));
+        draw(before, 1, vec![key(Key::Enter, true)]);
+        let (_, tint, _) = draw(after, 2, vec![]);
+        assert_eq!(tint, Some(Color32::BLUE));
+        assert!(ctx.memory(|m| m.has_focus(id.with(1usize))));
+        assert_eq!(draw(after, 2, vec![key(Key::Enter, false)]).2, [2]);
+
+        // A translated title or description changes Compose's value key.
+        // Do not pass a pending release on to an unrelated replacement.
+        draw(after, 2, vec![key(Key::Space, true)]);
+        let translated = ["Accueil", "Couleur", "Icône"];
+        assert!(
+            draw(translated, 2, vec![key(Key::Space, false)])
+                .2
+                .is_empty()
+        );
+        assert!(!ctx.memory(|m| m.has_focus(id.with(1usize))));
+
+        // The capsule still owns its drag across a label change.
+        draw(translated, 2, mouse(Start, 48.));
+        draw(before, 1, mouse(Move, 208.));
+        assert_eq!(draw(before, 1, mouse(End, 208.)).2, [2]);
+    }
+}
+
+#[test]
 fn keyboard_navigation_moves_focus_without_transferring_a_held_key() {
     let mut s = Scene::default();
     s.frame(vec![]);

@@ -26,6 +26,7 @@ impl Clone for Bars {
 pub(super) struct Session {
     pub(super) motion: Motion,
     pub(super) content: Vec<Content>,
+    pub(super) keys: Vec<(Id, usize)>,
     pub(super) hits: Vec<Response>,
     pub(super) extra_touches: Vec<super::Contact>,
 }
@@ -84,9 +85,75 @@ impl Session {
         existing.unwrap_or_else(|| Self {
             motion: Motion::new(target),
             content: vec![Content::default(); count],
+            keys: Vec::new(),
             hits: Vec::with_capacity(count),
             extra_touches: Vec::new(),
         })
+    }
+
+    // Keep each surviving item ID stable as well as its tint. Tab traversal
+    // uses the previous frame's focused ID, even after request_focus.
+    pub(super) fn align_items(
+        &mut self,
+        ctx: &Context,
+        row: Id,
+        count: usize,
+        key: impl Fn(usize) -> Id,
+    ) {
+        if self.keys.is_empty() {
+            self.keys.extend((0..count).map(|i| (key(i), i)));
+            return;
+        }
+        let same_count = self.keys.len() == count;
+        if same_count && (0..count).all(|i| self.keys[i].0 == key(i)) {
+            return;
+        }
+        let mut moved = vec![None; self.keys.len()];
+        let mut next = vec![Content::default(); count];
+        let mut keys: Vec<_> = (0..count).map(|i| (key(i), i)).collect();
+        for (i, (key, token)) in keys.iter_mut().enumerate() {
+            // Match indistinguishable destinations in occurrence order.
+            if let Some(old) =
+                (0..self.keys.len()).find(|&j| moved[j].is_none() && self.keys[j].0 == *key)
+            {
+                moved[old] = Some(i);
+                next[i] = std::mem::take(&mut self.content[old]);
+                if same_count {
+                    *token = self.keys[old].1;
+                }
+            } else if same_count {
+                *token = count; // Assigned a vacated ID below.
+            }
+        }
+        if same_count {
+            // Recycle removed IDs so a capsule-level pointer drag survives
+            // even a translation. Never pass keyboard focus to a replacement.
+            let free = self
+                .keys
+                .iter()
+                .zip(&moved)
+                .filter_map(|(item, new)| new.is_none().then_some(item.1));
+            let replacements = keys.iter_mut().filter(|item| item.1 == count);
+            ctx.memory_mut(|memory| {
+                for (item, token) in replacements.zip(free) {
+                    item.1 = token;
+                    memory.surrender_focus(row.with(token));
+                }
+            });
+        }
+        self.content = next;
+        self.keys = keys;
+        // A count change also replaces the row ID and cancels its input.
+        if moved.len() != count {
+            return;
+        }
+        let map = |index: usize| moved[index];
+        let state = &mut self.motion;
+        state.armed = state.armed.map(|index| index.and_then(map));
+        state.focus_target = state.focus_target.and_then(map);
+        state.feedback = state
+            .feedback
+            .and_then(|(i, changed)| map(i).map(|j| (j, changed)));
     }
 
     pub(super) fn save(mut self, ctx: &Context, key: (ViewportId, Id)) {
@@ -110,6 +177,17 @@ impl Session {
 mod tests {
     use super::*;
     use crate::GlassNavigationBar;
+
+    #[test]
+    fn indistinguishable_items_keep_their_occurrence_order() {
+        let ctx = Context::default();
+        let id = Id::new("items");
+        let mut row = Session::take(&ctx, (ViewportId::ROOT, id), 3, [3., 93.]);
+        row.align_items(&ctx, id, 3, |i| Id::new(["A", "A", "B"][i]));
+        row.motion.armed = [Some(0), Some(1)];
+        row.align_items(&ctx, id, 3, |i| Id::new(["B", "A", "A"][i]));
+        assert_eq!(row.motion.armed, [Some(1), Some(2)]);
+    }
 
     #[test]
     fn new_transition_ids_release_the_old_rows_and_reuse_live_buffers() {

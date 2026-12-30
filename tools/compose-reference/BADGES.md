@@ -32,3 +32,25 @@ python -B -X utf8 $tool --recorded target/badge-run/compose --rust $badge $glass
 - `ink` 比较字形覆盖达到 128/255 的像素数和包围框。`masks` 逐像素比较覆盖量。前者一致仍然可能有抗锯齿差异。Rust 读取纹理上传内容，不包含 GPU 的后续采样或系统色彩管理。
 - 玻璃悬浮栏在 220 dp 容器中测量首项和末项。每个密度和字体倍率都测试左右两种阅读方向，共 36 组。位置相对于栏体左上角，右、下边界不含在内。另在 Rust 上验证一遍图标位置和截去部分徽标时的实际裁剪。
 - 内容角标按 1.3 em 设置行高，将系统字体倍率限制在 1.2。只有角标文字受此上限约束。底栏文字仍按自己的倍率排版，所以更大的字体依然可能增加栏高。
+
+## 贴底导航
+
+[布局采集器](NavigationBadgeMetrics.kt)和[逐帧采集器](NavigationBadgeMotion.kt)在上游桌面场景中读取栏体宽高、每个导航项和角标的边界。Rust 端用同一个[示例程序](../../examples/navigation_badge_metrics.rs)输出对应的物理像素。表格每行代表一个导航项在一个采样时刻的记录。相同行数不能代表文字颜色、抗锯齿或背景效果一致。
+
+沿用上面的字体目录和编译环境，另建两份输出。两种录制的表头、时钟和清单不同，各自复测时都可以把 `--source ../miuix` 换成对应的 `--recorded <原输出>/compose`。
+
+```powershell
+cargo build --locked --example navigation_badge_metrics
+$nav = 'tools/compose-reference/navigation_badges.py'
+$exe = 'target/debug/examples/navigation_badge_metrics.exe'
+python -B -X utf8 $nav --source ../miuix --rust $exe --output target/nav-badges
+python -B -X utf8 $nav --motion --source ../miuix --rust $exe --output target/nav-motion
+```
+
+默认输出 `metrics.json`。测试 3、4、5 个导航项，双向布局，三档密度和三档字体倍率，覆盖图文、纯图标和只显示选中项文字。每组选择 9 个时刻。B27 对照 [40b062d](https://github.com/compose-miuix-ui/miuix/commit/40b062d86f0d8708cf16680ce57e3360e1f5f420) 时，静止 1,944 条、切换 2,592 条、补间 1,296 条，合计 5,832 条记录的三组几何读数都相同。
+
+`--motion` 输出 `motion.json`，只测选中项显示文字的模式。[独立校验](navigation_badge_motion.py)核对纳秒时间、选中项、系统底部预留量和预期记录集合。以 60、90、120 Hz 分别测量连续改选、单独改变系统留白、两者同时发生。每种时钟使用四组密度和字号组合。此处的刷新率是输入时钟，实际机器的吞吐量另行测量。
+
+B27 的 40,608 条记录中，栏体和导航项全部相同，40,602 条角标边界相同。其余 6 条均出现在 90 Hz 的组合场景。密度、字体倍率都为 1 时，第 22 帧的中间项角标上下边各低 1 像素。三个项数与两个阅读方向都复现，未放宽容差。
+
+通用角标的 45 组布局和墨迹统计都相同，39 组覆盖掩码相同。玻璃栏另测的 36 组边界也都相同。

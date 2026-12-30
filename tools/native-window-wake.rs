@@ -81,11 +81,12 @@ fn main() {
     let app = tauri::Builder::default()
         .setup(move |app| {
             let mut checked_tag = 0;
+            let mut expected_zoom = 1.25;
             NativeWindow::new("Worker wake probe")
                 .visible(false)
                 .render_when_hidden(true)
                 .inner_size(420., 740.)
-                .configure(|ctx| ctx.options_mut(|o| o.zoom_factor = 1.25))
+                .configure(|ctx| NativeWindow::request_zoom(ctx, 1.25))
                 .attach(app, move |ctx: &egui::Context, win: &tauri::Window| {
                     let at = Instant::now();
                     let tag = ui_model.load(Ordering::Acquire);
@@ -102,25 +103,35 @@ fn main() {
                     if ctx.current_pass_index() != 0 {
                         return;
                     }
+                    // Include the initial layout and the first frame after each request.
+                    if ctx.zoom_factor() != expected_zoom
+                        || ctx.native_pixels_per_point().map(|n| n * expected_zoom)
+                            != Some(ctx.pixels_per_point())
+                    {
+                        let _ = tx.send(Err("native input batch used the wrong zoom"));
+                        return;
+                    }
                     // Each worker wake follows a quiet interval. Check the actual
                     // client pixels, independent of the platform's window sizing.
                     if tag != checked_tag {
-                        let expected = if matches!(tag, 2 | 3) { 0.8 } else { 1.25 };
                         let client = win
                             .inner_size()
                             .ok()
                             .map(|s| egui::vec2(s.width as f32, s.height as f32));
                         let painted = (ctx.screen_rect().size() * ctx.pixels_per_point()).round();
-                        if ctx.zoom_factor() != expected || client != Some(painted) {
-                            let _ = tx.send(Err("zoom or physical client extent mismatch"));
+                        if client != Some(painted) {
+                            let _ = tx.send(Err("physical client extent mismatch"));
                             return;
                         }
                         checked_tag = tag;
-                        // egui commits the new zoom on a subsequent pass.
-                        match tag {
-                            1 => ctx.set_zoom_factor(0.8),
-                            3 => ctx.set_zoom_factor(1.25),
-                            _ => {}
+                        if matches!(tag, 1 | 3) {
+                            let next = if tag == 1 { 0.8 } else { 1.25 };
+                            NativeWindow::request_zoom(ctx, next);
+                            if ctx.zoom_factor() != expected_zoom {
+                                let _ = tx.send(Err("zoom changed inside the current batch"));
+                                return;
+                            }
+                            expected_zoom = next;
                         }
                     }
                     let hidden = |w: &tauri::Window| {

@@ -492,7 +492,17 @@ impl PullToRefreshState {
         // Translating the entire viewport would crop its lower edge while
         // expanding the title. Keep the full precision for the next move.
         let mut paint_to = scroll_to.map(|target| {
-            let previous = (target - self.pending_header).max(0.);
+            // The first layout can still have the old padding. An actual
+            // remeasure of this list sees the updated bar at the same time.
+            let padding = if self
+                .coast_header_pass
+                .is_some_and(|pass| pass != ui.ctx().cumulative_pass_nr())
+            {
+                0.
+            } else {
+                self.pending_header
+            };
+            let previous = (target - padding).max(0.);
             // A settled LazyColumn still places its first visible item at
             // an integer pixel. Otherwise the final fractional offset can
             // put later rows across a glyph rounding boundary. Keep the
@@ -625,7 +635,7 @@ impl PullToRefreshState {
             scrolling: self.is_dragging() || self.velocity != 0.,
             wheel_delta,
             overscroll_offset: self.edge.offset * input.direction,
-            rebounding: !self.is_dragging() && self.edge.active(),
+            rebounding: !self.is_dragging() && self.edge.rebounding(density),
         }
     }
 }
@@ -720,7 +730,7 @@ impl OverscrollEffect {
             offset[axis] = state.offset;
             out.overscroll_offset[axis] = state.edge.offset;
             out.translation[axis] = state.translation(density);
-            out.rebounding[axis] = !state.is_dragging() && state.edge.active();
+            out.rebounding[axis] = !state.is_dragging() && state.edge.rebounding(density);
             ui.data_mut(|data| *data.get_temp_mut_or_default(input.id) = state);
         }
         out.in_progress = OverscrollState::report(ui, out.overscroll_offset);

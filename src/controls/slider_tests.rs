@@ -51,7 +51,7 @@ fn custom_slider_colors_apply_to_both_tracks_and_only_the_requested_widget() {
                 background: Color32::GREEN,
                 disabled_background: Color32::BLUE,
                 thumb: Color32::WHITE,
-                disabled_thumb: Color32::from_white_alpha(150),
+                disabled_thumb: Color32::from_rgba_unmultiplied(255, 195, 0, 51),
                 key_point: Color32::GRAY,
                 key_point_foreground: Color32::BLACK,
             };
@@ -96,13 +96,12 @@ fn custom_slider_colors_apply_to_both_tracks_and_only_the_requested_widget() {
                     custom.key_point,
                 )
             } else {
-                let t = custom.disabled_thumb;
                 (
                     custom.disabled_background,
                     custom.disabled_foreground,
-                    t,
-                    t.gamma_multiply(0.6),
-                    t.gamma_multiply(0.3),
+                    custom.disabled_thumb,
+                    Color32::from_rgba_unmultiplied(255, 195, 0, 31),
+                    Color32::from_rgba_unmultiplied(255, 195, 0, 15),
                 )
             };
             let mut expected = vec![bg, fg, selected, unselected, unselected, thumb];

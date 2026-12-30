@@ -91,6 +91,7 @@ impl Page {
                                 egui::style::ScrollAnimation::none(),
                             );
                         }
+                        None
                     },
                 );
                 let wide = crate::demo::Demo::is_wide_screen(ctx);
@@ -436,6 +437,7 @@ fn clipped_header_keeps_list_geometry_without_painting_titles_or_material() {
                         |list| {
                             origin = list.next_widget_position().y;
                             list.add_space(1800.);
+                            None
                         },
                     );
                 });

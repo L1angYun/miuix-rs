@@ -1377,6 +1377,27 @@ fn a_scrolling_pill_keeps_keyboard_focus_with_the_label_until_removed() {
 }
 
 #[test]
+fn disabling_a_glass_row_for_one_frame_cancels_space_even_if_focus_returns() {
+    for mode in [Mode::Pills, Mode::Scroll, Mode::Segmented] {
+        let mut tabs = Tabs::new(mode, false);
+        tabs.run(vec![]);
+        tabs.key(Key::Tab);
+        tabs.run(vec![]);
+        let owner = tabs.ctx.memory(|m| m.focused().unwrap());
+        tabs.run(vec![key_event(Key::Space, true)]);
+        tabs.enabled = false;
+        tabs.run(vec![]);
+        assert!(!tabs.ctx.memory(|m| m.has_focus(owner)));
+        tabs.enabled = true;
+        tabs.ctx.memory_mut(|m| m.request_focus(owner));
+        tabs.run(vec![key_event(Key::Space, false)]);
+        assert!(tabs.selections.is_empty() && !tabs.clicked);
+        tabs.key(Key::Space);
+        assert_eq!(tabs.selections, [0]);
+    }
+}
+
+#[test]
 fn keyboard_activation_requires_a_matching_press_on_the_same_tab() {
     for mode in [Mode::Pills, Mode::Scroll, Mode::Segmented] {
         for key in [Key::Space, Key::Enter] {

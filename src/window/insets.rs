@@ -198,5 +198,18 @@ impl Scope {
     }
 }
 
+/// Keep window information available to nested popups across a detached Ui
+/// boundary. Forward the original scope without applying padding here.
+pub(crate) fn overlay_info(owner: &Ui) -> UiStackInfo {
+    let mut info = crate::menus::direction_info(crate::controls::reading_rtl(owner));
+    if let Some(frame) = crate::WindowComponentFrame::of(owner) {
+        info = frame.attach(info);
+    }
+    if let Some(scope) = Scope::of(owner) {
+        info = info.with_tag_value(Scope::TAG, scope);
+    }
+    info
+}
+
 #[cfg(test)]
 mod tests;

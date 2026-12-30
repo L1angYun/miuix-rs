@@ -295,6 +295,10 @@ fn visibility_changes_preserve_the_docks_selected_label_tween() {
         scene.at(0.);
         scene.page = 1;
         scene.at(1.);
+        let outgoing = home_alpha(&scene).expect("outgoing Home caption on selection");
+        // The 300 ms label tween starts at the next frame-clock sample.
+        scene.at(1.01);
+        assert_eq!(home_alpha(&scene), Some(outgoing));
         scene.at(1.1);
         let before = home_alpha(&scene).expect("outgoing Home caption");
         assert!((1..255).contains(&before));

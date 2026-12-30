@@ -3,7 +3,7 @@
 //
 // Adapted from the Apache-2.0 SquircleGeometry.kt and SquirclePath.kt.
 
-use super::corner_span;
+use super::{DEFAULT_EXTENSION, corner_span};
 use egui::{Pos2, Rect, Vec2, pos2, vec2};
 use std::{
     cell::RefCell,
@@ -11,12 +11,55 @@ use std::{
 };
 
 // The point API has no egui context. Keep just the corner samples, never
-// absolute screen coordinates or widget IDs. At most 8 × 193 pairs of f32
-// per drawing thread, even if every animation frame has a new radius.
+// absolute screen coordinates or widget IDs. The eight local profiles share
+// one normalized half-corner (at most 95 angles) per drawing thread.
 const SLOTS: usize = 8;
 const MAX_STEPS: usize = 192;
 thread_local! {
     static CORNERS: RefCell<Vec<Corner>> = const { RefCell::new(Vec::new()) };
+    static UNIT: RefCell<UnitCorner> = const { RefCell::new(UnitCorner {
+        power: 0.,
+        samples: Vec::new(),
+    }) };
+}
+
+// Factor the three DefaultUnitCorners into a smooth axis and a circular
+// axis. Horizontal and vertical caps reuse the same pair in opposite order.
+struct UnitSample {
+    angle: [f64; 2],
+    smooth: [f64; 2],
+}
+
+struct UnitCorner {
+    power: f64,
+    samples: Vec<UnitSample>,
+}
+
+impl UnitCorner {
+    fn prepare(&mut self, steps: usize, power: f64) -> &[UnitSample] {
+        let mid = steps / 2;
+        if self.samples.len() != mid - 1 {
+            self.samples.clear();
+            self.samples.reserve_exact(MAX_STEPS / 2 - 1);
+            for i in 1..mid {
+                let (sin, cos) = (FRAC_PI_2 * i as f64 / steps as f64).sin_cos();
+                self.samples.push(UnitSample {
+                    angle: [sin, cos],
+                    smooth: [0.; 2],
+                });
+            }
+            self.power = 0.;
+        }
+        // radius * extension rounds to f32 before the exponent is computed.
+        // Equal extensions alone do not imply bit-identical normalized insets.
+        if self.power != power {
+            for sample in &mut self.samples {
+                sample.smooth = sample.angle.map(|t| 1. - t.powf(power));
+            }
+            self.power = power;
+        }
+        &self.samples
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -24,6 +67,7 @@ struct Profile {
     radius: f32,
     span: Vec2,
     steps: usize,
+    unit: bool,
 }
 
 impl Profile {
@@ -40,10 +84,16 @@ impl Profile {
             * (desired.sqrt() * 1.5)
                 .ceil()
                 .clamp(3., (MAX_STEPS / 2) as f32) as usize;
+        let span = corner_span(radius, half, extension);
+        let unit = extension == DEFAULT_EXTENSION
+            && desired > radius
+            && span.max_elem() == desired
+            && (span.x == span.y || span.min_elem() == radius);
         Self {
             radius,
-            span: corner_span(radius, half, extension),
+            span,
             steps,
+            unit,
         }
     }
 
@@ -52,6 +102,7 @@ impl Profile {
             radius,
             span,
             steps,
+            unit,
         } = self;
         let diagonal = (1. - FRAC_1_SQRT_2) * f64::from(radius);
         let power = |s: f64| {
@@ -71,6 +122,31 @@ impl Profile {
         // As in ensureUnitCorner, symmetric corners only need the first
         // half. For a constrained capsule reuse its angles on both axes.
         let mid = steps / 2;
+        points[mid] = Vec2::splat(diagonal as f32);
+        points[steps] = vec2(0., span.y);
+        if unit {
+            return UNIT.with_borrow_mut(|cache| {
+                let smooth = if px == 1. { py } else { px };
+                for (index, sample) in cache.prepare(steps, smooth).iter().enumerate() {
+                    let i = index + 1;
+                    let axis = |p| {
+                        if p == 1. {
+                            sample.angle.map(|t| 1. - t)
+                        } else {
+                            sample.smooth
+                        }
+                    };
+                    let [x, mx] = axis(px).map(|t| (sx * t) as f32);
+                    let [my, y] = if sx == sy {
+                        [x, mx]
+                    } else {
+                        axis(py).map(|t| (sy * t) as f32)
+                    };
+                    points[i] = vec2(x, y);
+                    points[steps - i] = vec2(mx, my);
+                }
+            });
+        }
         for i in 1..mid {
             let (sin, cos) = (FRAC_PI_2 * i as f64 / steps as f64).sin_cos();
             let p = vec2(inset(sx, sin, px), inset(sy, cos, py));
@@ -81,8 +157,6 @@ impl Profile {
                 vec2(inset(sx, cos, px), inset(sy, sin, py))
             };
         }
-        points[mid] = Vec2::splat(diagonal as f32);
-        points[steps] = vec2(0., span.y);
     }
 }
 
@@ -121,10 +195,19 @@ pub(crate) fn contains_uniform(rect: Rect, point: Pos2, radius: f32, extension: 
     let radius = radius.max(0.).min(half.min_elem());
     let extension = super::sanitize_extension(extension);
     let span = corner_span(radius, half, extension);
-    let start = point - rect.min;
-    let end = rect.max - point;
-    let edge = start.min(end);
-    if edge.x >= span.x || edge.y >= span.y {
+    // Test the painted tangents directly to avoid rounding twice when
+    // subtracting the screen origin. Both quadrants share a closed seam.
+    let near = rect.min + span;
+    let mut far = rect.max - span;
+    if rect.width() - span.x <= span.x {
+        far.x = near.x;
+    }
+    if rect.height() - span.y <= span.y {
+        far.y = near.y;
+    }
+    let left = point.x < near.x;
+    let top = point.y < near.y;
+    if (!left && point.x <= far.x) || (!top && point.y <= far.y) {
         return true;
     }
     CORNERS.with_borrow_mut(|cache| {
@@ -133,16 +216,23 @@ pub(crate) fn contains_uniform(rect: Rect, point: Pos2, radius: f32, extension: 
         // Subtracting the origin from a painted vertex cannot recover the
         // original f32 inset. Keep the side tests in f64 as in PreparedClip.
         let mut upper: Option<(f64, f64)> = None;
-        for q in samples(cache, profile) {
-            let x = if start.x <= end.x {
+        let arc = samples(cache, profile);
+        for (i, q) in arc.iter().enumerate() {
+            let x = if left {
                 f64::from(rect.left() + q.x) - f64::from(point.x)
             } else {
-                f64::from(point.x) - f64::from(rect.right() - q.x)
+                let x = if i == 0 { far.x } else { rect.right() - q.x };
+                f64::from(point.x) - f64::from(x)
             };
-            let y = if start.y <= end.y {
+            let y = if top {
                 f64::from(rect.top() + q.y) - f64::from(point.y)
             } else {
-                f64::from(point.y) - f64::from(rect.bottom() - q.y)
+                let y = if i + 1 == arc.len() {
+                    far.y
+                } else {
+                    rect.bottom() - q.y
+                };
+                f64::from(point.y) - f64::from(y)
             };
             if x <= 0. && y <= 0. {
                 return true;
@@ -198,6 +288,17 @@ pub(super) fn append_contour(
 }
 
 fn assemble(out: &mut Vec<Pos2>, rect: Rect, [tl, tr, br, bl]: [&[Vec2]; 4]) {
+    // SquircleGeometry.addPath emits a straight edge only for a positive
+    // local gap. Translating the two ends independently can otherwise open
+    // a one-ulp seam. On each closed side keep the sample measured from
+    // rect.min, so opposite capsule tips share the same screen coordinate.
+    let top = usize::from(rect.width() - tr[0].x <= tl[0].x);
+    let bottom = usize::from(rect.width() - br[0].x <= bl[0].x);
+    let right = usize::from(rect.height() - br[br.len() - 1].y <= tr[tr.len() - 1].y);
+    let left = usize::from(rect.height() - bl[bl.len() - 1].y <= tl[tl.len() - 1].y);
+    let tr = &tr[top..];
+    let br = &br[bottom..br.len() - right];
+    let bl = &bl[..bl.len() - left];
     let first = out.len();
     out.reserve_exact(tl.len() + tr.len() + br.len() + bl.len());
     // Start at the leftmost top tangent. After a deep scroll several
@@ -270,6 +371,59 @@ mod tests {
     }
 
     #[test]
+    fn default_axes_match_direct_chords_bit_for_bit_at_every_step_count() {
+        let (mut cached, mut direct) = (Vec::new(), Vec::new());
+        let mut compare = |radius: f32| {
+            let long = 3. * radius;
+            for half in [Vec2::splat(long), vec2(long, radius), vec2(radius, long)] {
+                let key = Profile::new(half, radius, DEFAULT_EXTENSION);
+                assert!(key.unit);
+                key.sample(&mut cached);
+                Profile { unit: false, ..key }.sample(&mut direct);
+                assert_eq!(cached.len(), direct.len());
+                for (a, b) in cached.iter().zip(&direct) {
+                    assert_eq!(
+                        [a.x.to_bits(), a.y.to_bits()],
+                        [b.x.to_bits(), b.y.to_bits()],
+                        "r={radius}, half={half:?}, steps={}",
+                        key.steps
+                    );
+                }
+            }
+        };
+        for mid in 3..=MAX_STEPS / 2 {
+            let r = ((mid as f32 - 0.25) / 1.5).powi(2) / DEFAULT_EXTENSION;
+            assert_eq!(
+                Profile::new(Vec2::splat(3. * r), r, DEFAULT_EXTENSION).steps,
+                2 * mid
+            );
+            compare(r);
+        }
+        // Same step count can still give distinct powers after span rounding.
+        for i in 128..=768 {
+            compare(i as f32 / 16.);
+        }
+        for radius in [1e-24, 1e30, 20., 21., 20.] {
+            compare(radius);
+        }
+    }
+
+    #[test]
+    fn only_default_smooth_axes_and_full_caps_share_the_unit_corner() {
+        for (half, extension) in [
+            (vec2(20., 20.), 1.1),
+            (vec2(80., 20.01), 1.1),
+            (vec2(20.01, 80.), 1.1),
+            (vec2(21., 21.), 1.1),
+            (Vec2::splat(80.), 1.),
+            (Vec2::splat(80.), 1.5),
+            (vec2(80., 20.), 2.),
+        ] {
+            assert!(!Profile::new(half, 20., extension).unit);
+        }
+    }
+
+    #[test]
     fn circle_clip_and_pointer_stay_fixed_while_capsules_change() {
         let circle = Rect::from_min_size(Pos2::ZERO, Vec2::splat(42.));
         let arc = squircle_points_with_extension(circle, 21., 1.);
@@ -319,6 +473,71 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn shared_tangents_are_translated_once_for_capsules_and_circles() {
+        use crate::material::clip::PreparedClip;
+        for origin in [pos2(0.1, 0.1), pos2(-0.1, -0.1)] {
+            for size in [vec2(12., 40.), vec2(40., 12.), Vec2::splat(12.)] {
+                let rect = Rect::from_min_size(origin, size);
+                let near = rect.min + Vec2::splat(6.);
+                let far = rect.max - Vec2::splat(6.);
+                for extension in [1., 1.1, 2.] {
+                    let path = squircle_points_with_extension(rect, 6., extension);
+                    let clip = PreparedClip::new(&path);
+                    let check = |p: Pos2, other: Pos2| {
+                        assert_ne!(p, other);
+                        assert!(path.contains(&p) && !path.contains(&other));
+                        assert!(contains_uniform(rect, p, 6., extension) && clip.contains(p));
+                        assert!(
+                            !contains_uniform(rect, other, 6., extension) && !clip.contains(other)
+                        );
+                    };
+                    if size.x == 12. {
+                        for y in [rect.top(), rect.bottom()] {
+                            check(pos2(near.x, y), pos2(far.x, y));
+                        }
+                    }
+                    if size.y == 12. {
+                        for x in [rect.left(), rect.right()] {
+                            check(pos2(x, near.y), pos2(x, far.y));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn touching_corners_leave_real_short_edges_and_flat_contours_intact() {
+        use crate::geometry::squircle_points_with_corners;
+        // Maximum-resolution top arcs meet while the lower corners differ.
+        let dense = Rect::from_min_size(pos2(0.4, 0.), vec2(8192., 12288.));
+        let path = squircle_points_with_corners(dense, [4096., 4096., 0., 3.], 1.1);
+        assert_eq!(path[0], pos2(dense.left() + 4096., 0.));
+        assert!(path[1].y > 0. && path.contains(&dense.right_bottom()));
+
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(12_f32.next_up(), 40.));
+        let path = squircle_points_with_corners(rect, [6., 6., 0., 0.], 1.1);
+        assert_eq!(path[0], pos2(6., 0.));
+        assert_eq!(path[1], pos2(rect.width() - 6., 0.));
+        assert!(path[0].x < path[1].x);
+
+        let z = 68_000.5_f32;
+        for rect in [
+            Rect::from_min_max(pos2(0.1, z), pos2(73., z.next_up())),
+            Rect::from_min_max(pos2(z, 0.1), pos2(z.next_up(), 73.)),
+        ] {
+            let path = squircle_points_with_extension(rect, f32::INFINITY, 1.1);
+            assert_eq!(path.len(), 4);
+            assert_eq!(Rect::from_points(&path), rect);
+            for i in 0..4 {
+                let a = path[(i + 1) % 4] - path[i];
+                let b = path[(i + 2) % 4] - path[(i + 1) % 4];
+                assert!(a.x * b.y > a.y * b.x);
             }
         }
     }

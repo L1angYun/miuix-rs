@@ -67,6 +67,7 @@ impl TextFieldPreference<'_> {
         } else {
             cursor
         };
+        transform::activate_editor(ui.ctx(), id);
         if let Some(state) = self.state.as_deref() {
             TextEdit::store_state(ui.ctx(), id, state.clone());
         }

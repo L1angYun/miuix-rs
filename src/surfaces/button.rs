@@ -330,7 +330,8 @@ impl Button<'_> {
         palette: Palette,
     ) -> (Rect, Rect, Response) {
         let h = self.minimum.y.max(height);
-        let (rect, mut response) = ui.allocate_exact_size(vec2(width, h), Sense::click());
+        let (rect, mut response) =
+            ui.allocate_exact_size(vec2(width, h), crate::actions::icon_button_sense(ui));
         crate::controls::cancel_press(ui, &mut response);
         response.widget_info(|| {
             WidgetInfo::labeled(WidgetType::Button, response.enabled(), self.label)

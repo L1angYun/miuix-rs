@@ -37,6 +37,27 @@ impl MeshLabels {
         (result, CAPTURE.take().expect("active label capture"))
     }
 
+    // Whole-line masks bypass the glyph atlas. Capture the actual emitted
+    // quad, after Painter has applied opacity, even on texture-cache hits.
+    pub(crate) fn paint_title(painter: &egui::Painter, line: &Arc<Galley>, paint: impl FnOnce()) {
+        if !CAPTURE.with_borrow(Option::is_some) {
+            return paint();
+        }
+        let layer = painter.layer_id();
+        let index = painter
+            .ctx()
+            .graphics(|g| g.get(layer).map_or(0, |list| list.next_idx().0));
+        paint();
+        painter.ctx().graphics(|g| {
+            if let Some(list) = g.get(layer)
+                && let Some(item) = list.all_entries().nth(index)
+                && let egui::Shape::Mesh(mesh) = &item.shape
+            {
+                record(mesh, line);
+            }
+        });
+    }
+
     /// The logical paragraph associated with this unmodified mesh, if any.
     /// A replacement or a copy made by a layer transform is a different mesh.
     pub fn get(&self, mesh: &Arc<Mesh>) -> Option<&Galley> {
@@ -59,6 +80,48 @@ pub(super) fn record(mesh: &Arc<Mesh>, galley: &Arc<Galley>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn title_mask_labels_follow_each_emitted_quad_not_the_shared_texture() {
+        let ctx = egui::Context::default();
+        let (output, labels) = MeshLabels::capture(|| {
+            ctx.run(Default::default(), |ctx| {
+                let mut painter = ctx.layer_painter(egui::LayerId::background());
+                painter.multiply_opacity(0.5);
+                let texture = egui::TextureId::User(71);
+                let paint = || {
+                    painter.image(
+                        texture,
+                        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(95., 24.)),
+                        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+                        egui::Color32::WHITE,
+                    );
+                };
+                let line = ctx.fonts(|fonts| {
+                    fonts.layout_no_wrap(
+                        "title".into(),
+                        egui::FontId::default(),
+                        egui::Color32::WHITE,
+                    )
+                });
+                paint();
+                MeshLabels::paint_title(&painter, &line, || {});
+                MeshLabels::paint_title(&painter, &line, paint);
+                paint();
+            })
+        });
+        let names = output
+            .shapes
+            .iter()
+            .filter_map(|item| match &item.shape {
+                egui::Shape::Mesh(mesh) if mesh.texture_id == egui::TextureId::User(71) => {
+                    Some(labels.get(mesh).map(|line| line.text()))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(names, [None, Some("title"), None]);
+    }
 
     #[test]
     fn captures_use_identity_and_restore_the_outer_scope() {

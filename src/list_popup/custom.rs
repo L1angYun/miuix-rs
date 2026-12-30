@@ -199,14 +199,8 @@ impl PopupLayout {
         if !state.clock.leaving && *visible && bounds.is_positive() {
             ctx.set_sublayer(host.layer, input);
             let start = ctx.graphics_mut(|g| g.entry(input).next_idx().0);
-            // The detached UI has no parent stack. Forward the current window
-            // frame to nested native menus without insetting this overlay.
-            let mut info = crate::menus::direction_info(crate::controls::reading_rtl(owner));
-            if let Some(frame) = crate::WindowComponentFrame::of(owner) {
-                info = frame.attach(info);
-            }
             let builder = UiBuilder::new()
-                .ui_stack_info(info)
+                .ui_stack_info(crate::window::insets::overlay_info(owner))
                 .layer_id(input)
                 .max_rect(bounds)
                 .style(owner.style().clone())

@@ -76,7 +76,7 @@ impl Panels {
 
 ### 从旧版 `surface` 升级
 
-如果背景是连续的纯色、渐变或纹理，保留 `.surface(...)`，移除 `is_overscroll` 分支。此时 [`corner_radius`](../src/sheets.rs#L60) 是配置值，`is_overscroll` 始终为假。上游 cc064ac [创建作用域时也传入 false](https://github.com/compose-miuix-ui/miuix/blob/cc064acc8e113b3d131ca4c9cef78c5b6bc223c2/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/layout/BottomSheetContentLayout.kt#L364-L366)，上拉时[增加背景高度](https://github.com/compose-miuix-ui/miuix/blob/cc064acc8e113b3d131ca4c9cef78c5b6bc223c2/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/layout/BottomSheetContentLayout.kt#L1136-L1139)。
+如果背景是连续的纯色、渐变或纹理，保留 `.surface(...)`，移除 `is_overscroll` 分支。此时 [`corner_radius`](../src/sheets.rs#L60) 是配置值，`is_overscroll` 始终为假。上游 40b062d [创建作用域时也传入 false](https://github.com/compose-miuix-ui/miuix/blob/40b062d86f0d8708cf16680ce57e3360e1f5f420/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/layout/BottomSheetContentLayout.kt#L364-L366)，上拉时[增加背景高度](https://github.com/compose-miuix-ui/miuix/blob/40b062d86f0d8708cf16680ce57e3360e1f5f420/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/layout/BottomSheetContentLayout.kt#L1136-L1139)。
 
 如果旧回调依赖主体的原始高度，或要给底部补绘条单独着色，请改用 [`.surface_with_overscroll(...)`](../src/sheets.rs#L360)。主体的圆角会按尺寸收紧。只有露出可见的补绘条时，才会[单独传入它的矩形](../src/sheets/interaction_tests.rs#L562)，此时 `is_overscroll` 为真，圆角为零。直接填充即可，描边会在接缝处多画一条线。
 
@@ -124,9 +124,9 @@ pub fn downloads(ui: &mut Ui, open: &mut bool) {
 
 ### 裁剪和输入
 
-- [窗口圆角](../src/sheets/host_tests.rs#L526)裁剪遮罩和同层网格。自定义 GPU 绘制回调只得到[矩形裁剪](../src/material/clip.rs#L138-L175)，曲线裁剪和子控件的精确命中需自行处理，可用 `frame.outline(ui.ctx().screen_rect())` 取得轮廓。
-- [圆角外](../src/sheets/host_tests.rs#L701-L749)不能开始拖动手柄或用滚轮滚动正文，已在框内开始的拖动可继续。允许关闭时，点击[窗口框架的留白](https://github.com/compose-miuix-ui/miuix/blob/cc064acc8e113b3d131ca4c9cef78c5b6bc223c2/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/window/WindowComponentHost.kt#L134-L139)可关闭面板。被取消的触摸、[面板外边距与键盘留白](../src/sheets/host_tests.rs#L752-L836)、[上拉补绘条](../src/sheets/interaction_tests.rs#L724)都不会触发外部点击关闭。
-- 用 Tab 切换到屏幕外的正文按钮时，面板会[滚动到新焦点](../src/sheets/host_tests.rs#L272)。之后手动滚动不会被原焦点拉回。
+- [窗口圆角](../src/sheets/host_tests.rs#L604)裁剪遮罩和同层网格。自定义 GPU 绘制回调只得到[矩形裁剪](../src/material/clip.rs#L138-L175)，曲线裁剪和子控件的精确命中需自行处理，可用 `frame.outline(ui.ctx().screen_rect())` 取得轮廓。
+- [圆角外](../src/sheets/host_tests.rs#L846-L894)不能开始拖动手柄或用滚轮滚动正文，已在框内开始的拖动可继续。允许关闭时，点击[窗口框架的留白](https://github.com/compose-miuix-ui/miuix/blob/40b062d86f0d8708cf16680ce57e3360e1f5f420/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/window/WindowComponentHost.kt#L134-L139)可关闭面板。被取消的触摸、[面板外边距与键盘留白](../src/sheets/host_tests.rs#L897-L981)、[上拉补绘条](../src/sheets/interaction_tests.rs#L724)都不会触发外部点击关闭。
+- 用 Tab 切换到屏幕外的正文按钮时，面板会[滚动到新焦点](../src/sheets/host_tests.rs#L350)。之后手动滚动不会被原焦点拉回。
 
 ## 锚点列表与退场
 

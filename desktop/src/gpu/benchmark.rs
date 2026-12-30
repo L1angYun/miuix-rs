@@ -5,7 +5,10 @@
 //! vsync, PNG readback, disk I/O or an in-flight queue of earlier frames.
 
 use super::{Gpu, Result, blur::work::Counts};
-use crate::{Gallery, Input, SnapshotViewport};
+use crate::{
+    Gallery, Input, SnapshotViewport,
+    demo::benchmark_trace::{Action, Trace},
+};
 use egui::{Context, Event, MouseWheelUnit, RawInput, vec2};
 use std::{
     fs::File,
@@ -45,6 +48,7 @@ fn scroll(raw: &mut RawInput, index: usize) {
 }
 
 struct Sample {
+    action: Action,
     ui: Duration,
     submit: Duration,
     wait: Duration,
@@ -88,6 +92,7 @@ pub(crate) fn run(
 ) -> Result<()> {
     let dest = args.get(1).ok_or("Missing benchmark CSV path")?;
     let count = frames(args)?;
+    let trace = Trace::prepare(args, count, ctx, gallery)?;
     let wheel = args.iter().any(|s| s == "--scroll");
     let compare = args.iter().any(|s| s == "--compare-blur");
     let timing = args.iter().any(|s| s == "--submit-timing");
@@ -120,9 +125,18 @@ pub(crate) fn run(
         if wheel && index >= WARMUP {
             scroll(&mut raw, index - WARMUP);
         }
+        let step = trace.zip(index.checked_sub(WARMUP));
+        let action = if let Some((trace, frame)) = step {
+            trace.input(ctx, &mut raw, frame)?
+        } else {
+            Action::Coast
+        };
         let start = Instant::now();
         let mut output = ctx.run(raw, |ctx| gallery.show(ctx));
         let built = Instant::now();
+        if let Some((trace, frame)) = step {
+            trace.verify(ctx, gallery, frame)?;
+        }
         let shapes = output.shapes.len();
         let passes = output.platform_output.num_completed_passes;
         let uploads = output.textures_delta.set.len();
@@ -192,6 +206,7 @@ pub(crate) fn run(
                 .map(|(_, meta)| meta.bytes_used())
                 .sum();
             samples.push(Sample {
+                action,
                 ui: built - start,
                 submit: submitted - drawing,
                 wait: done - submitted,
@@ -225,6 +240,9 @@ pub(crate) fn run(
         "# {}, {:?}, {}x{}@{}, scroll={}, warmup={}, compare_blur={}",
         adapter.name, adapter.backend, width, height, density, wheel, WARMUP, compare
     )?;
+    if let Some(trace) = trace {
+        writeln!(file, "# trace={}", trace.name())?;
+    }
     for (name, allocation) in ["warm", "end"].into_iter().zip(allocations) {
         if let Some((live, reserved)) = allocation {
             writeln!(
@@ -256,6 +274,9 @@ pub(crate) fn run(
         if compare {
             write!(file, ",replay_submit_ns,replay_wait_ns")?;
         }
+    }
+    if trace.is_some() {
+        write!(file, ",trace_action")?;
     }
     writeln!(file)?;
     for (index, s) in samples.iter().enumerate() {
@@ -291,6 +312,9 @@ pub(crate) fn run(
                     .ok_or("Invalid replay timing")?;
                 write!(file, ",{},{}", s.replay_submit.as_nanos(), wait.as_nanos())?;
             }
+        }
+        if trace.is_some() {
+            write!(file, ",{}", s.action as u8)?;
         }
         writeln!(file)?;
     }
@@ -341,6 +365,38 @@ mod tests {
         for (i, (passes, uploads, jobs, stages)) in samples.into_iter().enumerate() {
             let [a, b, c, d] = stages.map(|time| time.as_nanos());
             println!("{i},{passes},{uploads},{jobs},{a},{b},{c},{d}");
+        }
+    }
+
+    #[test]
+    fn trace_inputs_drive_real_demo_widgets_without_a_gpu() {
+        for (name, page, count) in [("licenses-a11y", 7, 120), ("icon-clear", 1, 24)] {
+            let ctx = Context::default();
+            let mut gallery = Gallery::new(&ctx, false);
+            gallery.demo = Some(crate::demo::Demo::new(page, false, false));
+            let args = [format!("--trace={name}")];
+            assert!(Trace::prepare(&args, count - 1, &ctx, &mut gallery).is_err());
+            let trace = Trace::prepare(&args, count, &ctx, &mut gallery)
+                .unwrap()
+                .unwrap();
+            let SnapshotViewport { size, density } = SnapshotViewport::README;
+            let mut input = Input::default();
+            let mut actions = [0; 9];
+            for i in 0..WARMUP + count {
+                let mut raw = input.take(size, density, i as f64 / 60.);
+                if let Some(frame) = i.checked_sub(WARMUP) {
+                    actions[trace.input(&ctx, &mut raw, frame).unwrap() as usize] += 1;
+                }
+                let _ = ctx.run(raw, |ctx| gallery.show(ctx));
+                if let Some(frame) = i.checked_sub(WARMUP) {
+                    trace.verify(&ctx, &gallery, frame).unwrap();
+                }
+            }
+            if page == 7 {
+                assert_eq!(actions, [70, 24, 24, 1, 1, 0, 0, 0, 0]);
+            } else {
+                assert_eq!(actions, [4, 4, 2, 0, 0, 8, 2, 2, 2]);
+            }
         }
     }
 

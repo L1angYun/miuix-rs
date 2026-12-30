@@ -267,6 +267,67 @@ fn check_badges<const FLOAT: bool>(rtl: bool, scale: f32) {
 }
 
 #[test]
+fn docked_badge_mirrors_the_end_ruler_about_the_pixel_aligned_icon() {
+    for rtl in [false, true] {
+        // At 284 dp the final weighted item and its 26 dp icon measure
+        // 57/26, 99/46 and 114/52 px. Only the first two have odd slack.
+        for (density, expected) in [(1., 1.), (1.75, 1.), (2., 0.)] {
+            let ctx = crate::typography::test_metrics_context(true);
+            let mut raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(284., 104.))),
+                ..Default::default()
+            };
+            raw.viewports
+                .entry(raw.viewport_id)
+                .or_default()
+                .native_pixels_per_point = Some(density);
+            let cell = Cell::new(Rect::NOTHING);
+            let out = ctx.run(raw, |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    let flow = egui::Layout::bottom_up(if rtl { Align::Max } else { Align::Min });
+                    ui.with_layout(flow, |ui| {
+                        let mut selected = 4;
+                        ui.add(
+                            NavigationBar::new(&mut selected, &["A", "B", "C", "D", "E"])
+                                .mode(NavigationBarDisplayMode::IconOnly)
+                                .show_divider(false)
+                                .default_window_insets_padding(false)
+                                .icon_painter(|p, i, _, _, _| {
+                                    if i == 4 {
+                                        cell.set(p.clip_rect());
+                                    }
+                                })
+                                .badge(4, Badge::new("9999+").container_color(Color32::BLUE)),
+                        );
+                    });
+                });
+            });
+            let (badge, clip) = out
+                .shapes
+                .iter()
+                .find_map(|entry| match &entry.shape {
+                    egui::Shape::Path(path) if path.fill == Color32::BLUE => {
+                        Some((Rect::from_points(&path.points), entry.clip_rect))
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(clip, cell.get());
+            let gap = if rtl {
+                badge.left() - clip.left()
+            } else {
+                clip.right() - badge.right()
+            };
+            let expected = if rtl { expected } else { 0. };
+            assert!(
+                (gap * density - expected).abs() < 0.01,
+                "{rtl} {density} {badge:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn tall_rail_badges_follow_the_item_rulers_even_in_a_centered_scroll_column() {
     for rtl in [false, true] {
         for (mode, inset) in [(None, 4.), (Some(false), 16.), (Some(true), 14.)] {
@@ -856,6 +917,50 @@ fn keyboard_focus_skips_disabled_destinations_and_activates_on_release() {
     run(vec![key(Key::ArrowRight, false)], false);
     assert_eq!(run(vec![key(Key::Space, true)], false), (0, false));
     assert_eq!(run(vec![key(Key::Space, false)], false), (2, true));
+}
+
+#[test]
+fn disabling_a_destination_drops_focus_cursor_and_its_pending_space_release() {
+    for floating in [false, true] {
+        let ctx = Context::default();
+        let mut selected = 0;
+        let mut run = |enabled, events| {
+            let mut output = None;
+            frame(&ctx, events, |ui| {
+                let labels = ["One", "Two"];
+                let row = if floating {
+                    ui.add(
+                        FloatingNavigationBar::new(&mut selected, &labels)
+                            .icons(&labels)
+                            .item_enabled(1, enabled),
+                    )
+                } else {
+                    ui.add(
+                        NavigationBar::new(&mut selected, &labels)
+                            .icons(&labels)
+                            .item_enabled(1, enabled),
+                    )
+                };
+                let hit = ctx.read_response(row.id.with(1usize)).unwrap();
+                output = Some((hit, row.clicked(), ui.output(|o| o.cursor_icon)));
+            });
+            output.unwrap()
+        };
+        let (target, _, _) = run(true, vec![]);
+        let pos = target.rect.center();
+        target.request_focus();
+        let (_, clicked, cursor) = run(true, vec![Event::PointerMoved(pos), key(Key::Space, true)]);
+        assert!(!clicked);
+        assert_eq!(cursor, CursorIcon::PointingHand);
+        let (disabled, clicked, cursor) = run(false, vec![]);
+        assert!(!clicked && !disabled.has_focus() && !disabled.sense.is_focusable());
+        assert_ne!(cursor, CursorIcon::PointingHand);
+        target.request_focus();
+        assert!(!run(true, vec![key(Key::Space, false)]).1);
+        assert!(!run(true, vec![key(Key::Space, true)]).1);
+        assert!(run(true, vec![key(Key::Space, false)]).1);
+        assert_eq!(selected, 1);
+    }
 }
 
 #[test]
@@ -1580,8 +1685,11 @@ fn hidden_label_icon_tweens_on_compaction_and_selection_retargets_it() {
     };
     assert_eq!(run(0., 0., 0), 15.);
     assert_eq!(run(0.1, 32., 0), 15.);
+    // First frame-clock sample of the new padding, before the intermediate value.
+    assert_eq!(run(0.11, 32., 0), 15.);
     assert_eq!(run(0.25, 32., 0), 12.);
     assert_eq!(run(0.25, 32., 1), 12.);
+    assert_eq!(run(0.26, 32., 1), 12.);
     assert_eq!(run(0.4, 32., 1), 9.);
     assert_eq!(run(0.6, 32., 1), 8.);
     ctx.style_mut(|s| s.animation_time = 0.);

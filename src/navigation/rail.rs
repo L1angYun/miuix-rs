@@ -271,7 +271,11 @@ impl Options<'_> {
         );
         let rect = Rect::from_center_size(at, Vec2::splat(button)).intersect(row);
         let mut hit = ui
-            .interact(rect, id.with("expand"), Sense::click())
+            .interact(
+                rect,
+                id.with("expand"),
+                crate::actions::icon_button_sense(ui),
+            )
             .on_hover_cursor(CursorIcon::PointingHand);
         let input = interaction::Input::read(ui, hit.id, std::iter::once(&hit));
         let pressed = input.update(ui, &mut hit);

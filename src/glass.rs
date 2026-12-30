@@ -245,6 +245,8 @@ impl<'a> GlassNavigationBar<'a> {
 
     /// Paint a vector icon using the animated color. Its 25-point square
     /// scales down to fit the padded destination when space is limited.
+    /// For repeated captions, provide distinct content descriptions so
+    /// keyboard focus can follow each painted destination when reordered.
     pub fn icon_painter(
         mut self,
         paint: impl Fn(&Painter, usize, Rect, Color32, bool) + 'a,
@@ -1160,10 +1162,21 @@ impl GlassNavigationBar<'_> {
         };
         let key = (viewport, motion_id);
         let mut session = session::Session::take(ui.ctx(), key, n, at_slot(active, slot));
+        let count_changed = session.content.len() != n;
+        if !actions {
+            session.align_items(ui.ctx(), id, n, |i| {
+                // GlassNavigationItem is a value key. A translated caption
+                // replaces the item. Painter closures have no stable identity.
+                egui::Id::new((
+                    self.labels[i],
+                    self.descriptions.get(i).copied().flatten(),
+                    self.paint_icon.is_none().then(|| self.glyph(i)),
+                ))
+            });
+        }
         let state = &mut session.motion;
-        if session.content.len() != n || state.input_rtl != rtl {
+        if count_changed || state.input_rtl != rtl {
             state.input_rtl = rtl;
-            session.content.resize_with(n, Default::default);
             session.extra_touches.clear();
             state.gesture = None;
             state.timing.stationary = None;
@@ -1285,6 +1298,13 @@ impl GlassNavigationBar<'_> {
         let items = &mut session.hits;
         let mut capture = false;
         let mut activations = Vec::new();
+        let sense = if !ui.is_enabled() {
+            Sense::hover()
+        } else if actions {
+            Sense::click()
+        } else {
+            Sense::click_and_drag()
+        };
         for (i, measured) in row.items().iter().enumerate() {
             let column = visual_index(i);
             let (start, cell_width) = if let Some((offset, width)) = measured.desktop_cell {
@@ -1306,12 +1326,8 @@ impl GlassNavigationBar<'_> {
             }
             let mut item = ui.interact(
                 cell,
-                id.with(i),
-                if actions {
-                    Sense::click()
-                } else {
-                    Sense::click_and_drag()
-                },
+                id.with(session.keys.get(i).map_or(i, |entry| entry.1)),
+                sense,
             );
             use egui::response::Flags;
             if !action_pointer {

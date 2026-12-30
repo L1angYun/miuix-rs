@@ -736,7 +736,7 @@ fn checkbox_layers(shapes: &[Shape]) -> (Color32, f32, Color32) {
         assert_eq!(layer.center, body.center);
         // The indication must also tint both round caps and the inner tick.
         assert!(
-            matches!(shapes.iter().rev().find(|s| matches!(s, Shape::Path(_) | Shape::Circle(_))), Some(Shape::Circle(c)) if c == layer)
+            matches!(shapes.iter().rev().find(|s| matches!(s, Shape::Path(_) | Shape::Circle(_) | Shape::Mesh(_))), Some(Shape::Circle(c)) if c == layer)
         );
     }
     (
@@ -941,6 +941,150 @@ fn interrupted_checkbox_sink_retargets_from_the_last_visible_sample() {
     assert!((released / radius - expected).abs() < 1e-5);
 }
 
+fn single_checkbox_mesh(shapes: &[Shape]) -> &egui::Mesh {
+    let mut marks = shapes
+        .iter()
+        .filter(|s| matches!(s, Shape::Mesh(_) | Shape::Path(_) | Shape::Circle(_)));
+    assert!(matches!(marks.next(), Some(Shape::Circle(_)))); // background
+    let Some(Shape::Mesh(mesh)) = marks.next() else {
+        panic!("missing checkmark")
+    };
+    assert!(marks.next().is_none() && mesh.is_valid());
+    for tri in mesh.triangles() {
+        let [a, b, c] = tri.map(|i| mesh.vertices[i as usize].pos);
+        assert!(
+            (b - a).dot((c - a).rot90()) >= -1e-4,
+            "folded triangle {tri:?}"
+        );
+    }
+    mesh
+}
+
+#[test]
+fn checkbox_exit_has_one_ink_layer_and_no_internal_feather() {
+    for density in [1., 1.25, 2., 4.] {
+        for feather in [false, true] {
+            let ctx = Context::default();
+            ctx.set_pixels_per_point(density);
+            ctx.tessellation_options_mut(|o| o.feathering = feather);
+            let draw = |time, on| {
+                run(&ctx, time, vec![], |ui| {
+                    let colors = CheckboxColors {
+                        checked_foreground: Color32::WHITE,
+                        unchecked_foreground: Color32::WHITE,
+                        ..CheckboxColors::of(ui)
+                    };
+                    ui.add(Checkbox::read_only(on).colors(colors))
+                })
+            };
+            let (_, initial) = draw(0., true);
+            assert_eq!(tick_path(&initial).len(), 3);
+            draw(1., false);
+            let (hit, exit) = draw(1.05, false);
+            let mesh = single_checkbox_mesh(&exit);
+            // 50 ms into the 150 ms exit. Trim is linear over 300 ms.
+            let ink = Color32::from_white_alpha(138);
+            assert!(
+                mesh.vertices
+                    .iter()
+                    .all(|v| v.color == ink || (feather && v.color == Color32::TRANSPARENT))
+            );
+            let size = 2. * checkbox_layers(&exit).1;
+            let b = hit.rect.center() + vec2(-1.2, 3.4) * (size / 23.);
+            let u = vec2(5.3, 5.5) * (size / 23.);
+            let v = vec2(7.6, -9.8) * (size / 23.);
+            let length = u.length() + v.length();
+            let aa = if feather { 0.5 / density } else { 0. };
+            let r = size * 0.045;
+            let left = u.length() - length * (0.186 - 0.086 / 6.);
+            let right = length * (0.803 - 0.703 / 6.) - u.length();
+            // Every transparent vertex must be on the outside contour,
+            // including the two arcs, the inside corner and the round join.
+            for vertex in mesh
+                .vertices
+                .iter()
+                .filter(|p| p.color == Color32::TRANSPARENT)
+            {
+                let offset = vertex.pos - b;
+                let distance = |axis: Vec2, extent: f32| {
+                    (offset - axis * offset.dot(axis).clamp(0., extent)).length()
+                };
+                let d = distance(-u.normalized(), left).min(distance(v.normalized(), right));
+                assert!((d - r - aa).abs() < 1e-4);
+            }
+            for (axis, extent) in [
+                (-u.normalized(), left),
+                (v.normalized(), right),
+                (-(u.normalized() + v.normalized()).rot90().normalized(), 0.),
+            ] {
+                let support = |solid: bool| {
+                    mesh.vertices
+                        .iter()
+                        .filter(|p| !solid || p.color == ink)
+                        .map(|p| (p.pos - b).dot(axis))
+                        .fold(f32::NEG_INFINITY, f32::max)
+                };
+                assert!((support(true) - extent - (r - aa)).abs() < 1e-4);
+                assert!((support(false) - extent - (r + aa)).abs() < 1e-4);
+            }
+            assert!(
+                single_checkbox_mesh(&draw(1.125, false).1)
+                    .vertices
+                    .iter()
+                    .any(|v| v.color.a() == 4)
+            );
+        }
+    }
+}
+
+#[test]
+fn checkbox_trim_roundoff_cannot_extrude_a_reversed_arm() {
+    let ctx = Context::default();
+    ctx.set_pixels_per_point(2.);
+    let a = pos2(749.9803, 117.54205);
+    let b = pos2(753.6435, 121.343475);
+    // One x ulp back and three y ulps up at the 74.973 ms trim.
+    let c = pos2(b.x.next_down(), b.y.next_down().next_down().next_down());
+    let (_, shapes) = run(&ctx, 0., vec![], |ui| {
+        let ink = Color32::from_white_alpha(254);
+        checkbox_line(ui.painter(), vec![a, b, c], Stroke::new(2.34_f32, ink));
+        ui.allocate_response(vec2(800., 140.), Sense::hover())
+    });
+    let bounds = shapes
+        .iter()
+        .find_map(|shape| match shape {
+            Shape::Mesh(mesh) => Some(mesh.calc_bounds()),
+            _ => None,
+        })
+        .unwrap();
+    let margin = 1.17 + 0.25 + 1e-4;
+    assert!(bounds.right() <= b.x + margin && bounds.bottom() <= b.y + margin);
+}
+
+#[test]
+fn translucent_checkbox_clips_the_short_arm_when_the_trim_crosses_the_elbow() {
+    let ctx = Context::default();
+    let ink = Color32::from_white_alpha(128);
+    let draw = |time, on| {
+        run(&ctx, time, vec![], |ui| {
+            let colors = CheckboxColors {
+                checked_foreground: ink,
+                unchecked_foreground: ink,
+                ..CheckboxColors::of(ui)
+            };
+            ui.add(Checkbox::read_only(on).colors(colors))
+        })
+        .1
+    };
+    draw(0., false);
+    draw(1., true);
+    for time in [1.076, 1.09, 1.1, 1.3] {
+        let shapes = draw(time, true);
+        let mesh = single_checkbox_mesh(&shapes);
+        assert!(mesh.vertices.iter().any(|v| v.color == ink));
+    }
+}
+
 #[test]
 fn independent_trims_extend_once_then_retract_without_a_second_overshoot() {
     let ctx = Context::default();
@@ -955,13 +1099,20 @@ fn independent_trims_extend_once_then_retract_without_a_second_overshoot() {
     assert!(last_x(&peak) > last_x(&settled));
     assert_eq!(tick_path(&peak)[0], tick_path(&settled)[0]);
     assert_eq!(tick_path(&settled), tick_path(&leaving));
-    assert!(last_x(&retract) < last_x(&settled));
-    assert!(tick_path(&retract)[0].x < tick_path(&settled)[0].x);
+    let bounds = single_checkbox_mesh(&retract).calc_bounds();
+    let mut caps = settled.iter().filter_map(|s| match s {
+        Shape::Circle(c) if c.radius < 3. => Some(c),
+        _ => None,
+    });
+    let first = caps.next().unwrap();
+    let last = caps.next().unwrap();
+    assert!(bounds.left() + first.radius + 0.5 < first.center.x);
+    assert!(bounds.right() - last.radius - 0.5 < last.center.x);
     let hidden = draw(1.55, false);
     assert!(
         !hidden
             .iter()
-            .any(|s| matches!(s,Shape::Path(p) if !p.closed))
+            .any(|s| matches!(s, Shape::Mesh(_)) || matches!(s,Shape::Path(p) if !p.closed))
     );
 }
 
@@ -1186,6 +1337,89 @@ fn switch_track_rounds_only_the_opaque_interior() {
             assert_eq!(count, points.len() - 2);
         }
     }
+}
+
+#[test]
+fn switch_track_reuses_storage_without_recoloring_retained_shapes() {
+    let ctx = Context::default();
+    let draw = |ctx: &Context, time, base, tint| {
+        run(ctx, time, vec![], |ui| {
+            let (rect, hit) = ui.allocate_exact_size(vec2(49., 28.), Sense::hover());
+            selection::paint_switch_track(ui, rect, base, tint, true);
+            hit
+        })
+        .1
+    };
+    let off = Color32::from_gray(80);
+    let on = Color32::from_rgb(39, 122, 247);
+    let hover = Color32::from_white_alpha(14);
+    let press = Color32::from_black_alpha(20);
+    let first = draw(&ctx, 0., off, hover);
+    let held = draw(&ctx, 0.1, off, hover);
+    let retained = switch_mesh(&first).unwrap();
+    assert!(std::ptr::eq(retained, switch_mesh(&held).unwrap()));
+
+    // An outstanding snapshot forces a copy. Compare the complete retinted
+    // mesh (including all transparent endpoints) with a cold construction.
+    let changed = draw(&ctx, 0.2, on, press);
+    let mesh = switch_mesh(&changed).unwrap();
+    assert_eq!(switch_edge_colors(retained), (off, hover));
+    assert!(!std::ptr::eq(retained, mesh));
+    assert_eq!(
+        mesh,
+        switch_mesh(&draw(&Context::default(), 0., on, press)).unwrap()
+    );
+    let buffers = (mesh.vertices.as_ptr(), mesh.indices.as_ptr());
+    drop(changed);
+
+    // Once submitted shapes are released, an animated tint reuses both buffers.
+    let next = draw(&ctx, 0.3, on, hover);
+    let mesh = switch_mesh(&next).unwrap();
+    assert_eq!(buffers, (mesh.vertices.as_ptr(), mesh.indices.as_ptr()));
+    assert_eq!(
+        mesh,
+        switch_mesh(&draw(&Context::default(), 0., on, hover)).unwrap()
+    );
+}
+
+#[test]
+fn switch_track_skips_empty_clips_and_expires_after_an_unused_frame() {
+    let ctx = Context::default();
+    let draw = |time, clip, rect| {
+        run(&ctx, time, vec![], |ui| {
+            let (_, hit) = ui.allocate_exact_size(vec2(49., 28.), Sense::hover());
+            ui.set_clip_rect(clip);
+            selection::paint_switch_track(
+                ui,
+                rect,
+                Color32::from_gray(80),
+                Color32::from_white_alpha(14),
+                true,
+            );
+            hit
+        })
+        .1
+    };
+    let rect = Rect::from_min_size(pos2(20., 20.), vec2(49., 28.));
+    let full = Rect::from_min_size(Pos2::ZERO, Vec2::splat(100.));
+    let first = draw(0., full, rect);
+    let empty = Rect::from_min_size(pos2(30., 25.), vec2(0., 10.));
+    assert!(switch_mesh(&draw(0.1, empty, rect)).is_none());
+    let again = draw(0.2, full, rect);
+    let old = switch_mesh(&first).unwrap();
+    let new = switch_mesh(&again).unwrap();
+    assert_eq!(old, new);
+    assert!(!std::ptr::eq(old, new));
+    let moved = rect.translate(vec2(0.25, 1.5));
+    let partial = draw(0.3, full.shrink(30.), moved);
+    assert_switch_fringe(
+        switch_mesh(&partial).unwrap(),
+        &Squircle::default().points(moved, 14.),
+        1.,
+        Color32::from_gray(80),
+        Color32::from_white_alpha(14),
+    );
+    assert!(switch_mesh(&draw(0.4, full.translate(vec2(100., 0.)), rect)).is_none());
 }
 
 #[test]

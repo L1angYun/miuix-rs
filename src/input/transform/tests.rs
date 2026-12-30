@@ -84,6 +84,96 @@ fn key(key: Key, modifiers: Modifiers) -> Event {
 }
 
 #[test]
+fn closing_an_active_or_parked_editor_releases_only_its_own_history() {
+    let root = egui::ViewportId::ROOT;
+    let child = egui::ViewportId::from_hash_of("secondary");
+    let id = Id::new("editor");
+    for park_child in [false, true] {
+        let ctx = Context::default();
+        let draw = |viewport_id, value: &mut String, events, expected: &str, caret| {
+            let mut raw = RawInput {
+                viewport_id,
+                events,
+                ..Default::default()
+            };
+            raw.viewports.entry(child).or_default().parent = Some(root);
+            let _ = ctx.run(raw, |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    ctx.memory_mut(|m| m.request_focus(id));
+                    ui.add(TextField::new(value).id(id).single_line(true));
+                });
+            });
+            assert_eq!(value.as_str(), expected);
+            let state = TextEdit::load_state(&ctx, id).unwrap();
+            assert_eq!(
+                state.cursor.char_range().unwrap().as_sorted_char_range(),
+                caret..caret
+            );
+        };
+        let undo = || vec![key(Key::Z, Modifiers::COMMAND)];
+        let redo = || vec![key(Key::Y, Modifiers::COMMAND)];
+        let mut a = "A".to_owned();
+        let mut b = "旧".to_owned();
+        draw(root, &mut a, vec![], "A", 1);
+        draw(child, &mut b, vec![], "旧", 1);
+        draw(root, &mut a, vec![Event::Text("B".into())], "AB", 2);
+        draw(child, &mut b, vec![Event::Text("窗口".into())], "旧窗口", 3);
+        draw(root, &mut a, undo(), "A", 1);
+        draw(child, &mut b, undo(), "旧", 1);
+        draw(root, &mut a, redo(), "AB", 2);
+        draw(child, &mut b, redo(), "旧窗口", 3);
+        if park_child {
+            draw(root, &mut a, vec![], "AB", 2);
+        }
+        // Neither editor is drawn in the pass that reports the closed child.
+        let _ = ctx.run(RawInput::default(), |_| {});
+        ctx.data(|data| {
+            assert!(data.get_temp::<ParkedEditor>(id.with(child)).is_none());
+            assert_eq!(data.count::<TextEditState>(), usize::from(park_child));
+            assert_eq!(data.count::<ParkedEditor>(), usize::from(!park_child));
+        });
+        draw(root, &mut a, undo(), "A", 1);
+        b = "重新打开".into();
+        draw(child, &mut b, undo(), "重新打开", 4);
+        draw(root, &mut a, redo(), "AB", 2);
+    }
+}
+
+#[test]
+fn closed_child_editors_leave_no_composition_or_multiline_scroll() {
+    let ctx = Context::default();
+    let id = Id::new("multiline");
+    for n in 0..4 {
+        let viewport_id = egui::ViewportId::from_hash_of(("secondary", n));
+        let mut raw = RawInput {
+            viewport_id,
+            events: vec![Event::Ime(ImeEvent::Preedit("mi".into()))],
+            ..Default::default()
+        };
+        raw.viewports.entry(viewport_id).or_default().parent = Some(egui::ViewportId::ROOT);
+        let mut value = "a\n".repeat(20);
+        let _ = ctx.run(raw, |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                ctx.memory_mut(|m| m.request_focus(id));
+                ui.add(TextField::new(&mut value).id(id).max_lines(2));
+            });
+        });
+        let counts = || {
+            ctx.data(|data| {
+                (
+                    data.count::<EditorOwner>(),
+                    data.count::<Mark>(),
+                    data.count::<egui::scroll_area::State>(),
+                )
+            })
+        };
+        assert_eq!(counts(), (1, 1, 1));
+        let _ = ctx.run(RawInput::default(), |_| {});
+        assert_eq!(counts(), (0, 0, 0));
+    }
+}
+
+#[test]
 fn plain_character_key_and_paste_do_not_request_a_speculative_layout_or_retain_the_payload() {
     let ctx = Context::default();
     let id = Id::new("typing");
