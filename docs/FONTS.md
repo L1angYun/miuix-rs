@@ -1,6 +1,6 @@
 # MiSans 字重、基线与桌面误差
 
-本文说明与[上游 2cbbe81](https://github.com/compose-miuix-ui/miuix/tree/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb)对照的 B22 版本。只想显示中文时，可直接用本机的中文字体。要比较字重、换行和抗锯齿，请先让两端使用同一套字体文件。文末的 B20 桌面数据和早期手机截图实验均为历史记录。
+本文说明与[上游 2cbbe81](https://github.com/compose-miuix-ui/miuix/tree/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb)对照的 B23 版本。只想显示中文时，可直接用本机的中文字体。要比较字重、换行和抗锯齿，请先让两端使用同一套字体文件。文末的 B20 桌面数据和早期手机截图实验均为历史记录。
 
 ## 桌面示例怎样选字体
 
@@ -24,11 +24,11 @@
 
 ### 其他字体与缺字排查
 
-[桌面宿主](../desktop/src/gallery.rs)启动时先读 `MIUIX_FONT` 指定的 TTF 或 TTC 文件，TTC 默认使用索引 0。未指定或无法读取时，宿主按固定路径搜索，选取首个可读文件。Windows 依次尝试 MiSans Medium、微软雅黑、黑体，macOS 尝试苹方、华文黑体，Linux 尝试 Noto Sans CJK、文泉驿微米黑。都不可读时保留 egui 默认字体，中文可能缺字。
+[桌面宿主](../desktop/src/gallery.rs)启动时先读 `MIUIX_FONT` 指定的 TTF 或 TTC 文件，TTC 默认使用索引 0。未指定、读取失败或字体解析失败时，宿主按固定路径搜索，选取首个通过 `font_from_bytes` 检查的字体。Windows 依次尝试 MiSans Medium、微软雅黑、黑体，macOS 尝试苹方、华文黑体，Linux 尝试 Noto Sans CJK、文泉驿微米黑。都无法加载时保留 egui 默认字体，中文可能缺字。
 
 | 现象 | 检查方法 |
 | --- | --- |
-| 正文正确，小控件或粗体不同 | 自动找到 `MiSans-Medium.ttf` 时，宿主为 Normal、Medium 和导航字体注册同一字体栈，另查同目录的 Semibold 和 Regular。Regular 供紧凑布局的小控件使用。只要设置了 `MIUIX_FONT`，即使文件不可读，也会跳过这两个同目录文件。 |
+| 正文正确，小控件或粗体不同 | 自动找到 `MiSans-Medium.ttf` 时，宿主为 Normal、Medium 和导航字体注册同一字体栈，另查同目录的 Semibold 和 Regular。Regular 供紧凑布局的小控件使用。当前版本只有成功加载 `MIUIX_FONT` 指定的字体才会跳过这两个同目录文件。 |
 | 显式换字体后仍出现 MiSans | 选中的文件名为 `MiSans-Medium.ttf` 时仍会注册三个字体族。宿主另查 Windows 字体目录的 Bold 和 Demibold，分别供粗体和副标题使用。 |
 | 普通汉字正常，个别字符显示方框 | 首选文件放在比例字体栈开头、等宽字体栈末尾。Windows 还会将可读的 `seguisym.ttf` 追加到比例字体栈。未被选中的系统中文字体不会自动加入。自建宿主应将覆盖缺字的字体加入实际使用的字体栈。 |
 
@@ -44,7 +44,7 @@
 
 [行框与基线](../src/typography.rs)分别取整。上述三个文件每 em 有 1000 个单位，上升 1044、下降 282。桌面模式未指定行高时，物理字号分别乘以 1.326 和 1.044，再四舍五入得到行高和从行顶量起的基线。1.75 倍密度下，11、17、32 sp 的行高依次为 26、39、74 px，基线为 20、31、58 px。段落样式显式指定 1.2 em 行高，行高差上下平分后再取整基线。紧凑模式未指定行高时使用 1.17 em。
 
-## B22 的文字绘制
+## B23 的文字绘制
 
 ### 行宽与换行
 
@@ -55,6 +55,8 @@
 ### 输入文字与占位文字
 
 [TextFieldPreference](../src/input/preference.rs) 将标题限制在整行宽度的一半以内，标题与输入区相隔 13 dp。标题可换行，短行也跟随阅读方向。输入内容和占位文字共用 `headline1` 的 Medium 样式，左到右界面靠右，右到左界面靠左，数字键盘不改变对齐方向。占位文字只显示一行，显式换行后的内容不显示。
+
+当前版本中，占位文字单独绘制，不写入输入值、选区或撤销记录，输入法组字期间隐藏。`TextFieldPreference` 的 egui 事件中，`WidgetInfo::hint_text` 优先使用标题，标题为空时才使用占位文字。例如 README 中“昵称”一行显示“请输入昵称”时，事件提示是“昵称”。
 
 [编辑器](../src/input/preference/editor.rs)用同一基线放置占位和输入文字。指定行高时只移动字形，保留原生选区与输入法坐标。普通和玻璃[多行输入框](../src/glass_controls/field.rs)在桌面模式下，未另指定字体、显示转换或格式化器时，测量和编辑共用段落字距及软换行逻辑。
 
@@ -79,6 +81,12 @@
 ### 候选版的性能改动
 
 同一次图集绘制遇到未缓存的字形时，先读取轮廓边界检查裁剪范围，遇到首个可见的未缓存字形时，再把已解析的字体交给栅格器。后续字形复用它，避免为测量另存一份曲线数组。偏好输入行不可见或输入法正在组字时，程序跳过占位文字的排版。行高导致的字形偏移按原排版和偏移量复用。绘制用时与像素误差分别测量，见[性能记录](PERFORMANCE.md)。
+
+## B23 桌面复测
+
+B23 发布版（`53f5d05e0874a1e5`）按下表相同的方法复测 56 行文字。最大垂直重心差低于 0.003 物理像素。为固定对照条件，[桌面参考程序](../tools/compose-reference/DesktopReference.kt)把 Normal 和 Medium 映射到 MiSans Medium，SemiBold 和 Bold 分别读取相应文件。这个映射不代表所有系统或 Miuix 应用的默认字体。
+
+[启动逻辑](../desktop/src/host.rs)在第一次排版前按系统主题和初始页面准备字形。原先 8 种初始组合里有 3 种构建两次图集，现在 8 种都只构建一次。可用 `cargo test --locked -p miuix-desktop launch_appearance_initializes_the_font_atlas_once` 复测。此项统计图集初始化次数，不估算实际内存节省。
 
 ## B22 桌面实测
 

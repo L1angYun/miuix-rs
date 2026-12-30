@@ -41,6 +41,136 @@ fn both_breakpoints_are_inclusive_and_an_explicit_mode_takes_priority() {
 }
 
 #[test]
+fn native_dialog_reflows_in_the_client_and_keeps_caption_taps_modal() {
+    let ctx = Context::default();
+    ctx.style_mut(|style| style.animation_time = 0.);
+    let mut open = true;
+    let mut render = |size, left, events| {
+        let window = Rect::from_min_size(pos2(10., 20.), size);
+        let frame = crate::WindowComponentFrame {
+            insets: crate::SafeInsets {
+                left,
+                right: 32.,
+                top: 60.,
+                bottom: 36.,
+            },
+            ..Default::default()
+        };
+        let mut sample = None;
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(window),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let caption = ui.interact(window, Id::new("underlay"), Sense::click());
+                    let dialog = frame
+                        .scope(ui, |ui| {
+                            Dialog::new("")
+                                .window(true)
+                                .window_insets(60., 36.)
+                                .horizontal_insets(left, 32.)
+                                .inside_margin(Vec2::ZERO)
+                                .outside_margin(Vec2::ZERO)
+                                .max_width(1200.)
+                                .show_in_ui(ui, &mut open, |ui| {
+                                    assert_eq!(crate::WindowComponentFrame::of(ui), Some(frame));
+                                    ui.allocate_response(Vec2::splat(1500.), Sense::click())
+                                })
+                        })
+                        .inner;
+                    sample = Some((dialog, caption.clicked()));
+                });
+            },
+        );
+        let (dialog, clicked) = sample.unwrap();
+        assert!(!clicked);
+        assert_eq!(crate::take_window_popup(&ctx), dialog.rect.is_some());
+        (dialog, frame.bounds(window))
+    };
+    for (size, left, height) in [
+        (PHONE, 24., 744.),
+        (vec2(960., 600.), 232., 400.),
+        (vec2(960., 600.), 72., 400.),
+    ] {
+        render(size, left, vec![]);
+        let (dialog, client) = render(size, left, vec![]);
+        let panel = dialog.rect.unwrap();
+        assert_eq!(panel.size(), vec2(client.width(), height));
+        assert_eq!(panel.center(), client.center());
+        assert!(dialog.inner.unwrap().interact_rect.contains(panel.center()));
+    }
+    assert!(render(PHONE, 500., vec![]).0.rect.is_none());
+    render(PHONE, 24., vec![]);
+    render(PHONE, 24., vec![]);
+    let pos = pos2(180., 46.);
+    let button = |pressed| Event::PointerButton {
+        pos,
+        pressed,
+        button: PointerButton::Primary,
+        modifiers: Modifiers::NONE,
+    };
+    render(PHONE, 24., vec![Event::PointerMoved(pos), button(true)]);
+    assert!(render(PHONE, 24., vec![button(false)]).0.dismiss_requested);
+}
+
+#[test]
+fn native_frame_corner_dismisses_without_activating_the_underlying_button() {
+    let ctx = Context::default();
+    ctx.style_mut(|style| style.animation_time = 0.);
+    let frame = crate::WindowComponentFrame {
+        top_corner_radius: 120.,
+        ..Default::default()
+    };
+    let mut open = true;
+    let mut render = |events| {
+        let mut result = None;
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, PHONE)),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    frame.scope(ui, |ui| {
+                        result = Some(
+                            Dialog::new("")
+                                .window(true)
+                                .inside_margin(Vec2::ZERO)
+                                .outside_margin(Vec2::ZERO)
+                                .show_in_ui(ui, &mut open, |ui| {
+                                    ui.allocate_response(Vec2::splat(1500.), Sense::click())
+                                }),
+                        );
+                    });
+                });
+            },
+        );
+        result.unwrap()
+    };
+    let tap = |pos| {
+        let button = |pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        vec![Event::PointerMoved(pos), button(true), button(false)]
+    };
+    render(vec![]);
+    let corner = pos2(6., 6.);
+    assert!(render(vec![]).inner.unwrap().interact_rect.contains(corner));
+    let inside = render(tap(pos2(200., 120.)));
+    assert!(inside.inner.unwrap().clicked() && !inside.dismiss_requested);
+    let outside = render(tap(corner));
+    assert!(!outside.inner.unwrap().clicked());
+    assert!(outside.dismiss_requested);
+}
+
+#[test]
 fn plain_dialog_samples_motion_only_at_each_visibility_change() {
     use crate::DialogMotion::{Default as Classic, Glass};
 

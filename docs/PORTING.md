@@ -1,12 +1,14 @@
 # 迁移范围与实测记录
 
-B22 的源码基准是 [Miuix 2cbbe81](https://github.com/compose-miuix-ui/miuix/tree/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb)。组件库用 Rust 和 egui 实现交互与布局，桌面示例用 Tauri 2 创建原生窗口，wgpu 和 WGSL 负责绘制。运行时不创建 WebView，无需 JVM 或 Node.js。Rust 移植采用 [GPL-3.0-only](../LICENSE)，上游版权与改写说明见 [NOTICE](../NOTICE) 和 [Apache-2.0 原文](../licenses/Apache-2.0.txt)。
+B23 的源码基准是 [Miuix 2cbbe81](https://github.com/compose-miuix-ui/miuix/tree/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb)。组件库用 Rust 和 egui 实现交互与布局，桌面示例用 Tauri 2 创建原生窗口，wgpu 和 WGSL 负责绘制。运行时不创建 WebView，无需 JVM 或 Node.js。Rust 移植采用 [GPL-3.0-only](../LICENSE)，上游版权与改写说明见 [NOTICE](../NOTICE) 和 [Apache-2.0 原文](../licenses/Apache-2.0.txt)。
 
-[组件对照表](COVERAGE.md)列出入口与缺口，[桌面对照](DESKTOP.md)和[手势回放](GESTURES.md)记录两端实测，[迭代记录](ITERATIONS.md)和[性能记录](PERFORMANCE.md)说明验证条件。[手机截图数据](#截图比较)同样来自 B22。新增的 [TextFieldPreference](#文本输入偏好行) 已纳入[控件关键帧](CONTROLS.md)。复测时请核对上游提交、渲染程序摘要和输入轨迹。
+从 B22 升级时，先核对[默认行为变化](#从-b22-升级)。[组件对照表](COVERAGE.md)列出 Kotlin 组件与 Rust 入口，[基础接口与平台差异](FOUNDATIONS.md)和[补充清单](ADDITIONAL.md)说明需要宿主接入的功能。[文本输入偏好行](#文本输入偏好行)提供表单焦点与键盘操作示例。
+
+[手机截图比较](#截图比较)保留 B22 的测量结果。[桌面对照](DESKTOP.md)、[控件关键帧](CONTROLS.md)、[手势回放](GESTURES.md)和[性能记录](PERFORMANCE.md)分别说明各自的采样条件。复测时请核对上游提交、程序摘要和输入轨迹。版本变更见[迭代记录](ITERATIONS.md)。
 
 ## 默认导航
 
-[上游 AppContent.kt](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/example/shared/src/commonMain/kotlin/AppContent.kt#L794-L833)和[桌面底栏](../desktop/src/demo/bottom.rs)在窄屏默认使用 [GlassNavigationBar](../src/glass.rs)。Home、Icon、Color、TextStyle 和 Settings 依次使用 HomeFill、Photos、DecorationMaintenance、Book 和 SettingsFill 图标。胶囊左右各留 24 个逻辑像素，最小高度 54，桌面默认底距 21。长标签可折成两行。
+[上游 AppContent.kt](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/example/shared/src/commonMain/kotlin/AppContent.kt#L794-L833)和[桌面底栏](../desktop/src/demo/bottom.rs)在窄屏默认使用 [GlassNavigationBar](../src/glass.rs)。Home、Icon、Color、TextStyle 和 Settings 依次使用 HomeFill、Photos、DecorationMaintenance、Book 和 SettingsFill 图标。示例用 `.horizontal_margin(24.)` 在胶囊左右各留 24 个逻辑像素，最小高度 54，默认底距 21。长标签可折成两行。
 
 [槽位布局](../src/glass/layout.rs)让绘制和命中测试共用物理像素边界。图标和标签各自在图文列中居中，标签累加字形前进宽度后统一取整。1.75 倍缩放时，若列宽和槽宽奇偶不同，直接在槽内居中会差 1 个物理像素。贴底栏也按物理像素分配槽宽和安全区。
 
@@ -55,7 +57,7 @@ B22 的源码基准是 [Miuix 2cbbe81](https://github.com/compose-miuix-ui/miuix
 | 上游 | Rust 代码和可操作内容 | 仍有差异 |
 | --- | --- | --- |
 | miuix-ui | [控件](../src/controls.rs)、[输入和独立搜索清除按钮](../src/input.rs)、[基础组件](../src/surfaces.rs)、[并发消息](../src/surfaces/snackbar.rs)、[文本](../src/text.rs)、[图标](../src/icon.rs)、[列表弹窗](../src/list_popup.rs)、[横纵滚动条](../src/scaffold/scrollbar.rs)、[布局和下拉刷新](../src/scaffold.rs)、[滚轮](../src/pickers.rs)、[底部弹层](../src/sheets.rs)、[14 个文字样式](../src/typography.rs)、[色彩转换](../src/color_space.rs)、[颜色选择器和调色板](../src/color.rs)、[下沉和倾斜反馈](../src/press_feedback.rs) | 字体塑形、触控惯性和部分提示框仍需对照。倾斜变换只处理网格顶点，不变换自定义绘制回调 |
-| miuix-icons-symbol | [920 个轮廓](../src/symbols/outlines.rs)、[光栅化及字重插值](../src/symbols.rs)，支持 150–700 字重。[示例](../desktop/src/demo.rs)在桌面模式启用矢量覆盖，`--readme` 保留面积覆盖 | 字重主节点有遍历测试，中间字重未逐个做像素对照 |
+| miuix-icons-symbol | [920 个符号](../src/symbols/outlines.rs)、[光栅化及字重插值](../src/symbols.rs)，支持 150–700 字重。[示例](../desktop/src/demo.rs)在桌面模式启用矢量覆盖，`--readme` 保留面积覆盖 | 字重主节点有遍历测试，中间字重未逐个做像素对照 |
 | miuix-core / miuix-squircle | [几何](../src/geometry.rs)、[圆角作用域](../src/theme/squircle.rs)、[主题](../src/theme.rs)、[53 个颜色角色及动态配色](../src/theme/scheme.rs)、[动画](../src/motion.rs)、[缓动和弹簧](../src/easing.rs) | 圆角偏好只作用于读取该偏好的组件。独立绘制的纹理和 GPU 回调由宿主管理 |
 | miuix-blur / miuix-material | [wgpu 渲染](../desktop/src/gpu.rs)、[背景捕获](../desktop/src/blur.rs)、[WGSL](../desktop/src/blur.wgsl)、[示例参数](../desktop/src/effects.rs)、[软件背景裁剪](../src/backdrop/clip.rs) | GPU 示例有六种预设，软件材质提供 [35 组预设](../src/glass_style/presets.rs)。两条路径的折射、抗锯齿及前景隔离仍有差异，未接入设备倾斜传感器 |
 | miuix-glass | [底栏](../src/glass.rs)、[尾部按钮布局](../src/glass_actions/navigation_layout.rs)、[可折叠侧栏](../src/glass_rail.rs)、[表面、卡片和图标按钮](../src/material.rs)、[标签和输入框](../src/glass_controls.rs)、[操作栏与工具栏](../src/glass_actions.rs)、[对话框](../src/glass_dialog.rs)、[搜索栏](../src/glass_search.rs)、[顶栏](../src/glass_top_app_bar.rs)、[底部面板](../src/glass_bottom_sheet.rs)、[形变弹窗](../src/glass_popup/transform.rs)、[二级菜单](../src/glass_secondary_popup.rs)、[按压效果](../src/glass_press.rs)、[交互示例](../desktop/src/glass_page.rs) | 底部面板与普通面板共用手势和动画状态。形变弹窗已分离位置、尺寸、图标与菜单内容的透明度和模糊。锚点回弹和多级菜单转场仍需逐帧对照 |
@@ -71,9 +73,32 @@ B22 的源码基准是 [Miuix 2cbbe81](https://github.com/compose-miuix-ui/miuix
 | 启动桌面示例 | 安装 Rust stable 和 [Tauri 桌面构建依赖](https://v2.tauri.app/start/prerequisites/)，用 `cargo run --release --locked -p miuix-desktop`。原生窗口通过 [`wry_plugin`](../desktop/src/host.rs) 接入渲染器。[桌面清单](../desktop/Cargo.toml)启用 `unstable` 接口并固定 `tauri` 与 `tauri-runtime` 为 2.13.1，`tauri-runtime-wry` 为 2.14.0。升级时一起核对这三项和锁文件 |
 | 检查移植 | [Windows CI](../.github/workflows/check.yml)单独构建库，用仅显式链接 `miuix` 的 rustdoc 检查库首页与 README 示例，再运行工作区测试和 Clippy。离屏 GPU 检查和 Compose 对照的命令见[复现](#复现) |
 
+### 从 B22 升级
+
+| 入口 | 默认行为变化与迁移方法 |
+| --- | --- |
+| [GlassNavigationBar](../src/glass.rs) | 扣除安全边距后默认铺满可用宽度。原来依赖默认外边距的代码可加 `.horizontal_margin(24.)`。若外层已有留白，请按目标总间距调整。`default_window_insets_padding(false)` 不会取消显式外边距 |
+| [GlassActionBar](../src/glass_actions.rs) | 操作胶囊默认居中，不另留水平外边距。最大宽度为每项 82 点加两侧各 8 点，合计不超过 344 点。可用 `horizontal_margin` 增加外边距 |
+| [BottomSheet::surface](../src/sheets.rs) | 上拉时表面连续延伸到窗口底部或键盘上缘，`is_overscroll` 始终为假。依赖分段回调时改用 `surface_with_overscroll`，此时补绘条的圆角为零，`is_overscroll` 为真。返回的面板矩形仍只包含标题和正文 |
+| [普通列表](../src/list_popup.rs)与[级联菜单](../src/menus/cascade/popup.rs) | 内置定位跟随完整锚点。父控件滚动至部分可见时，主菜单继续随它移动。自定义 `position_provider` 仍接收经过图层变换的裁剪命中框。玻璃形变菜单按可见部分定位 |
+| [普通输入框](../src/input/field.rs)与[玻璃输入框](../src/glass_controls/field.rs) | 在密码模式下，从外部换成不同的值、完成编辑并释放焦点或窗口失焦，都会结束当前撤销记录。用户主动删除后仍可撤销，切换明文显示也保留记录。切换账号时请为不同编辑会话分配独立的控件 ID |
+
+### B23 的公共接口
+
+| 用途 | 调用方式与边界 |
+| --- | --- |
+| [按压反馈](../src/press_feedback.rs) | `Card`、`GlassCard` 和 `Surface` 保留 `press_feedback` 预设。用 `press_feedback_with` 传入 `PressFeedback::sink(0.90).spring(0.85, 500.)` 可自定下沉比例、阻尼比和刚度。`PressFeedback::tilt(5.)` 按角度指定倾斜幅度。视觉变换不改变命中范围 |
+| [四角几何](../src/geometry.rs) | `miuix::geometry::squircle_corners` 从物理左上角开始，按顺时针顺序接收四个半径，返回各角半径、两轴延伸距离和平滑参数。尺寸非正或非有限时返回 `None`。`sanitize_extension` 将延展比例限制在 1 到 2 之间 |
+| [双轴滚动](../src/scaffold/overscroll.rs) | 自绘画布逐帧调用 `OverscrollEffect::apply`，保留逻辑偏移量，绘制时再加上返回的 `translation`。未使用的滚轮位移会传给父层。相同区域不要再套用 `egui::ScrollArea`。单轴列表继续用 `OverscrollArea` |
+| [自绘弹层](../src/list_popup/custom.rs) | `PopupLayout::show` 接收可变可见状态和内容闭包。内容与遮罩可分别指定淡入淡出时长，触摸拦截、背景调暗和返回处理可独立开关。外部点击不会自动关闭。退场时继续用同一标识调用，弹层回放保留的绘制内容 |
+
+### 从 B21 升级到 B22
+
+B22 新增 [`Symbol::Font`](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-icons-symbol/src/commonMain/kotlin/top/yukonga/miuix/kmp/icon/symbol/Font.kt#L10-L13)。穷举 `match` 时补上该分支。`Symbol::ALL` 在 `FoldingScreenMyDevice` 和 `FontSizeWeight` 之间插入这一项。原有 919 个符号的名称和轮廓不变，持久化时可用 `Symbol::name()`，避免依赖目录下标。
+
 ### B21 的调用兼容性
 
-[图标迁移表](SYMBOLS.md)列出 199 个新名字和已移除的 `Recent`，其中 12 个旧名字仍然有效但指向别的图形。
+[图标迁移表](SYMBOLS.md)列出从 B20 到 B21 的 199 个新名字和已移除的 `Recent`，其中 12 个旧名字仍然有效但指向别的图形。
 
 | 现有调用 | 迁移时要检查的行为 |
 | --- | --- |
@@ -86,17 +111,17 @@ B22 的源码基准是 [Miuix 2cbbe81](https://github.com/compose-miuix-ui/miuix
 
 ### 背景采样和玻璃面板
 
-对照 [DrawBackdropModifier.kt](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-blur/src/commonMain/kotlin/top/yukonga/miuix/kmp/blur/DrawBackdropModifier.kt#L1267-L1319)，滤镜输入范围与最终可见区域分开计算。底栏转场时以完整轮廓确定采样网格。[共享背景](../desktop/src/blur/bands.rs)合并相邻采样区并保留滤镜边界。[桌面渲染器](../desktop/src/blur.rs)按绘制次序处理独立背景、导航裁剪和弹层重新采样。降采样时跳过细微防色带噪声，预算允许时在放大后添加较强颗粒。[软件玻璃](../src/glass_effect.rs)在模糊分辨率计算调色与折射，再双线性还原。
+对照 [DrawBackdropModifier.kt](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-blur/src/commonMain/kotlin/top/yukonga/miuix/kmp/blur/DrawBackdropModifier.kt#L1189-L1265)，滤镜输入范围与最终可见区域分开计算。底栏转场时以完整轮廓确定采样网格。[共享背景](../desktop/src/blur/bands.rs)合并相邻采样区并保留滤镜边界。[桌面渲染器](../desktop/src/blur.rs)按绘制次序处理独立背景、导航裁剪和弹层重新采样。降采样时跳过细微防色带噪声，预算允许时在放大后添加较强颗粒。[软件玻璃](../src/glass_effect.rs)在模糊分辨率计算调色与折射，再双线性还原。
 
-对照 [GlassBottomSheet.kt](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-glass/src/commonMain/kotlin/top/yukonga/miuix/kmp/glass/GlassBottomSheet.kt#L184-L204)，[半屏和全屏示例](../desktop/src/routes/sheets.rs)均用 `GlassIconButton`。静态标题栏只保留图标，滚动标题栏随内容滚动显示按钮材质。[渐进模糊](../src/glass_bottom_sheet/header.rs)先采集面板与正文，再叠加从 36% 渐隐到透明的 `surfaceContainer`。缺少渐进纹理时用面板底色渐变。
+对照 [GlassBottomSheet.kt](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-glass/src/commonMain/kotlin/top/yukonga/miuix/kmp/glass/GlassBottomSheet.kt#L187-L211)，[半屏和全屏示例](../desktop/src/routes/sheets.rs)均用 `GlassIconButton`。静态标题栏只保留图标，滚动标题栏随内容滚动显示按钮材质。[渐进模糊](../src/glass_bottom_sheet/header.rs)先采集面板与正文，再叠加从 36% 渐隐到透明的 `surfaceContainer`。缺少渐进纹理时用面板底色渐变。
 
 ### 输入和基础控件
 
 - [TextField](../src/input/field.rs) 和 [GlassTextField](../src/glass_controls/field.rs) 的 `output_formatter` 只改显示。[TextFieldOutput](../src/input/field/output.rs) 按原文 Unicode 标量定位，选区、复制和删除仍对应原文。密码模式跳过格式化器。
-- [SearchBar::input_field](../src/input/search.rs) 可替换整个输入区域。自定义闭包返回编辑器响应和提交信号，搜索栏仍处理展开与返回。[玻璃搜索](../src/glass_search.rs)清空后重新聚焦，Enter 收起键盘，Cancel、Esc 或返回操作关闭搜索。
+- [SearchBar::input_field](../src/input/search.rs) 可替换整个输入区域。自定义闭包返回编辑器响应和提交信号，搜索栏仍处理展开与返回。[玻璃搜索](../src/glass_search.rs)清空后重新聚焦，窄屏下清除按钮即使变窄仍保留完整的命中高度。Enter 收起键盘，Cancel、Esc 或返回操作关闭搜索。
 - [TabRow](../src/surfaces/tabs.rs) 按需排版标签。Home、End 移到屏外目标时当帧提供无障碍名称。[TabRowState](../src/surfaces/tabs/viewport.rs) 允许直接或平滑滚到指定项，滚动本身不修改选中项。更改缩放时[玻璃分段标签](../src/glass_controls/tests/tab_rows.rs)取消当前按压。
 - [SnackbarHostState](../src/surfaces/snackbar.rs) 中被完全遮住的待显示项首次进入视口才开始计时。自定义内容需指定 `custom_body` 高度，用 `show_with` 或 `show_in_ui_with` 绘制。退场立即停用操作，收缩到零后释放位置。
-- [NumberPicker](../src/pickers.rs) 默认允许鼠标点选可见行。`click_to_select(false)` 保留拖动、滚轮和键盘选择。[滚动条](../src/scaffold/scrollbar.rs)可接收顶栏状态，在标题折叠时更新滑块与可见范围。
+- [NumberPicker](../src/pickers.rs) 默认允许鼠标点选可见行。`click_to_select(false)` 保留拖动、滚轮和键盘选择。受控模式下，父级决定是否接受选值，焦点和数值变化事件报告已确认的值。惯性中的预览行可能暂时与它不同。[滚动条](../src/scaffold/scrollbar.rs)可接收顶栏状态，在标题折叠时更新滑块与可见范围。
 
 ## 偏好选择和级联菜单
 
@@ -152,7 +177,7 @@ Home → Dialog 可试用[普通、宽版、居中和玻璃对话框](../desktop
 对照 [OverlayDialog.kt](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/overlay/OverlayDialog.kt#L55-L96) 和 [BottomSheetContentLayout.kt](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/layout/BottomSheetContentLayout.kt#L118-L161)，对话框和底部面板的普通、玻璃两种样式都可用 `render_in_root_scaffold(false)` 配合 `show_in_ui`。默认覆盖根视口。仅传 `Context` 或找不到所属 Scaffold 时仍按视口处理。支持独立窗口的组件在窗口模式下也使用视口。
 
 - [对话框宿主](../src/dialog/host.rs)将遮罩与点击范围限制在最近的 Scaffold，包括该面板自己的工具栏。相邻面板仍可点击，外部标题栏和键盘占位不会重复扣除。局部面板完全被裁掉时不会提升到根视口。打开和退场期间保持所属 UI 标识稳定，见[局部焦点和遮罩测试](../src/dialog/host/tests.rs)。
-- [BottomSheet](../src/sheets.rs) 的 `window_bounds` 按屏幕坐标进一步限制客户区。[GlassBottomSheet](../src/glass_bottom_sheet.rs) 复用该宿主，背景纹理仍按屏幕坐标采样。`scroll_bar_visibility` 只控制滚动条显示。测试覆盖[局部面板移动、覆盖区与焦点](../src/sheets/pane_tests.rs)，以及[拖动被打断后重新接管](../src/sheets/interaction_tests.rs)。
+- [BottomSheet](../src/sheets.rs) 的 `window_bounds` 按屏幕坐标进一步限制客户区。[GlassBottomSheet](../src/glass_bottom_sheet.rs) 复用该宿主，背景纹理仍按屏幕坐标采样。`scroll_bar_visibility` 只控制滚动条显示。窗口模式下，`BottomSheet::window_frame` 的圆角约束遮罩、同层网格、面板拖动与滚轮输入。自绘 GPU 回调和子控件命中仍需自行处理曲线边界。测试覆盖[局部面板移动、覆盖区与焦点](../src/sheets/pane_tests.rs)，以及[拖动被打断后重新接管](../src/sheets/interaction_tests.rs)。
 - Home → BottomSheet 可比较普通、全屏玻璃、半屏玻璃和独立窗口。手柄与正文滚动交接后按末段速度和位移决定关闭或回弹。[松手测试](../src/sheets/velocity_tests.rs)分别检查加速、反向、停顿和释放采样。弹簧以松手帧为零，按累计整毫秒采样，普通与玻璃面板沿用各自的[运动参数](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/layout/SheetMotion.kt#L62-L80)。
 
 `--dialog-snapshots` 在 735 × 1470、840 × 480 和 1024 × 720 三种尺寸下使用明暗两套主题。Preferences 分组和独立页面的 24 项长列表各记录进入、中间、展开、选中、退出和恢复六帧，共 72 张离屏 GPU 图。检查包含末项位置、Done 按钮和窗口请求。
@@ -171,6 +196,8 @@ Home → Dialog 可试用[普通、宽版、居中和玻璃对话框](../desktop
 
 - [来源录制](../src/nav/source.rs)为[形变转场](../src/nav/renderer.rs)保留图形，返回终点取当前可见位置。返回开始时来源已在屏外则从中心收缩，途中离开则保留最近位置并淡出。[GPU 合成](../desktop/src/gpu.rs)分别裁剪上层与来源，支持凹轮廓。动态宽高比、多个来源竞争和变换中点击仍需核对。
 - [NavDisplay](../src/nav/display.rs) 在退场途中重新推入唯一键时复用页面状态，重复键仍有独立实例。`set_on_back` 接管离散返回、预测返回提交和滑动提交。回调可保留栈或弹出多项，根页与取消手势不触发回调。`clear_on_back` 恢复单次出栈。
+- 自绘可滑动关闭的表面时，给每个实例保存一个 [`miuix::nav::NavSwipeDismiss`](../src/nav/display/swipe.rs)。逐帧用未平移的完整边界调用 `update`，按返回的 `progress` 绘制。松手提交时 `committed` 立即为真，取消回弹结束时 `cancel_finished` 为真。宿主决定何时移除表面，重新打开时新建实例。
+- [NavDisplay::show_with_context](../src/nav/display.rs) 和 `show_with_expansion_context` 传入 [NavTransitionContext](../src/nav/transition.rs)，包含退场期间保留的路由键、阅读方向和手势采样。`window_to_local` 将窗口坐标换算到宿主原点，撤销祖先的缩放和平移。自绘嵌套页面用 `update_in` 读取所属 UI 的变换和裁剪。
 - [NavDisplayEffects](../src/nav/display/effects.rs) 分别控制圆角、遮罩、底色与转场中输入。自行遍历 `layers` 的宿主需绘制背景并处理各层裁剪。默认裁剪当前层的 egui 网格，含自定义 GPU 回调的页面需先将同一层合成后再裁剪。
 - [NavMotion](../src/nav/motion.rs) 分开配置提交、取消与程序切页。默认提交和取消的弹簧刚度为 300，见[NavDriver.kt](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-nav/src/commonMain/kotlin/top/yukonga/miuix/kmp/nav/runtime/NavDriver.kt#L73-L82)。[跨窗事件桥](../src/nav/display/window.rs)按来源窗口焦点和缩放处理返回，失焦时取消。嵌套栈优先由活动页内层处理返回，见[手势测试](../src/nav/gesture_tests.rs)。
 - `NavController::try_save_state_with` 和 `try_restore_state_with` 使用应用传入的编解码函数[保存和恢复有序路由](../src/nav/snapshot.rs)。解码失败保留原栈。示例不会自动写入用户目录。
@@ -190,7 +217,9 @@ Home → Dialog 可试用[普通、宽版、居中和玻璃对话框](../desktop
 
 ### 主题、关于和许可证
 
-[主题设置](../desktop/src/settings.rs)支持 10 种调色板风格，按风格选择可用的颜色规范。[动态配色](../src/theme/scheme.rs)用 [material-colors](https://docs.rs/material-colors/0.5.0/material_colors/) 生成色阶并按 MonetMapping 映射颜色角色。桌面没有自选种子色时使用 `#6750A4`。Global Scale 的[输入框](../desktop/src/settings/scale.rs)确认后限制在 80% 至 110%，空值沿用原设置。Android 壁纸取色未接入。[触觉事件](../src/haptic.rs)由宿主读取，桌面示例不驱动设备振动。
+[主题设置](../desktop/src/settings.rs)支持 10 种调色板风格，按风格选择可用的颜色规范。[动态配色](../src/theme/scheme.rs)用 [material-colors](https://docs.rs/material-colors/0.5.0/material_colors/) 生成色阶并按 MonetMapping 映射颜色角色。桌面没有自选种子色时使用 `#6750A4`。Global Scale 的[输入框](../desktop/src/settings/scale.rs)确认后限制在 80% 至 110%，空值沿用原设置。[触觉事件](../src/haptic.rs)由宿主读取，桌面示例不驱动设备振动。
+
+Android 宿主可在启动和系统配色改变时，用 [`ThemeController::set_android_palette`](../src/theme/scheme/android.rs) 提交 `AndroidPalette` 快照。未指定种子色的 Monet 模式会读取快照，也可直接调用 `Colors::platform_dynamic_in(ctx, dark)`。传入 `None` 或 API 级别低于 31 时回退到 `Colors::platform_dynamic`。读取系统资源、解析设置和监听变化由宿主负责。
 
 Settings → About 显示本项目名称与 Cargo 版本。Theme Settings、About 和 Third Party Licenses 使用[设置页导航栈](../desktop/src/settings/navigation.rs)，逐层返回。对话框打开时先处理弹层，见[导航回归](../desktop/src/demo/settings_navigation_tests.rs)。
 
@@ -207,7 +236,13 @@ Settings → About 显示本项目名称与 Cargo 版本。Theme Settings、Abou
 
 ### 窗口和输入
 
-`--two-windows --custom-caption` 打开主窗与 Color 子窗。两窗各自处理渲染、缩放与输入，最小尺寸均为 380 × 600。32 个逻辑像素高的[标题栏](../desktop/src/caption.rs)独立于页面转场，全屏时隐藏。
+运行 `cargo run --locked --example host_theme`，可在[离屏示例](../examples/host_theme.rs)中检查昵称输入。预编辑 `mi` 时绑定的字符串仍为空，提交后变为“米”。示例用合成事件检查文本和光标输出，系统候选窗的位置仍需实机验证。
+
+- **按顺序投递事件。** 保留同一个 `Context`、字段 ID 和绑定字符串。每帧把新事件按发生顺序放进 `RawInput.events`，只交给 `Context::run` 一次。普通字符用 `Event::Text`，粘贴用 `Event::Paste`。输入法用 `Event::Ime` 传递 `Enabled`、`Preedit`、`Commit` 和 `Disabled`。取消时清空预编辑或发 `Disabled`。同一提交不要再发 `Text`，选词用的 Enter 也不要当作表单提交。
+- **保留焦点变化。** 更新 `RawInput.focused`，并按顺序保留 `Event::WindowFocused(false)` 和恢复焦点事件，即使两次变化发生在同一帧。[Windows 宿主](../desktop/src/host/ime.rs)遇到提交与点击或 Tab 切换焦点同批到达时，先让原编辑器处理输入法事件，再处理焦点转移。[同帧全选、复制与预编辑](../src/input/field/tests/ime_handoff.rs)可能需要再绘制一次，宿主应响应重绘请求。重绘前替换文本或选区会丢弃原来的延后预编辑。
+- **定位候选窗。** 从最终输出的 `platform_output.ime` 读取 `cursor_rect`，乘以同一帧的 `pixels_per_point` 转成窗口客户区像素。[IMM 适配层](../desktop/ime-win32/src/lib.rs)只向系统提供位置，候选列表由系统绘制。Tao 回退路径只提供最终提交。浮动标签和无标题偏好行的占位符会填入 egui 的 `WidgetInfo.hint_text`，系统读屏效果需另行验证。
+
+`--two-windows --custom-caption` 打开主窗与 Color 子窗。两窗各自处理渲染、缩放与输入，最小尺寸均为 380 × 600。32 个逻辑像素高的[标题栏](../desktop/src/caption.rs)按窗口 DPI 缩放，不随示例的 Global Scale 改变。标题栏独立于页面转场，全屏时隐藏。
 
 [桌面宿主](../desktop/src/host.rs)为主窗和 Color 子窗分别维护原生弹层窗口，窗口版菜单、经典对话框和普通底部面板按请求切换呈现目标。玻璃面板示例使用窗口内覆盖层。集成其他宿主时，在最终绘制轮次后调用 [take_window_popup](../src/menus.rs) 读取根视口请求，其他视口使用 `take_window_popup_for`。组件库本身不创建系统窗口。
 
@@ -249,7 +284,7 @@ Icon 页按符号名排序，包含参考图首屏未展示的 Abstract 和 Ac�
 
 ## 复现
 
-以下命令用当前工作树生成 Rust 过程图并对照上游 README 手机截图。要复测 B20 历史数据，须改用相应历史构建与参考版本。截图脚本需要 Python、Pillow 和 NumPy。[Compose Desktop 静态图](DESKTOP.md)和[底栏手势](GESTURES.md)另有双端复现步骤。
+以下命令用当前工作树生成 Rust 过程图并对照上游 README 手机截图。要复测 B22 或更早的历史数据，请使用对应的构建与参考版本。截图脚本需要 Python、Pillow 和 NumPy。[Compose Desktop 静态图](DESKTOP.md)和[底栏手势](GESTURES.md)另有双端复现步骤。
 
 ```sh
 git clone https://github.com/compose-miuix-ui/miuix.git ../miuix-upstream

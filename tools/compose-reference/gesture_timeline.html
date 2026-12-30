@@ -184,6 +184,11 @@ function connectTimeline(){
   }
   $("states").ontoggle=table;
   slider.oninput=()=>seek(Number(slider.value));
+  // A stage button has already refreshed the screenshot when its click bubbles.
+  // Return the cursor to that frame even when reselecting the current shot.
+  $("stages").onclick=e=>{
+    if(e.target.tagName==="BUTTON"&&focus!==shown)seek(shown);
+  };
   $("nearShot").onclick=()=>locate(track,focus);
   $("backFrame").onclick=()=>seek(focus-1);
   $("nextFrame").onclick=()=>seek(focus+1);

@@ -106,6 +106,14 @@ impl WindowComponentFrame {
         self.insets.apply(window)
     }
 
+    /// A rectangular egui child can still win a pointer hit in a clipped
+    /// corner. Test the host contour in global coordinates before dispatch.
+    pub(crate) fn clipped_corner(self, window: Rect, pos: Pos2) -> bool {
+        (self.top_corner_radius > 0. || self.bottom_corner_radius > 0.)
+            && self.bounds(window).contains(pos)
+            && !crate::material::clip::PreparedClip::new(&self.outline(window)).contains(pos)
+    }
+
     /// Clockwise squircle contour, empty when the padding consumes the window.
     pub fn outline(self, window: Rect) -> Vec<Pos2> {
         let top = self.top_corner_radius;

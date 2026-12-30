@@ -36,6 +36,8 @@ pub struct Demo {
     options: Options,
     pub routes: crate::routes::Routes,
     bottom: bottom::State,
+    #[cfg(test)]
+    pub(crate) bottom_cpu: [std::time::Duration; 2],
     feedback: feedback::PageFeedback,
     pager: miuix::PagerState,
     fps: fps::Monitor,
@@ -58,6 +60,8 @@ impl Demo {
             options: Options::default(),
             routes: Default::default(),
             bottom: Default::default(),
+            #[cfg(test)]
+            bottom_cpu: Default::default(),
             feedback: Default::default(),
             pager: miuix::PagerState::new(page.min(4)),
             fps: Default::default(),
@@ -76,6 +80,27 @@ impl Demo {
     // preference available if the user re-enables Follow System.
     pub(crate) fn native_launch(&mut self) {
         self.dark_start = self.settings.follow_system && self.settings.dark;
+    }
+    // egui initializes its glyph atlas before the first UI closure. Match
+    // the text coverage of that slot to the launch appearance now, so the
+    // first real frame need not reparse all registered font weights.
+    pub(crate) fn prime_font_coverage(&self, ctx: &Context, system: Option<egui::Theme>) {
+        let slot = system.unwrap_or_else(|| ctx.theme());
+        let dark = if self.settings.follow_system && !self.dark_start {
+            system.map_or(self.settings.dark, |theme| theme == egui::Theme::Dark)
+        } else {
+            self.settings.dark
+        };
+        if ctx.style_of(slot).visuals.dark_mode != dark {
+            let visuals = if dark {
+                egui::Visuals::dark()
+            } else {
+                egui::Visuals::light()
+            };
+            ctx.style_mut_of(slot, |s| {
+                s.visuals.text_alpha_from_coverage = visuals.text_alpha_from_coverage;
+            });
+        }
     }
     pub fn fixed_theme(&mut self) {
         self.settings.follow_system = false;
@@ -208,7 +233,13 @@ impl Demo {
                 s.set_about_background(glass_rail.then_some(screen));
                 s.set_about_chrome(obstruction);
                 let safe_bottom = if self.readme { 50. / 1.75 } else { 0. };
+                #[cfg(test)]
+                let measure = std::time::Instant::now();
                 let bar = self.bottom.measure(ui, s, self.page, wide, safe_bottom);
+                #[cfg(test)]
+                {
+                    self.bottom_cpu[0] += measure.elapsed();
+                }
                 let height = if bar.height > 0. {
                     bar.height
                 } else {
@@ -311,7 +342,13 @@ impl Demo {
                 } else {
                     crate::gpu::NAV_GLASS
                 };
+                #[cfg(test)]
+                let show = std::time::Instant::now();
                 bar.show(ui, &mut self.page, s, bar_texture);
+                #[cfg(test)]
+                {
+                    self.bottom_cpu[1] += show.elapsed();
+                }
                 if s.sub == 0 {
                     // Floating items paint above both the pager and the navigation
                     // bar. EndOverlay is allowed to overlap the bottom bar.

@@ -6,7 +6,10 @@
 
 #[cfg(test)]
 use crate::Palette;
-use crate::{Symbol, symbols::SymbolWeights};
+use crate::{
+    Symbol,
+    symbols::{SymbolWeights, painter::VariableSymbolPainter},
+};
 use egui::{
     Color32, ColorImage, Context, Painter, Rect, Response, Sense, Shape, TextureHandle, TextureId,
     TextureOptions, Ui, Vec2, Widget, WidgetInfo, WidgetType, cache::ComputerMut,
@@ -20,6 +23,7 @@ type Draw<'a> = Box<dyn FnOnce(&Painter, Rect, Option<Color32>) + 'a>;
 enum Source<'a> {
     Symbol(Symbol),
     SymbolBox(Symbol),
+    Retained(&'a VariableSymbolPainter<'a>),
     Bitmap(&'a ColorImage),
     Texture(SizedTexture),
     Painter(Option<Vec2>, Draw<'a>),
@@ -90,6 +94,10 @@ impl<'a> Icon<'a> {
     /// A variable symbol with an intrinsic height of 24 points.
     pub fn new(symbol: Symbol) -> Self {
         Self::with_source(Source::Symbol(symbol))
+    }
+
+    pub(crate) fn from_retained(painter: &'a VariableSymbolPainter<'a>) -> Self {
+        Self::with_source(Source::Retained(painter))
     }
 
     /// A bitmap measured in physical pixels. Tinting uses the source alpha
@@ -164,6 +172,7 @@ impl<'a> Icon<'a> {
         let size = match &self.source {
             Source::Symbol(s) => vec2(DEFAULT_SIZE * s.width_ratio(), DEFAULT_SIZE),
             Source::SymbolBox(_) => return None,
+            Source::Retained(painter) => painter.intrinsic_size(),
             Source::Texture(t) => t.size / pixels_per_point,
             Source::Bitmap(b) => vec2(b.size[0] as f32, b.size[1] as f32) / pixels_per_point,
             Source::Painter(size, _) => (*size)?,
@@ -211,6 +220,21 @@ impl Widget for Icon<'_> {
             );
         };
         match self.source {
+            Source::Retained(source) => {
+                // Keep fractional fits and ink overhang identical to Icon::new.
+                // A custom callback would receive a clipped, already fitted box.
+                if ui.painter().is_visible()
+                    && let Some(color) = source.color(tint)
+                {
+                    source.symbol.paint_in_box(
+                        ui.painter(),
+                        rect,
+                        color,
+                        self.weight.resolve(|| source.weight()),
+                        true,
+                    );
+                }
+            }
             Source::Symbol(symbol) | Source::SymbolBox(symbol) => {
                 symbol.paint_in_box(
                     ui.painter(),
@@ -569,6 +593,24 @@ mod tests {
     }
 
     #[test]
+    fn retained_icons_share_fractional_masks_and_accept_one_draw_weight_overrides() {
+        let ctx = Context::default();
+        ctx.set_pixels_per_point(1.75);
+        let mut next = VariableSymbolPainter::new(Symbol::Next);
+        next.set_weight_with(|| 430.25);
+        let output = draw(&ctx, |ui| {
+            ui.add(Icon::new(Symbol::Next).size(25.).weight(430.25));
+            ui.add(next.icon().size(25.));
+            ui.add(next.icon().size(25.).weight(700.));
+            ui.add(next.icon().size(25.));
+        });
+        let icons = images(&output);
+        assert_eq!(icons[0].texture_id, icons[1].texture_id);
+        assert_ne!(icons[1].texture_id, icons[2].texture_id);
+        assert_eq!(icons[1].texture_id, icons[3].texture_id);
+    }
+
+    #[test]
     fn bold_overhang_extends_the_mask_but_keeps_layout_and_parent_clip() {
         let mut slot = Rect::NOTHING;
         let mut clip = Rect::NOTHING;
@@ -583,6 +625,9 @@ mod tests {
                 .add(Symbol::CompressedFile.widget().size(56.0).weight(700.0))
                 .rect;
             ui.add(Symbol::CompressedFile.widget().size(56.0));
+            let mut retained = VariableSymbolPainter::new(Symbol::CompressedFile);
+            retained.set_weight(700.0);
+            ui.add(retained.icon().size(56.0));
         });
         let meshes = images(&output);
         assert_eq!(slot.size(), Vec2::splat(56.0));
@@ -590,12 +635,12 @@ mod tests {
         assert_eq!(bold.top(), slot.top() - 1.0);
         assert_eq!(bold.bottom(), slot.bottom());
         assert_eq!(meshes[1].calc_bounds().size(), slot.size());
-        let shape = output
-            .shapes
-            .iter()
-            .find(|entry| matches!(&entry.shape, Shape::Mesh(_)))
-            .unwrap();
-        assert_eq!(shape.clip_rect, clip);
+        assert_eq!(meshes[2].texture_id, meshes[0].texture_id);
+        for entry in &output.shapes {
+            if matches!(&entry.shape, Shape::Mesh(_)) {
+                assert_eq!(entry.clip_rect, clip);
+            }
+        }
         let (_, delta) = output
             .textures_delta
             .set

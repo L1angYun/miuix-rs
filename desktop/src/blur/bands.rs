@@ -199,7 +199,8 @@ impl GlassBands {
         full_region: bool,
     ) -> Option<Self> {
         let mut bands = Self::default();
-        bands.prepare(jobs, id, size, scale, full_region)?;
+        bands.prepare(jobs, id, size, scale, full_region);
+        bands.active()?;
         Some(bands)
     }
 
@@ -210,7 +211,7 @@ impl GlassBands {
         size: [u32; 2],
         scale: f32,
         full_region: bool,
-    ) -> Option<&Self> {
+    ) {
         let mut bounds = Rect::NOTHING;
         let mut fallback = full_region;
         // Reuse only the allocation. Rebuild regions from this frame's UVs
@@ -253,7 +254,8 @@ impl GlassBands {
             bottom: (max.y.ceil() as u32).saturating_add(1).min(h),
         };
         if outer.left >= outer.right || outer.top >= outer.bottom {
-            return None;
+            rows.clear();
+            return;
         }
         let compact = !fallback && rows.len() <= LIMIT;
         if compact {
@@ -284,7 +286,27 @@ impl GlassBands {
         self.outer = outer;
         self.height = h;
         self.tiles = (tiles.count > 0).then_some(tiles);
-        Some(self)
+    }
+
+    pub(super) fn active(&self) -> Option<&Self> {
+        (!self.rows.is_empty()).then_some(self)
+    }
+
+    // Both the swept tiles and fallback rows lie inside outer. Horizontal
+    // draws extend it vertically by the kernel radius, then read that far
+    // along X. Each reduced texel samples a 2x2 block of the original scene.
+    pub(super) fn scene_clip(&self, screen: [u32; 2], density: f32, padding: u32) -> Option<Rect> {
+        let outer = self.outer;
+        let side = egui::vec2(screen[0] as f32, screen[1] as f32);
+        // One extra block for rounding the shader radius, one physical pixel
+        // for bilinear filtering. Odd extents repeat the final source texel.
+        let guard = egui::Vec2::splat(2. * padding as f32 + 3.);
+        let lo = egui::vec2(outer.left as f32, outer.top as f32) * 2. - guard;
+        let hi = egui::vec2(outer.right as f32, outer.bottom as f32) * 2. + guard;
+        let lo = lo.max(egui::Vec2::ZERO);
+        let hi = hi.min(side);
+        (lo != egui::Vec2::ZERO || hi != side)
+            .then(|| Rect::from_min_max((lo / density).to_pos2(), (hi / density).to_pos2()))
     }
 
     pub(super) fn scissors(&self, padding: u32) -> impl Iterator<Item = [u32; 4]> + '_ {
@@ -358,7 +380,9 @@ fn retained_rows_match_fresh_scissors_through_empty_and_fallback_frames() {
             });
         }
         let expected = GlassBands::for_frame(&mut jobs.clone(), id, [128, 256], 1., full);
-        let actual = bands.prepare(&mut jobs, id, [128, 256], 1., full);
+        bands.prepare(&mut jobs, id, [128, 256], 1., full);
+        let actual = bands.active();
+        assert_eq!(actual.is_some(), count > 0);
         for pad in [0, 5, 24] {
             let scissors = |s: &GlassBands| s.scissors(pad).collect::<Vec<_>>();
             assert_eq!(actual.map(scissors), expected.as_ref().map(scissors));

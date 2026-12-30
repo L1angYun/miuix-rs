@@ -36,6 +36,7 @@ pub(super) struct Bottom {
 
 fn glass(page: &mut usize) -> GlassNavigationBar<'_> {
     GlassNavigationBar::new(page, &LABELS)
+        .horizontal_margin(24.)
         .icon_painter(|p, i, r, c, _| ICONS[i].paint_vector(p, r, c))
         .default_window_insets_padding(false)
 }

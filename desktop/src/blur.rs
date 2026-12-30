@@ -479,7 +479,7 @@ impl FilterPass {
 
 pub(super) struct Blur {
     pipeline: wgpu::RenderPipeline,
-    search_pipeline: Option<(TextureFormat, wgpu::RenderPipeline)>,
+    search_pipelines: miuix::RuntimeShaderCache<TextureFormat, wgpu::RenderPipeline>,
     search_fade: Option<search_fade::Fade>,
     shader: wgpu::ShaderModule,
     foreground_pipeline: Option<wgpu::RenderPipeline>,
@@ -541,6 +541,10 @@ struct SharedGlass {
 }
 
 impl SharedGlass {
+    fn padding(&self) -> u32 {
+        (3.0 * self.material.sigma() * (self.density * 0.5)).ceil() as u32
+    }
+
     // Physical extents and the render target format define the resources.
     // A new theme or a DPI change within that extent only changes uniforms.
     fn params(size: [u32; 2], density: f32, material: GlassMaterial, axis: usize) -> Params {
@@ -682,7 +686,10 @@ impl Blur {
         Self {
             pipeline,
             shader,
-            search_pipeline: None,
+            // One entry for each supported search resolve target format.
+            search_pipelines: miuix::RuntimeShaderCache::new(
+                std::num::NonZeroUsize::new(2).unwrap(),
+            ),
             search_fade: None,
             foreground_pipeline: None,
             progressive_pipeline: None,
@@ -767,7 +774,7 @@ impl Blur {
         let t = self.targets.as_mut().expect("prepared blur targets");
         captures.clear();
         let mut needs_scratch = false;
-        let mut glass = false;
+        let mut first_glass = None;
         let mut count = 0;
         let mut page_end = None;
         let mut before_scrim = None;
@@ -893,14 +900,14 @@ impl Blur {
                 GLASS_NAV | SEARCH => 5.0 + f32::from(overlay_dark),
                 BACKDROP if inline => 5.0 + f32::from(overlay_dark),
                 BACKDROP => {
-                    if !glass {
+                    if first_glass.is_none() {
                         captures.push(Capture {
                             index,
                             isolated_from: None,
                             direct: None,
                             layer: None,
                         });
-                        glass = true;
+                        first_glass = Some(index);
                     }
                     // Keep screen coordinates aligned with the padded 2x2 grid
                     // before egui uploads the meshes, including later markers.
@@ -1317,7 +1324,7 @@ impl Blur {
         if !needs_scratch {
             t.scratch = None;
         }
-        if glass {
+        if let Some(first) = first_glass {
             if let Some(shared) = &mut t.shared {
                 shared.update(queue, t.size, t.density, t.material);
             } else {
@@ -1329,6 +1336,16 @@ impl Blur {
                     t,
                 ));
             }
+            // All UVs and layer IDs are final. Compute the bands once, before
+            // the source replay as well as before the two Gaussian draws.
+            let shared = t.shared.as_mut().expect("prepared glass");
+            shared.bands.prepare(
+                &mut jobs[first..],
+                shared.id,
+                t.size.map(|n| n.div_ceil(2)),
+                t.density * 0.5,
+                self.full_region,
+            );
         } else if let Some(shared) = t.shared.take() {
             renderer.free_texture(&shared.id);
         }
@@ -1336,7 +1353,20 @@ impl Blur {
 
     pub fn scene_clip(&self, capture: &Capture) -> Option<Rect> {
         let targets = self.targets.as_ref()?;
-        let layer = &targets.layers[capture.layer.as_ref()?.index];
+        // A direct search fade consumes the entire scene even when the
+        // preceding glass capture was confined to one corner.
+        if capture.direct.is_some() {
+            return None;
+        }
+        let Some(pass) = &capture.layer else {
+            let shared = targets.shared.as_ref()?;
+            return shared.bands.active()?.scene_clip(
+                targets.size,
+                targets.density,
+                shared.padding(),
+            );
+        };
+        let layer = &targets.layers[pass.index];
         let LayerFilters::Foreground(filter) = &layer.passes else {
             return None;
         };
@@ -1344,13 +1374,12 @@ impl Blur {
     }
 
     pub fn apply(
-        &mut self,
+        &self,
         encoder: &mut wgpu::CommandEncoder,
-        jobs: &mut [ClippedPrimitive],
         capture: Capture,
         recorder: &mut impl work::Recorder,
     ) {
-        let t = self.targets.as_mut().expect("prepared glass targets");
+        let t = self.targets.as_ref().expect("prepared glass targets");
         if let Some(filter) = capture.layer {
             let layer = &t.layers[filter.index];
             match &layer.passes {
@@ -1397,24 +1426,12 @@ impl Blur {
             }
             return;
         }
-        let shared = t.shared.as_mut().expect("prepared glass");
-        let scale = t.density * 0.5;
-        let size = t.size.map(|n| n.div_ceil(2));
-        let Some(bands) = shared.bands.prepare(
-            &mut jobs[capture.index..],
-            shared.id,
-            size,
-            scale,
-            self.full_region,
-        ) else {
+        let shared = t.shared.as_ref().expect("prepared glass");
+        let Some(bands) = shared.bands.active() else {
             return;
         };
         for (i, (bind, target)) in shared.passes.iter().enumerate() {
-            let padding = if i == 0 {
-                (3.0 * t.material.sigma() * scale).ceil() as u32
-            } else {
-                0
-            };
+            let padding = if i == 0 { shared.padding() } else { 0 };
             Self::draw_pass(
                 &self.pipeline,
                 encoder,
@@ -1633,6 +1650,66 @@ mod tests {
     use super::*;
     use crate::gpu::Gpu;
     use egui::{Color32, Pos2, pos2, vec2};
+
+    #[test]
+    fn shared_dither_uses_the_host_float_lane_without_extra_bindings() {
+        use wgpu::naga::{
+            AddressSpace, Expression, Scalar, TypeInner, VectorSize,
+            front::wgsl,
+            valid::{Capabilities, ValidationFlags, Validator},
+        };
+
+        // Validate the module that Blur::new loads, including its three
+        // dither sites. The default WebGPU feature set needs no shader-f16.
+        let module = wgsl::parse_str(include_str!("blur.wgsl")).unwrap();
+        Validator::new(ValidationFlags::all(), Capabilities::empty())
+            .validate(&module)
+            .unwrap();
+        let vector = |size| TypeInner::Vector {
+            size,
+            scalar: Scalar::F32,
+        };
+        let (_, params) = module
+            .global_variables
+            .iter()
+            .find(|(_, g)| g.name.as_deref() == Some("params"))
+            .unwrap();
+        assert_eq!(params.space, AddressSpace::Uniform);
+        let binding = params.binding.as_ref().unwrap();
+        assert_eq!((binding.group, binding.binding), (0, 2));
+        let TypeInner::Struct { members, span } = &module.types[params.ty].inner else {
+            panic!("expected BlurParams");
+        };
+        assert_eq!(*span as usize, size_of::<Params>());
+        let controls = members
+            .iter()
+            .find(|m| m.name.as_deref() == Some("controls"))
+            .unwrap();
+        assert_eq!(module.types[controls.ty].inner, vector(VectorSize::Quad));
+        // controls.w carries params[15] without color or half conversion.
+        assert_eq!(
+            controls.offset as usize + 3 * size_of::<f32>(),
+            15 * size_of::<f32>()
+        );
+
+        let (_, dither) = module
+            .functions
+            .iter()
+            .find(|(_, f)| f.name.as_deref() == Some("hash_dither"))
+            .unwrap();
+        assert_eq!(dither.arguments.len(), 3);
+        let arg = |i: usize| &module.types[dither.arguments[i].ty].inner;
+        assert_eq!(*arg(0), vector(VectorSize::Quad));
+        assert_eq!(*arg(1), vector(VectorSize::Bi));
+        assert_eq!(*arg(2), TypeInner::Scalar(Scalar::F32));
+        assert_eq!(dither.result.as_ref().unwrap().ty, dither.arguments[0].ty);
+        assert!(
+            !dither
+                .expressions
+                .iter()
+                .any(|(_, e)| matches!(e, Expression::GlobalVariable(_)))
+        );
+    }
 
     #[test]
     fn nav_end_reuses_unique_buffers_and_preserves_retained_callbacks() {

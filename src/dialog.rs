@@ -287,7 +287,7 @@ struct Picture {
     rect: Rect,
     radius: f32,
     screen: Rect,
-    pane: Option<Rect>,
+    client: Option<Rect>,
     content: Arc<[ClippedShape]>,
     textures: crate::icon::RecordedTextures,
     text: crate::recorded_text::RecordedText,
@@ -299,7 +299,7 @@ struct Picture {
 
 #[derive(Clone, Copy)]
 struct Bounds {
-    pane: Option<Rect>,
+    client: Option<Rect>,
     centered: bool,
     width: f32,
     height: f32,
@@ -346,8 +346,8 @@ impl Bounds {
         // DialogContentLayout chooses the presentation and height limit from
         // LocalWindowInfo, then measures against the actual host constraints.
         let centered = d.centered.unwrap_or(window.x >= 840. && window.y >= 480.);
-        let pane = d.host.pane();
-        let screen = pane.map_or(window, |rect| rect.size());
+        let client = d.host.client();
+        let screen = client.map_or(window, |rect| rect.size());
         let sides = if d.inset_padding {
             d.horizontal_insets
         } else {
@@ -373,7 +373,7 @@ impl Bounds {
         };
         let inside = d.inside.min((vec2(width, height) - Vec2::splat(1.)) * 0.5);
         Self {
-            pane,
+            client,
             centered,
             width,
             height,
@@ -603,6 +603,13 @@ impl<'a> Dialog<'a> {
         content: impl FnOnce(&mut Ui) -> R,
     ) -> ModalResponse<R> {
         let (anchor, offset) = b.anchor(slide);
+        // Native modals anchor their Area against the viewport to keep its
+        // full backdrop. Move the live panel into the same client as replay.
+        let area_offset = if let host::Host::Window(client) = self.host {
+            offset + (anchor.pos_in_rect(&client) - anchor.pos_in_rect(&ctx.screen_rect()))
+        } else {
+            offset
+        };
         let mut realign = false;
         let modal = Modal::default_area(self.id)
             .layout(egui::Layout::top_down(if self.rtl {
@@ -610,11 +617,11 @@ impl<'a> Dialog<'a> {
             } else {
                 Align::Min
             }))
-            .anchor(anchor, offset)
+            .anchor(anchor, area_offset)
             .default_size(vec2(b.width, b.height))
             .constrain(false)
             .fade_in(false)
-            .show_overlay(ctx, b.pane, Color32::TRANSPARENT, |ui| {
+            .show_overlay(ctx, self.host.pane(), Color32::TRANSPARENT, |ui| {
                 let c = Colors::of(ui);
                 let dim = if self.dim {
                     self.dim_color.unwrap_or(c.window_dimming)
@@ -622,7 +629,7 @@ impl<'a> Dialog<'a> {
                     Color32::TRANSPARENT
                 };
                 let window = ctx.screen_rect();
-                let screen = b.pane.unwrap_or(window);
+                let screen = b.client.unwrap_or(window);
                 let layer = ui.layer_id();
                 ui.set_clip_rect(screen);
                 // widthIn(max) leaves a titleless, intrinsic body free to shrink.
@@ -713,7 +720,7 @@ impl<'a> Dialog<'a> {
                                 .auto_shrink([false, true])
                                 .show(ui, |ui| {
                                     let result = draw(ui);
-                                    reveal_new_focus(ui);
+                                    reveal_new_focus(ui, 0.);
                                     result
                                 });
                             scroll = Some(area.id);
@@ -800,7 +807,7 @@ impl<'a> Dialog<'a> {
                         rect,
                         radius,
                         screen: window,
-                        pane: b.pane,
+                        client: b.client,
                         textures,
                         text: crate::recorded_text::RecordedText::capture(ctx),
                         content,
@@ -882,7 +889,7 @@ impl<'a> Dialog<'a> {
             layer,
             pass: ctx.cumulative_pass_nr(),
             open: *open,
-            local: b.pane.is_some(),
+            local: self.host.pane().is_some(),
         };
         if *open || state.motion.is_open() {
             handler.register(ctx);
@@ -933,7 +940,7 @@ impl<'a> Dialog<'a> {
             // egui may still release on this scrim after another local layer
             // opened over the press. A nested handler can disappear during
             // layout when Back and the pointer release arrive together.
-            let covered_click = b.pane.is_some()
+            let covered_click = self.host.pane().is_some()
                 && ctx.input(|input| input.pointer.any_click())
                 && self.host.sheet_covered(ctx, layer);
             let modal = self.layout(ctx, b, slide, Some(&mut state), content);
@@ -996,16 +1003,19 @@ impl<'a> Dialog<'a> {
 
 // Clipping affects hit testing but not Tab order. Reveal a newly
 // focused action before the panel scroll area consumes its scroll target.
+// A floating sheet header occupies the top of that scroll area.
 // Leaving focus in place must still let the user scroll away manually.
-fn reveal_new_focus(ui: &Ui) {
+pub(crate) fn reveal_new_focus(ui: &Ui, covered_top: f32) {
     let gained = ui.memory(|m| m.focused().filter(|&id| !m.had_focus_last_frame(id)));
     if let Some(id) = gained
-        && let Some(hit) = ui.ctx().read_response(id)
+        && let Some(mut hit) = ui.ctx().read_response(id)
         && hit.layer_id == ui.layer_id()
         && ui.min_rect().contains_rect(hit.rect)
-        && !ui.clip_rect().contains_rect(hit.rect)
     {
-        hit.scroll_to_me(None);
+        hit.rect.min.y -= covered_top;
+        if !ui.clip_rect().contains_rect(hit.rect) {
+            hit.scroll_to_me(None);
+        }
     }
 }
 
@@ -1020,7 +1030,7 @@ fn release_focus(ctx: &Context, layer: LayerId) {
 impl Picture {
     fn paint(&self, ctx: &Context, id: Id, m: Motion, b: Bounds) -> Rect {
         let window = ctx.screen_rect();
-        let screen = b.pane.unwrap_or(window);
+        let screen = b.client.unwrap_or(window);
         let layer = LayerId::new(Order::Foreground, id);
         let mut painter = ctx.layer_painter(layer).with_clip_rect(screen);
         let (capture, panel) = self.content.split_at(self.before_scrim);
@@ -1029,7 +1039,7 @@ impl Picture {
                 continue;
             }
             // A screen-space capture may outlive the pane's old location.
-            let clip = if self.pane == Some(entry.clip_rect) {
+            let clip = if self.client == Some(entry.clip_rect) {
                 screen
             } else {
                 entry.clip_rect

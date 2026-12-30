@@ -81,6 +81,8 @@ impl ThemeController {
 impl Colors {
     /// Override just the color roles for child widgets. As in the color-only
     /// MiuixTheme overload, keep the parent controller mode and content ink.
+    /// This scope paints no background. In a bare egui host the inherited
+    /// color follows the host's appearance until a surface provides its own.
     pub fn scope<R>(self, ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> InnerResponse<R> {
         let ink = crate::text::content_color(ui);
         let mode = ColorSchemeMode::of(ui);

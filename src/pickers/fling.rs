@@ -58,11 +58,22 @@ impl Fling {
         let mut carry = self.fraction;
         let rows = if v.abs() <= STOP {
             0.
-        } else if index + self.fraction.abs() + self.velocity.abs() / 8.4 >= (1 << 23) as f64 {
-            // Beyond this point f32 cannot distinguish every half-row. Keep
-            // the relative i32-domain behavior supported by the Rust wheel.
+        } else if wheel.len() > i64::from(i32::MAX)
+            || index + self.fraction.abs() + self.velocity.abs() / 8.4 >= (1 << 23) as f64
+        {
+            // Ranges wider than Compose's Int itemCount use relative
+            // displacement throughout, including near their lower end.
+            // Otherwise even a 3/8-row launch can round to a half-row at
+            // index 2^22. At 2^23 f32 cannot represent half-rows at all.
             if done {
-                (self.velocity.abs() - 0.1).copysign(self.velocity) / 8.4
+                // Divide in tenths so an exact half-row stays a tie.
+                // (29.5 - 0.1) / 8.4 is one f64 step short of 3.5.
+                let tenths = self.velocity.abs().mul_add(10., -1.);
+                if tenths.is_finite() {
+                    tenths.copysign(self.velocity) / 84.
+                } else {
+                    self.velocity / 8.4
+                }
             } else {
                 -(-8.4 * ms as f64 / 1000.).exp_m1() * self.velocity / 8.4
             }
@@ -137,6 +148,55 @@ mod tests {
         };
         assert_eq!(fling.target(wrapped), 3);
         assert_eq!(Fling::new(0, 0., -42.).target(wrapped), 5);
+    }
+
+    #[test]
+    fn full_range_fling_preserves_the_same_subrow_launch_at_every_origin() {
+        for wrap in [false, true] {
+            let full = Wheel {
+                lo: i32::MIN,
+                hi: i32::MAX,
+                wrap,
+            };
+            for sign in [-1., 1.] {
+                let fraction = sign * 3. / 8.;
+                let velocity = sign * 0.5;
+                let reference = Fling::new(0, fraction, velocity);
+                for row in [i32::MIN + 2, i32::MIN + (1 << 22) + 2, i32::MAX - 2] {
+                    let fling = Fling::new(row, fraction, velocity);
+                    assert_eq!(fling.sample(full, 0.), (row, fraction, false));
+                    // The remaining travel is below 1/8 row in both directions.
+                    assert_eq!(fling.target(full), row);
+                    for time in [0.016, 0.080, 1.] {
+                        let (_, offset, done) = reference.sample(full, time);
+                        assert_eq!(fling.sample(full, time), (row, offset, done));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn relative_half_row_ties_round_toward_increasing_values_even_across_wrap() {
+        let full = Wheel {
+            lo: i32::MIN,
+            hi: i32::MAX,
+            wrap: true,
+        };
+        let row = i32::MIN + 5;
+        let speed = 29.5_f64;
+        assert_eq!(Fling::new(row, 0., speed.next_down()).target(full), row + 3);
+        assert_eq!(Fling::new(row, 0., speed).target(full), row + 4);
+        let forward = Fling::new(i32::MAX, 0., speed);
+        let reverse = Fling::new(i32::MIN, 0., -speed);
+        assert_eq!(forward.sample(full, 1.), (i32::MIN + 3, -0.5, true));
+        assert_eq!(reverse.sample(full, 1.), (i32::MAX - 2, -0.5, true));
+        let bounded = Wheel {
+            wrap: false,
+            ..full
+        };
+        assert_eq!(forward.sample(bounded, 1.), (i32::MAX, 0., true));
+        assert_eq!(reverse.sample(bounded, 1.), (i32::MIN, 0., true));
     }
 
     #[test]

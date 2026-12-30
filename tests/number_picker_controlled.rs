@@ -13,6 +13,7 @@ struct Parent {
     context: Context,
     time_ms: u32,
     model: i32,
+    enabled: bool,
     requests: Vec<i32>,
     center: Pos2,
     pitch: f32,
@@ -26,6 +27,7 @@ impl Parent {
             context: Context::default(),
             time_ms: 0,
             model: 5,
+            enabled: true,
             requests: Vec::new(),
             center: Pos2::ZERO,
             pitch: 0.,
@@ -52,7 +54,8 @@ impl Parent {
             CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
                 ui.add_space(ui.available_height() / 3.);
                 let before = self.requests.len();
-                let response = ui.add(
+                let response = ui.add_enabled(
+                    self.enabled,
                     NumberPicker::new(&mut self.model, 0..=50)
                         .controlled(true)
                         .on_value_change(|value| self.requests.push(value))
@@ -61,6 +64,8 @@ impl Parent {
                 );
                 self.center = response.rect.center();
                 self.pitch = response.rect.height() / 5.;
+                assert_eq!(response.enabled(), self.enabled);
+                assert!(!response.changed());
                 assert_eq!(self.model, supplied, "only the parent may accept a request");
                 if ctx.current_pass_index() > 0 {
                     assert_eq!(self.requests.len(), before, "layout repeated a request");
@@ -182,6 +187,34 @@ fn ignoring_requests_restores_the_supplied_row_for_the_next_gesture() {
     host.stop();
     host.settle(5);
     assert_eq!(host.requests, [6, 7, 6]);
+}
+
+#[test]
+fn disabling_a_rejected_fling_restarts_from_the_last_confirmation() {
+    for accept_drag_step in [false, true] {
+        let mut host = Parent::new();
+        let target = host.flick();
+        if accept_drag_step {
+            // Accept the penultimate drag step, but not the release target.
+            host.supply(host.requests[host.requests.len() - 3]);
+        }
+        let confirmed = host.model;
+        assert_ne!(confirmed, target);
+        assert_ne!(host.visible.0, confirmed);
+        let count = host.requests.len();
+        host.enabled = false;
+        host.frame(16, vec![], true);
+        host.assert_centered(confirmed);
+        host.enabled = true;
+        host.frame(16, vec![], true);
+        host.assert_centered(confirmed);
+        assert_eq!(host.requests.len(), count);
+        host.grab();
+        host.step(80);
+        host.stop();
+        host.settle(confirmed);
+        assert_eq!(&host.requests[count..], &[confirmed + 1]);
+    }
 }
 
 #[test]

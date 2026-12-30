@@ -165,6 +165,11 @@ impl TextFieldPreference<'_> {
             &mut editable
         };
         let align = if rtl { Align::Min } else { Align::Max };
+        let accessible_hint = if self.title.is_empty() {
+            self.placeholder
+        } else {
+            self.title
+        };
         let mut layouter = |ui: &Ui, buf: &dyn TextBuffer, _: f32| layout(ui, buf.as_str());
         let out = TextEdit::singleline(buffer)
             .id(id)
@@ -178,7 +183,7 @@ impl TextFieldPreference<'_> {
             .min_size(vec2(0., bounds.height()))
             .return_key(None)
             .interactive(enabled)
-            .hint_text(hint::semantics(ui, self.title))
+            .hint_text(hint::semantics(ui, accessible_hint))
             .layouter(&mut layouter)
             .show(ui);
         if let Some(first) = first {

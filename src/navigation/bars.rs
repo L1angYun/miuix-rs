@@ -77,6 +77,33 @@ impl Navigation<'_, false, true> {
 }
 
 impl<'a, const F: bool> Navigation<'a, false, F> {
+    /// Draw non-interactive content inside each visible icon slot. Receives
+    /// the slot UI, destination index, tint and selected flag. The bar still
+    /// handles badges, captions, pointer input and keyboard selection.
+    /// Docked slots provide [NavigationBarDisplayMode::of] automatically.
+    /// Floating slots leave the ambient mode untouched, as in Miuix.
+    ///
+    /// ```
+    /// # fn footer(ui: &mut egui::Ui, page: &mut usize) {
+    /// use miuix::{NavigationBar, NavigationBarDisplayMode as Mode};
+    /// ui.add(NavigationBar::new(page, &["Home", "Files"])
+    ///     .mode(Mode::IconOnly)
+    ///     .icon_content(|ui, index, tint, _| {
+    ///         let radius = if Mode::of(ui) == Mode::IconOnly { 10. } else { 8. };
+    ///         let center = ui.max_rect().center();
+    ///         if index == 0 {
+    ///             ui.painter().circle_filled(center, radius, tint);
+    ///         } else {
+    ///             ui.painter().circle_stroke(center, radius, (2., tint));
+    ///         }
+    ///     }));
+    /// # }
+    /// ```
+    pub fn icon_content(mut self, content: impl Fn(&mut Ui, usize, Color32, bool) + 'a) -> Self {
+        self.paint_icon = Some(Icons::Content(Box::new(content)));
+        self
+    }
+
     /// Use continuous corners for the floating surface and navigation badges.
     /// Defaults to true. Disable for circular corners with the same radii.
     /// An explicit [Badge::squircle_enabled] takes precedence.
@@ -153,6 +180,94 @@ impl<'a, const F: bool> Navigation<'a, false, F> {
         if let Some(item) = self.options_mut(index) {
             item.colors = Some([unselected, selected]);
         }
+        self
+    }
+}
+
+/// Host-provided insets in logical points, usable without a navigation widget.
+///
+/// Use one stable [Id] for the same inset source across frames, layout queries
+/// and [NavigationBar::window_insets]. Each independent source needs its own ID.
+/// Only the caption animates. The default floating gap is 21 points rounded to
+/// physical pixels. If the host receives integer pixels, divide by
+/// [Ui::pixels_per_point] before constructing these inputs.
+///
+/// ```
+/// # fn layout(ui: &mut egui::Ui, system: f32, cutout: f32, caption: f32) {
+/// use miuix::NavigationBarInsets;
+///
+/// let insets = NavigationBarInsets {
+///     bottom: system,
+///     bottom_cutout: cutout,
+///     caption,
+///     screen_corner_radius: 50.,
+///     ..Default::default()
+/// };
+/// let id = ui.make_persistent_id("footer");
+/// let gap = insets.floating_bottom_padding(ui, id);
+/// ui.horizontal(|ui| {
+///     ui.label("Custom footer");
+/// });
+/// ui.add_space(gap);
+/// # }
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NavigationBarInsets {
+    /// Combined navigation and cutout inset on the logical start side.
+    pub start: f32,
+    /// Combined navigation and cutout inset on the logical end side.
+    pub end: f32,
+    /// System navigation inset at the bottom.
+    pub bottom: f32,
+    /// Bottom display cutout. Takes the maximum with the other bottom insets.
+    pub bottom_cutout: f32,
+    /// Window caption at the bottom, animated over 300 ms.
+    pub caption: f32,
+    /// Physical screen corner radius. Zero means unknown.
+    pub screen_corner_radius: f32,
+    /// The parent already handles all system padding, including minimum gaps.
+    pub disabled: bool,
+}
+
+impl NavigationBarInsets {
+    fn values(self) -> Insets {
+        Insets {
+            start: points(self.start),
+            end: points(self.end),
+            bottom: points(self.bottom),
+            caption: points(self.caption),
+            screen_radius: points(self.screen_corner_radius),
+            disabled: self.disabled,
+            ..Default::default()
+        }
+    }
+
+    fn caption_id(id: Id) -> Id {
+        id.with("navigation-bar-caption-inset")
+    }
+
+    /// Gap below a custom floating surface, snapped to physical pixels.
+    pub fn floating_bottom_padding(self, ui: &Ui, id: Id) -> f32 {
+        self.values()
+            .floating_bottom_padding(ui, Self::caption_id(id), points(self.bottom_cutout))
+    }
+
+    /// Gap below a docked row. Excludes the row's own height and label padding.
+    pub fn docked_bottom_padding(self, ui: &Ui, id: Id) -> f32 {
+        self.values()
+            .padding(ui, false, Self::caption_id(id), points(self.bottom_cutout))
+            .bottom
+    }
+}
+
+impl<const F: bool> Navigation<'_, false, F> {
+    /// Replace all host insets and share the [NavigationBarInsets] caption
+    /// animation with other readers of this ID. The returned bar height
+    /// already includes the gap, so do not reserve it again.
+    pub fn window_insets(mut self, id: Id, insets: NavigationBarInsets) -> Self {
+        self.insets = insets.values();
+        self.bar.bottom_cutout = points(insets.bottom_cutout);
+        self.bar.caption_motion = OnceCell::from(NavigationBarInsets::caption_id(id));
         self
     }
 }
@@ -437,6 +552,7 @@ pub(crate) fn docked_slot(usable: f32, count: f32, index: usize, ppp: f32) -> (f
 }
 
 struct BarLayout {
+    rtl: bool,
     width: f32,
     usable: f32,
     start: f32,
@@ -625,8 +741,10 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
         let count = self.labels.len() as f32;
         let available = ui.available_width();
         let width = self.width.unwrap_or_else(|| {
-            if available.is_finite() && available > 0. {
-                available
+            // Only an unbounded or intrinsic sizing pass needs a fallback.
+            // A collapsed host must not create off-screen destinations.
+            if available.is_finite() && (available > 0. || !ui.is_sizing_pass()) {
+                available.max(0.)
             } else {
                 72. * count
             }
@@ -644,13 +762,8 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
         };
         let usable = (width - start - end).max(0.);
         let divider = self.bar_divider(ui);
-        let floating = self.bar.floating(
-            usable,
-            count,
-            divider,
-            ppp,
-            ui.layout().prefer_right_to_left(),
-        );
+        let rtl = crate::controls::reading_rtl(ui);
+        let floating = self.bar.floating(usable, count, divider, ppp, rtl);
         let icon_and_padding = 8.0_f32.round_to_pixels(ppp) + 26.0_f32.round_to_pixels(ppp);
         let minimum = padding.minimum_height.round_to_pixels(ppp);
         let selected = self.effective_selection();
@@ -665,7 +778,7 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
         // Keep the constant-time path for a complete vector icon set.
         let vectors = match &self.paint_icon {
             Some(Icons::Symbols(symbols)) => Some(symbols.len()),
-            Some(Icons::Custom(_)) => Some(self.labels.len()),
+            Some(Icons::Custom(_) | Icons::Content(_)) => Some(self.labels.len()),
             None => None,
         };
         let fixed = (F || self.mode == NavigationBarDisplayMode::IconOnly)
@@ -749,6 +862,7 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
         }
         let top = if F { 0. } else { divider };
         BarLayout {
+            rtl,
             width,
             usable,
             start,
@@ -762,6 +876,7 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
 
     pub(super) fn show_bar(&mut self, ui: &mut Ui) -> Response {
         let BarLayout {
+            rtl,
             width,
             usable,
             start,
@@ -783,7 +898,6 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
         } else {
             allocated
         };
-        let rtl = ui.layout().prefer_right_to_left();
         let x = |offset| {
             if rtl {
                 rect.right() - start - offset
@@ -805,7 +919,9 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
         } else {
             bounds
         };
-        self.bar_surface(ui, bounds, response.id, padding.bottom);
+        if bounds.is_positive() {
+            self.bar_surface(ui, bounds, response.id, padding.bottom);
+        }
         let count = self.labels.len();
         let rects = (0..count).map(|i| {
             let (slot, height) = if let Some(item) = cells.get(i) {
@@ -821,7 +937,22 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
             Rect::from_min_size(pos2(left, item_top), cell.size())
         });
         let base = Palette::of(ui).on_surface_container;
-        let mut group = ui.new_child(UiBuilder::new().id_salt(response.id).max_rect(bounds));
+        let mut builder = UiBuilder::new().id_salt(response.id).max_rect(bounds);
+        // An action slot may pack its children against the reading direction.
+        // Keep badges, keyboard traversal and custom icons in the row's order.
+        if rtl != ui.layout().prefer_right_to_left() {
+            builder = builder.layout(if rtl {
+                egui::Layout::right_to_left(Align::Center)
+            } else {
+                egui::Layout::left_to_right(Align::Center)
+            });
+        }
+        // NavigationBar.kt provides LocalNavigationBarDisplayMode only to
+        // the docked row. Painter-only paths have no child UI to query it.
+        if !F && matches!(self.paint_icon, Some(Icons::Content(_))) {
+            builder = self.mode.attach(builder);
+        }
+        let mut group = ui.new_child(builder);
         let ui = &mut group;
         let tabs = self.tabs(ui, &mut response, rects);
         let focused = ui.memory(|m| m.focused());
@@ -1287,6 +1418,101 @@ mod tests {
         let (top, alpha) = run(0.45, &["A", "B", "D"], 0).unwrap();
         assert!((8.0..15.).contains(&top) && (0.0..1.).contains(&alpha));
         assert_eq!(run(0.61, &["A", "B", "D"], 0), Some((15., 0.)));
+    }
+
+    #[test]
+    fn custom_footer_and_both_bars_share_one_physical_caption_clock() {
+        let ctx = Context::default();
+        let ppp = 1.75;
+        ctx.set_pixels_per_point(ppp);
+        let id = Id::new("footer");
+        // At 150 ms the 70.4375 px target first rounds to 70 px. Animating
+        // the unsnapped input would give 55 px instead of 54.
+        for (time, bottom, cutout, caption, floating, docked) in [
+            (0., 0., 0., 0., 33., 22.),
+            (0.10, 24., 25.4, 40.25, 44., 44.),
+            (0.25, 26., 25.4, 40.25, 54., 54.),
+            (0.41, 41., 0., 40.25, 72., 72.),
+            (0.45, 0., 0., 40.25, 70., 70.),
+        ] {
+            frame(&ctx, time, |ui| {
+                let insets = crate::NavigationBarInsets {
+                    bottom,
+                    bottom_cutout: cutout,
+                    caption,
+                    screen_corner_radius: 50.,
+                    ..Default::default()
+                };
+                assert_eq!(insets.floating_bottom_padding(ui, id), floating / ppp);
+                ui.label("Pager");
+                ui.push_id("different scope", |ui| {
+                    let mut selected = 0;
+                    let bar = FloatingNavigationBar::new(&mut selected, &["Home"])
+                        .icons(&["H"])
+                        .window_insets(id, insets);
+                    assert_eq!(bar.bottom_padding(ui), floating / ppp);
+                    assert_eq!((bar.height(ui) * ppp).round(), 91. + floating);
+                    assert_eq!((ui.add(bar).rect.height() * ppp).round(), 91. + floating);
+                    let dock =
+                        NavigationBar::new(&mut selected, &["Home"]).window_insets(id, insets);
+                    assert_eq!(dock.bottom_padding(ui), docked / ppp);
+                });
+                assert_eq!(insets.docked_bottom_padding(ui, id), docked / ppp);
+                assert_eq!(ui.memory_mut(|m| m.caches.cache::<BarTweens>().0.len()), 1);
+            });
+        }
+    }
+
+    #[test]
+    fn independent_padding_sanitizes_inputs_and_applies_each_corner_limit() {
+        let ctx = Context::default();
+        let ppp = 1.75;
+        ctx.set_pixels_per_point(ppp);
+        frame(&ctx, 0., |ui| {
+            let id = Id::new("insets");
+            for (radius, floating, docked) in [
+                (f32::NAN, 37., 0.),
+                (2., 21., 1.),
+                (50., 33., 22.),
+                (500., 49., 37.),
+            ] {
+                let host = NavigationBarInsets {
+                    screen_corner_radius: radius,
+                    bottom: f32::INFINITY,
+                    bottom_cutout: -4.,
+                    caption: f32::NAN,
+                    ..Default::default()
+                };
+                assert_eq!(host.floating_bottom_padding(ui, id), floating / ppp);
+                assert_eq!(host.docked_bottom_padding(ui, id), docked / ppp);
+            }
+        });
+    }
+
+    #[test]
+    fn disabling_one_host_drops_only_its_clock_and_restarting_snaps() {
+        let ctx = Context::default();
+        for (time, disabled, caption, gap, other) in [
+            (0., false, 0., 21., 0.),
+            (0.10, true, 60., 0., 0.),
+            (0.25, false, 60., 60., 47.),
+            (0.30, false, 0., 21., 0.),
+        ] {
+            frame(&ctx, time, |ui| {
+                if time == 0.30 {
+                    ui.style_mut().animation_time = 0.;
+                }
+                let source = NavigationBarInsets {
+                    caption,
+                    ..Default::default()
+                };
+                let own = NavigationBarInsets { disabled, ..source };
+                assert_eq!(own.floating_bottom_padding(ui, Id::new("a")), gap);
+                assert_eq!(source.docked_bottom_padding(ui, Id::new("b")), other);
+                let count = ui.memory_mut(|m| m.caches.cache::<BarTweens>().0.len());
+                assert_eq!(count, if disabled { 1 } else { 2 });
+            });
+        }
     }
 
     #[test]

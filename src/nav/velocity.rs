@@ -8,6 +8,10 @@ const HISTORY_SIZE: usize = 20;
 const HORIZON: f64 = 0.100;
 const STOPPED_AFTER: f64 = 0.040;
 
+// Keep the inclusive endpoint when integer event milliseconds converted
+// to seconds differ from (last + interval) by a rounding error.
+const CLOCK_TOLERANCE: f64 = 1e-9;
+
 /// One-axis equivalent of the velocity trackers used by NavSwipeDismiss
 /// and PagerGestureUtils. Sampling is cheap. Fit only on release, when a
 /// reversal near the end must outweigh travel earlier in the gesture.
@@ -31,7 +35,7 @@ impl GestureVelocity {
         if time == previous.0 {
             return;
         }
-        if time < previous.0 || time > previous.0 + STOPPED_AFTER {
+        if time < previous.0 || time > previous.0 + STOPPED_AFTER + CLOCK_TOLERANCE {
             self.samples.clear();
             return;
         }
@@ -39,7 +43,7 @@ impl GestureVelocity {
             || self
                 .samples
                 .front()
-                .is_some_and(|&(t, _)| time > t + HORIZON)
+                .is_some_and(|&(t, _)| time > t + HORIZON + CLOCK_TOLERANCE)
         {
             self.samples.pop_front();
         }
@@ -61,13 +65,24 @@ impl GestureVelocity {
     /// Leave a sparse, underdetermined fit to the caller's fallback.
     pub(crate) fn velocity_before_up(&self, up: f64) -> Option<f32> {
         let (last, _) = self.latest?;
-        if up > last + STOPPED_AFTER {
+        if up > last + STOPPED_AFTER + CLOCK_TOLERANCE {
             return Some(0.);
         }
         if self.samples.len() < 2 {
             return None;
         }
         self.fit(false, false)
+    }
+
+    /// Tao may deliver the final motion together with UP, including the
+    /// entire drag in two reports. A stationary UP only checks expiry.
+    pub(crate) fn touch_release(&mut self, up: f64, position: f32) -> f32 {
+        if self.latest.is_some_and(|(_, last)| last != position) {
+            self.add(up, position);
+        }
+        self.velocity_before_up(up)
+            .or_else(|| self.velocity())
+            .unwrap_or_default()
     }
 
     fn fit(&self, bound_to_segments: bool, trim_hold: bool) -> Option<f32> {
@@ -135,6 +150,15 @@ impl GestureVelocity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forty_milliseconds_keeps_the_last_touch_but_forty_one_stops_it() {
+        let mut tracker = GestureVelocity::default();
+        tracker.add(0.018, 0.);
+        tracker.add(0.058, 40.);
+        assert_eq!(tracker.touch_release(0.098, 40.), 1000.);
+        assert_eq!(tracker.touch_release(0.099, 40.), 0.);
+    }
 
     #[test]
     fn a_coalesced_move_has_one_timestamp_and_a_pause_expires_velocity() {

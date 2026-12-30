@@ -159,14 +159,28 @@ pub(crate) fn preview_with_mode(
             .is_none_or(|(s, r)| s == text && *r == range)
     });
     let mut pending = if let Some(mark) = mark {
+        let first_mark = pending.is_none();
         // Keep one copy of the original query through successive updates.
         let mut pending = pending.unwrap_or_default();
         pending.frame = frame;
         pending.password = password;
         pending.text = mark;
-        // A commit can be followed by the next preedit in the same OS batch.
-        // Apply the commit first, then anchor the new mark to its actual result.
+        // A commit or a selection shortcut can precede the first preedit in
+        // the same OS batch. Let the real editor handle it before anchoring
+        // the mark. Candidate keys still belong to the IME.
         if ui.input(|i| {
+            if first_mark
+                && i.events
+                    .iter()
+                    .take_while(|e| !matches!(e, Event::Ime(_)))
+                    .any(|e| match e {
+                        Event::Copy => !password,
+                        Event::Key { .. } => editor_event(e) && !candidate_key(e),
+                        _ => false,
+                    })
+            {
+                return true;
+            }
             i.events.iter().any(|e| {
                 matches!(
                     e,
@@ -413,6 +427,7 @@ pub(crate) fn filter(
     if !rules.pending {
         let mut cursor = selection(&state, text);
         let mut proposal = Cow::Borrowed(text);
+        let mut deferred_mark = false;
         let mut history = (shortcuts > 0 && !rules.read_only).then(|| {
             let mut history = state.undoer();
             history.feed_state(ui.input(|i| i.time), &(cursor, proposal.to_string()));
@@ -440,6 +455,10 @@ pub(crate) fn filter(
             match event {
                 Event::Ime(ImeEvent::Commit(s)) if !matches!(s.as_str(), "" | "\n" | "\r") => {
                     *event = Event::Paste(std::mem::take(s));
+                }
+                Event::Ime(ImeEvent::Preedit(s)) => {
+                    deferred_mark = !s.is_empty();
+                    return false;
                 }
                 Event::Ime(_) => return false,
                 // As in egui's native IME mode, candidate selection and
@@ -594,6 +613,18 @@ pub(crate) fn filter(
             }
         }
         clears_text = !text.is_empty() && proposal.is_empty();
+        // A menu or change handler can replace the model or selection
+        // before the deferred mark is painted. Bind it to the accepted
+        // edits now so a reused editor id cannot inherit a stale candidate.
+        if deferred_mark {
+            let key = id.with("marked-input");
+            ui.data_mut(|data| {
+                if let Some(mut mark) = data.remove_temp::<Mark>(key) {
+                    mark.base = Some((proposal.into_owned(), cursor));
+                    data.insert_temp(key, mark);
+                }
+            });
+        }
     }
     let mut original = ui.input_mut(|i| std::mem::replace(&mut i.events, filtered));
     original.retain(|event| {

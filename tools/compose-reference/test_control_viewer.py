@@ -56,14 +56,22 @@ class ControlViewerTest(unittest.TestCase):
                  "light-picker-drag-drag", "light-glass-sheet-pressed", "light-glass-sheet-idle",
                  "dark-glass-sheet-idle", "dark-glass-sheet-reselected", "dark-__proto__-自定义", "standalone",
                  "dark-glass-sheet-reverse-drag", "dark-glass-sheet-reverse-grip",
-                 "dark-glass-sheet-reverse-turn", "dark-glass-sheet-reverse-settled"]
+                 "dark-glass-sheet-reverse-turn", "dark-glass-sheet-reverse-settled",
+                 "adjacent-idle", "adjacent-pressed", "adjacent-middle", "adjacent-settled"]
         rows = [dict(name=name, a=f"a{i}", b=f"b{i}", region=[1, 2, 31, 22],
                      mae=i / 100, regionMae=i / 10, maxAt=[4, 5] if i else None,
                      changedPixels=i, regionChangedPixels=i, maxDelta=i, regionMaxDelta=i)
                 for i, name in enumerate(names)]
+        rows[0]["pickerValue"] = dict(compose="16∶30", mae=0, changedPixels=0)
+        rows[2]["pickerValue"] = dict(rows[0]["pickerValue"], rust="16∶30", match=True)
+        rows[3]["pickerValue"] = dict(rows[0]["pickerValue"], rust="16∶31", match=False)
         rows[3]["imagesAt"] = 0
         del rows[3]["a"], rows[3]["b"]
         rows[2]["regionFromIdle"] = dict(composeChangedPixels=1, rustChangedPixels=0, mae=0.125, maxDelta=255)
+        rows[15]["a"] = 14
+        rows[16]["imagesAt"] = 15
+        del rows[16]["a"], rows[16]["b"]
+        rows[17]["b"] = 15
         markup = Markup()
         js = _VIEWER.split("<script>", 1)[1].split("</script>", 1)[0]
         js = js.replace("__ITEMS__", json.dumps(rows)[1:-1])
@@ -103,11 +111,14 @@ assert.deepEqual($("scene").options.map(o=>o.value),["picker-drag","glass-sheet"
 assert.deepEqual($("stage").options.map(o=>o.value),["idle","pressed","drag"]);
 assert.equal($("prev").disabled,true);
 assert.match($("bounds").textContent,/RGB 一致/);
+assert($("count").textContent.includes("读数匹配 1 / 2"));
+assert.doesNotMatch($("source").textContent,/Rust 选中值/);
 $("seek").value=1;$("seek").oninput();
 assert.equal($("stage").value,"pressed");
 assert.equal($("a").attrs.href,"a2");
 assert.equal($("b").attrs.href,"b2");
 assert.equal($("localMae").textContent,"0.2000");
+assert.match($("source").textContent,/Rust 选中值 16∶30（一致）/);
 assert.equal($("fullMae").textContent,"0.0200");
 assert.equal($("activity").hidden,false);
 assert.match($("activity").textContent,/Rust 变化 0 像素/);
@@ -127,6 +138,7 @@ key("ArrowRight");assert.equal($("next").disabled,true);
 assert.equal($("a").attrs.href,"a0");
 assert.equal($("b").attrs.href,"b0");
 assert.equal($("fullMae").textContent,"0.0300");
+assert.match($("source").textContent,/Compose 选中值 16∶30.*Rust 选中值 16∶31（不一致）/);
 assert.equal($("activity").hidden,true);
 key("ArrowRight");assert.equal($("stage").value,"drag");
 key("ArrowLeft");select("scene",1);
@@ -144,6 +156,20 @@ assert.deepEqual($("stage").options.map(o=>o.value),["settled","grip","turn","dr
 select("theme",2);assert.equal($("seek").disabled,true);
 assert.equal($("scene").value,"standalone");
 assert.equal($("b").attrs.href,"b9");
+select("scene",1);
+const writes=()=>[$("a").loads,$("b").loads], [a,b]=writes();
+key("ArrowRight");assert.deepEqual(writes(),[a,b+1]);
+assert.equal($("a").attrs.href,"a14");assert.equal($("b").attrs.href,"b15");
+key("ArrowRight");assert.deepEqual(writes(),[a,b+1]);
+assert.equal($("fullMae").textContent,"0.1600");
+key("ArrowRight");assert.deepEqual(writes(),[a+1,b+1]);
+assert.equal($("a").attrs.href,"a17");
+key("3");key("Home");assert.deepEqual(writes(),[a+2,b+1]);
+assert.equal($("a").attrs.href,"a14");
+key("2");assert.equal($("b").attrs.href,"b14");
+key("4");key("End");assert.deepEqual(writes(),[a+2,b+3]);
+assert.equal($("b").attrs.href,"b15");
+key("1");assert.deepEqual(writes(),[a+3,b+3]);assert.equal($("a").attrs.href,"a17");
 """
 
 

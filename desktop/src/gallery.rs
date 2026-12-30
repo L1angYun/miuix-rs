@@ -2,10 +2,10 @@
 
 use crate::preview;
 use egui::{
-    Align, Color32 as C, Context, FontData, FontDefinitions, FontFamily, Frame, Layout, RichText,
-    Ui, vec2,
+    Align, Color32 as C, Context, FontDefinitions, FontFamily, Frame, Layout, RichText, Ui, vec2,
 };
 use miuix::*;
+use std::path::Path;
 
 const SWATCHES: [C; 7] = [
     Palette::LIGHT.primary,
@@ -67,7 +67,15 @@ pub struct Gallery {
 }
 
 fn fonts(ctx: &Context) {
-    use miuix::typography::FontWeight;
+    let chosen = std::env::var_os("MIUIX_FONT").map(std::path::PathBuf::from);
+    install_fonts(ctx, chosen.as_deref(), |p| std::fs::read(p).ok());
+}
+
+fn install_fonts(ctx: &Context, chosen: Option<&Path>, read: impl Fn(&Path) -> Option<Vec<u8>>) {
+    use miuix::typography::{FontWeight, font_from_bytes};
+    // egui parses every registered face on first use, including optional
+    // weights. Skip damaged files before handing it the definitions.
+    let load = |path: &Path| font_from_bytes(read(path)?, 0);
     let paths = [
         "C:/Windows/Fonts/MiSans-Medium.ttf",
         "C:/Windows/Fonts/msyh.ttc",
@@ -78,15 +86,13 @@ fn fonts(ctx: &Context) {
         "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
     ];
-    let chosen = std::env::var_os("MIUIX_FONT").map(std::path::PathBuf::from);
-    if let Some((path, bytes)) = chosen
-        .iter()
-        .cloned()
-        .chain(paths.into_iter().map(std::path::PathBuf::from))
-        .find_map(|p| std::fs::read(&p).ok().map(|data| (p, data)))
+    if let Some((path, data, explicit)) = chosen
+        .into_iter()
+        .map(|p| (p, true))
+        .chain(paths.into_iter().map(|s| (Path::new(s), false)))
+        .find_map(|(p, explicit)| load(p).map(|data| (p, data, explicit)))
     {
         let mut fonts = FontDefinitions::default();
-        let data = FontData::from_owned(bytes);
         fonts.font_data.insert("CJK".into(), data.into());
         for family in [FontFamily::Proportional, FontFamily::Monospace] {
             let stack = fonts.families.entry(family.clone()).or_default();
@@ -96,20 +102,18 @@ fn fonts(ctx: &Context) {
                 stack.push("CJK".into());
             }
         }
-        if let Ok(bytes) = std::fs::read("C:/Windows/Fonts/seguisym.ttf") {
-            fonts
-                .font_data
-                .insert("Symbols".into(), FontData::from_owned(bytes).into());
+        if let Some(data) = load(Path::new("C:/Windows/Fonts/seguisym.ttf")) {
+            fonts.font_data.insert("Symbols".into(), data.into());
             fonts
                 .families
                 .entry(FontFamily::Proportional)
                 .or_default()
                 .push("Symbols".into());
         }
-        if let Ok(bytes) = std::fs::read("C:/Windows/Fonts/MiSans-Demibold.ttf") {
+        if let Some(data) = load(Path::new("C:/Windows/Fonts/MiSans-Demibold.ttf")) {
             fonts
                 .font_data
-                .insert("MiSans-Demibold".into(), FontData::from_owned(bytes).into());
+                .insert("MiSans-Demibold".into(), data.into());
             fonts.families.insert(
                 FontFamily::Name("Miuix Subtitle".into()),
                 vec!["MiSans-Demibold".into(), "CJK".into()],
@@ -120,12 +124,10 @@ fn fonts(ctx: &Context) {
         // as-is, otherwise prefer Heavy if installed. Leaving the family
         // unregistered falls back to the ordinary bold typography stack.
         let foreground = crate::effects::foreground_family();
-        if chosen.as_ref() == Some(&path) {
+        if explicit {
             fonts.families.insert(foreground, text.clone());
-        } else if let Ok(bytes) = std::fs::read("C:/Windows/Fonts/MiSans-Heavy.ttf") {
-            fonts
-                .font_data
-                .insert("MiSans-Heavy".into(), FontData::from_owned(bytes).into());
+        } else if let Some(data) = load(Path::new("C:/Windows/Fonts/MiSans-Heavy.ttf")) {
+            fonts.font_data.insert("MiSans-Heavy".into(), data.into());
             let mut stack = text.clone();
             stack.insert(0, "MiSans-Heavy".into());
             fonts.families.insert(foreground, stack);
@@ -142,12 +144,8 @@ fn fonts(ctx: &Context) {
                 .insert(FontWeight::Normal.family(), text.clone());
             // A single explicit font also overrides the control face. Keep
             // the text scale and navigation captions on the system stack.
-            if chosen.is_none()
-                && let Ok(bytes) = std::fs::read(path.with_file_name("MiSans-Regular.ttf"))
-            {
-                fonts
-                    .font_data
-                    .insert("MiSans-Regular".into(), FontData::from_owned(bytes).into());
+            if !explicit && let Some(data) = load(&path.with_file_name("MiSans-Regular.ttf")) {
+                fonts.font_data.insert("MiSans-Regular".into(), data.into());
                 let mut regular = text.clone();
                 regular.insert(0, "MiSans-Regular".into());
                 fonts
@@ -156,20 +154,18 @@ fn fonts(ctx: &Context) {
             }
         }
         if path.ends_with("MiSans-Medium.ttf")
-            && chosen.is_none()
-            && let Ok(bytes) = std::fs::read(path.with_file_name("MiSans-Semibold.ttf"))
+            && !explicit
+            && let Some(data) = load(&path.with_file_name("MiSans-Semibold.ttf"))
         {
             fonts
                 .font_data
-                .insert("MiSans-Semibold".into(), FontData::from_owned(bytes).into());
+                .insert("MiSans-Semibold".into(), data.into());
             let mut stack = text.clone();
             stack.insert(0, "MiSans-Semibold".into());
             fonts.families.insert(FontWeight::Semibold.family(), stack);
         }
-        if let Ok(bytes) = std::fs::read("C:/Windows/Fonts/MiSans-Bold.ttf") {
-            fonts
-                .font_data
-                .insert("MiSans-Bold".into(), FontData::from_owned(bytes).into());
+        if let Some(data) = load(Path::new("C:/Windows/Fonts/MiSans-Bold.ttf")) {
+            fonts.font_data.insert("MiSans-Bold".into(), data.into());
             text.insert(0, "MiSans-Bold".into());
             fonts.families.insert(FontWeight::Bold.family(), text);
         }
@@ -255,6 +251,7 @@ impl Gallery {
                 .show(ctx, |ui| {
                     ui.add(
                         GlassNavigationBar::new(&mut self.page, &TABS)
+                            .horizontal_margin(24.)
                             .backdrop(Palette::of(ui).page_surface)
                             .icon_painter(|p, i, r, c, _| {
                                 [Symbol::Wallpaper, Symbol::Custom, Symbol::VerticalSplit][i]
@@ -503,6 +500,7 @@ impl Gallery {
             ui.add_space(20.);
             ui.add(
                 GlassNavigationBar::new(&mut self.dest, &labels)
+                    .horizontal_margin(24.)
                     .backdrop(Palette::of(ui).surface)
                     .icon_painter(|p, i, r, c, _| icons[i].paint(p, r, c)),
             );
@@ -649,6 +647,49 @@ impl Gallery {
 mod tests {
     use super::*;
     use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2};
+
+    #[test]
+    fn only_a_usable_font_override_disables_the_system_weight_search() {
+        use miuix::typography::{FontWeight, control_family};
+        let defaults = FontDefinitions::default();
+        let valid = &defaults.font_data["Hack"].font;
+        for available in [false, true] {
+            let ctx = Context::default();
+            let custom = Path::new("local/MiSans-Medium.ttf");
+            install_fonts(&ctx, Some(custom), |p| {
+                if p == custom && !available || p.ends_with("MiSans-Bold.ttf") {
+                    Some(vec![0; 16])
+                } else if p == custom
+                    || p.ends_with("MiSans-Medium.ttf")
+                    || p.ends_with("MiSans-Regular.ttf")
+                    || p.ends_with("MiSans-Semibold.ttf")
+                {
+                    Some(valid.to_vec())
+                } else {
+                    None
+                }
+            });
+            let _ = ctx.run(Default::default(), |ctx| {
+                ctx.fonts(|fonts| {
+                    let lock = fonts.lock();
+                    let defs = lock.fonts.definitions();
+                    assert_eq!(defs.families[&FontFamily::Proportional][0], "CJK");
+                    assert!(defs.families.contains_key(&FontWeight::Normal.family()));
+                    assert!(!defs.families.contains_key(&FontWeight::Bold.family()));
+                    assert_eq!(defs.families.contains_key(&control_family()), !available);
+                    assert_eq!(
+                        defs.families.contains_key(&FontWeight::Semibold.family()),
+                        !available
+                    );
+                    assert_eq!(
+                        defs.families
+                            .contains_key(&crate::effects::foreground_family()),
+                        available
+                    );
+                });
+            });
+        }
+    }
 
     fn frame(app: &mut Gallery, ctx: &Context, size: egui::Vec2, events: Vec<Event>) {
         let input = RawInput {

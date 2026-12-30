@@ -9,6 +9,102 @@ use egui::{
 };
 use std::hash::Hash;
 
+const STATE_TAG: &str = "miuix.overscroll.state";
+
+/// Shared edge activity within a viewport, corresponding to LocalOverScrollState.
+///
+/// [OverscrollArea], [super::PullToRefresh] and [OverscrollEffect] report their
+/// own damped displacement automatically. Read after laying out the relevant
+/// widget or inside its content. A nested [Self::scope] can isolate a pane.
+///
+/// ```
+/// # fn example(ui: &mut egui::Ui) {
+/// use miuix::{OverscrollArea, OverscrollState};
+/// let pane = OverscrollState::new("pictures");
+/// pane.scope(ui, |ui| {
+///     OverscrollArea::vertical().show(ui, |rows| {
+///         let active = OverscrollState::of(rows).is_active(rows);
+///         rows.label(if active { "Stretched" } else { "Pictures" });
+///     });
+/// });
+/// let active = pane.is_active(ui);
+/// # }
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OverscrollState(Id);
+
+#[derive(Clone, Copy, Default)]
+struct ActivePass(u64);
+
+impl Default for OverscrollState {
+    fn default() -> Self {
+        Self(Id::new(STATE_TAG))
+    }
+}
+
+impl OverscrollState {
+    /// Use the same key to share activity across separate subtrees.
+    pub fn new(key: impl Hash) -> Self {
+        Self(Id::new(STATE_TAG).with(key))
+    }
+
+    /// The nearest explicitly provided state, or the viewport default.
+    pub fn of(ui: &Ui) -> Self {
+        ui.stack()
+            .iter()
+            .find_map(|node| node.tags().get_downcast::<Self>(STATE_TAG))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Provide this state without changing layout, layer or existing tags.
+    pub fn attach(self, mut builder: UiBuilder) -> UiBuilder {
+        builder.ui_stack_info = builder.ui_stack_info.with_tag_value(STATE_TAG, self);
+        builder
+    }
+
+    /// Provide this state to a subtree. Its gesture owners remain independent.
+    pub fn scope<R>(
+        self,
+        ui: &mut Ui,
+        content: impl FnOnce(&mut Ui) -> R,
+    ) -> egui::InnerResponse<R> {
+        ui.scope_builder(self.attach(UiBuilder::new()), content)
+    }
+
+    /// Has any member stretched by more than one physical pixel in this
+    /// layout pass? A removed member leaves no stale activity on the next pass.
+    pub fn is_active(self, ui: &Ui) -> bool {
+        let key = crate::list_popup::viewport_key(ui.ctx(), self.0);
+        let pass = ui.ctx().cumulative_pass_nr();
+        ui.data(|d| d.get_temp::<ActivePass>(key))
+            .is_some_and(|sample| sample.0 == pass)
+    }
+
+    /// Report a custom widget's unrounded edge displacement in points and
+    /// return whether this widget alone is active. Logical scroll distance
+    /// and refresh header travel do not count. Call once per layout pass.
+    pub fn report(ui: &Ui, offset: Vec2) -> bool {
+        Self::publish(
+            ui,
+            offset.x.abs().max(offset.y.abs()),
+            ui.pixels_per_point(),
+        )
+    }
+
+    fn publish(ui: &Ui, magnitude: f32, density: f32) -> bool {
+        // Aggregate positive reports. An idle sibling cannot clear a live
+        // spring and no state or ancestor lookup is needed for resting lists.
+        let active = magnitude * density > 1.;
+        if active {
+            let key = crate::list_popup::viewport_key(ui.ctx(), Self::of(ui).0);
+            let pass = ui.ctx().cumulative_pass_nr();
+            ui.data_mut(|d| d.get_temp_mut_or_default::<ActivePass>(key).0 = pass);
+        }
+        active
+    }
+}
+
 /// A single-axis list with Miuix edge stretch and spring rebound.
 ///
 /// Drag either edge to stretch the content. Wheel input stays within the
@@ -34,6 +130,8 @@ pub struct OverscrollArea<const HORIZONTAL: bool> {
     salt: Option<Id>,
     bar: Option<ScrollBar<HORIZONTAL>>,
     offset: Option<f32>,
+    touch_slop: Option<f32>,
+    header: f32,
     allow_cross_axis_overflow: bool,
 }
 
@@ -63,6 +161,21 @@ impl OverscrollArea<false> {
     pub fn vertical() -> Self {
         Self::default()
     }
+
+    /// Reserve the leading `travel` points of scroll for a collapsing
+    /// app bar. A touch move that finishes the collapse belongs entirely
+    /// to the bar. The next move scrolls the body. Its measured padding
+    /// follows the header on the next frame, as in Miuix Scaffold.
+    /// Combine this with [Self::scroll_offset] and
+    /// [crate::TopAppBarState::record_overscroll].
+    pub fn collapsing_header(mut self, travel: f32) -> Self {
+        self.header = if travel.is_finite() {
+            travel.max(0.)
+        } else {
+            0.
+        };
+        self
+    }
 }
 
 impl<const HORIZONTAL: bool> OverscrollArea<HORIZONTAL> {
@@ -76,6 +189,13 @@ impl<const HORIZONTAL: bool> OverscrollArea<HORIZONTAL> {
     /// header. An external jump interrupts a running fling.
     pub fn scroll_offset(mut self, offset: f32) -> Self {
         self.offset = offset.is_finite().then_some(offset.max(0.));
+        self
+    }
+
+    /// Set the finger drag threshold in logical points. Defaults to
+    /// egui's click distance. Mouse drags and wheel input are unchanged.
+    pub fn touch_slop(mut self, points: f32) -> Self {
+        self.touch_slop = points.is_finite().then_some(points.max(0.));
         self
     }
 
@@ -104,18 +224,13 @@ impl<const HORIZONTAL: bool> OverscrollArea<HORIZONTAL> {
             .map_or(response.id, |key| ui.make_persistent_id(key))
             .with(("overscroll", HORIZONTAL));
         let (mut state, _) = PullToRefreshState::load(ui, id);
-        if let Some(offset) = self.offset
-            && offset != state.offset
-        {
-            state.offset = offset;
-            state.velocity = 0.;
-            state.haptic.begin_fling(0.);
-            if state.gesture.is_none() {
-                state.edge = Default::default();
-            }
+        if let Some(offset) = self.offset {
+            state.set_offset(offset);
         }
         let mut input = ScrollInput::new::<HORIZONTAL>(ui, id, rect, false);
         input.allow_cross_axis_overflow = self.allow_cross_axis_overflow;
+        input.touch_slop = self.touch_slop;
+        input.header = self.header;
         let range = ui.ctx().screen_rect().size()[usize::from(!HORIZONTAL)].max(1.);
         let scroll_to = state
             .update_scroll::<HORIZONTAL>(ui, &input, range, None)
@@ -134,7 +249,25 @@ struct ScrollScope {
     frame: u64,
 }
 
+impl ScrollScope {
+    fn current(ui: &Ui) -> Self {
+        let frame = ui.ctx().cumulative_frame_nr();
+        let mut scope = if ui.stack().contained_in(UiKind::ScrollArea) {
+            ui.data(|d| d.get_temp::<ScrollScope>(ui.layer_id().id))
+                .filter(|parent| parent.frame == frame)
+                .unwrap_or_default()
+        } else {
+            ScrollScope::default()
+        };
+        scope.frame = frame;
+        scope
+    }
+}
+
 pub(super) struct ScrollInput {
+    pub(super) free_pan: bool,
+    pub(super) touch_slop: Option<f32>,
+    pub(super) header: f32,
     pub(super) id: Id,
     pub(super) rect: Rect,
     pub(super) drag: Response,
@@ -147,15 +280,8 @@ impl ScrollInput {
     pub(super) fn new<const HORIZONTAL: bool>(ui: &Ui, id: Id, rect: Rect, busy: bool) -> Self {
         let axis = usize::from(!HORIZONTAL);
         let owner = id.with("drag");
-        let frame = ui.ctx().cumulative_frame_nr();
-        let mut scope = if ui.stack().contained_in(UiKind::ScrollArea) {
-            ui.data(|d| d.get_temp::<ScrollScope>(ui.layer_id().id))
-                .filter(|parent| parent.frame == frame)
-                .unwrap_or_default()
-        } else {
-            ScrollScope::default()
-        };
-        scope.frame = frame;
+        let mut scope = ScrollScope::current(ui);
+        let frame = scope.frame;
         scope.locked |= busy;
         scope.owners[axis] = Some(owner);
         if scope.owners[1 - axis].is_some() {
@@ -193,9 +319,12 @@ impl ScrollInput {
             id,
             rect,
             drag,
+            free_pan: false,
             direction,
             scope,
             allow_cross_axis_overflow: false,
+            touch_slop: None,
+            header: 0.,
         }
     }
 
@@ -205,6 +334,49 @@ impl ScrollInput {
 }
 
 impl PullToRefreshState {
+    fn set_offset(&mut self, offset: f32) {
+        if offset != self.offset {
+            self.offset = offset;
+            self.velocity = 0.;
+            self.haptic.begin_fling(0.);
+            if self.gesture.is_none() {
+                self.edge = Default::default();
+            }
+        }
+    }
+
+    fn translation(&self, density: f32) -> f32 {
+        (self.edge.offset * density).round_ties_even() / density
+    }
+
+    // Consume only the remaining distance on this axis. A wheel has no
+    // pointer-up event and must never initiate an elastic displacement.
+    fn take_wheel(
+        &mut self,
+        ui: &Ui,
+        axis: usize,
+        view: Rect,
+        direction: f32,
+        offset: f32,
+        max: f32,
+    ) -> f32 {
+        let delta = ui.input(|i| i.smooth_scroll_delta[axis]) * direction;
+        if delta == 0. || !ui.rect_contains_pointer(view) {
+            return 0.;
+        }
+        self.velocity = 0.;
+        self.haptic.begin_fling(0.);
+        if axis == 1 {
+            self.haptic.on_pre_scroll(delta * ui.pixels_per_point());
+        }
+        let used = delta.clamp(offset - max, offset);
+        if used != 0. {
+            ui.input_mut(|i| i.smooth_scroll_delta[axis] = (delta - used) * direction);
+            ui.ctx().request_repaint();
+        }
+        -used
+    }
+
     pub(super) fn load(ui: &Ui, id: Id) -> (Self, f64) {
         let mut state = ui.data(|d| d.get_temp::<Self>(id)).unwrap_or_default();
         let frame = ui.ctx().cumulative_frame_nr();
@@ -251,7 +423,19 @@ impl PullToRefreshState {
         let id = input.id;
         let density = ui.pixels_per_point();
         let mut shift = Vec2::ZERO;
-        shift[axis] = (self.edge.offset * density).round_ties_even() / density * input.direction;
+        shift[axis] = self.translation(density) * input.direction;
+        // LazyColumn places the rows at integer pixels. Apply the pending
+        // title padding and pixel alignment to content coordinates only.
+        // Translating the entire viewport would crop its lower edge while
+        // expanding the title. Keep the full precision for the next move.
+        let paint_to = scroll_to.map(|target| {
+            let previous = (target - self.pending_header).max(0.);
+            if self.spline.is_some() && self.velocity != 0. {
+                (previous * density).round() / density
+            } else {
+                previous
+            }
+        });
         let locked = input.locked() || self.phase != RefreshState::Idle;
         let layout = Layout::top_down(if ui.layout().prefer_right_to_left() {
             Align::Max
@@ -276,7 +460,7 @@ impl PullToRefreshState {
         let mut area = scroll_area(id, HORIZONTAL)
             .scroll_source(ScrollSource::NONE)
             .animated(ui.style().animation_time > 0.);
-        if let Some(offset) = scroll_to {
+        if let Some(offset) = paint_to {
             area = if HORIZONTAL {
                 area.horizontal_scroll_offset(offset)
             } else {
@@ -286,6 +470,9 @@ impl PullToRefreshState {
         // Reuse one entry per layer. Restore the enclosing scope before
         // returning so an adjacent list cannot inherit this list's drag.
         let layer = ui.layer_id().id;
+        // Both ordinary and refreshable lists have advanced their springs
+        // before layout. Make this sample visible to the content immediately.
+        OverscrollState::publish(ui, self.edge.offset.abs(), density);
         let parent =
             ui.data_mut(|d| std::mem::replace(d.get_temp_mut_or_default(layer), input.scope));
         let mut scroll = area.show_viewport(&mut slot, |list, viewport| {
@@ -303,29 +490,23 @@ impl PullToRefreshState {
             inner
         });
         scroll.inner_rect = scroll.inner_rect.translate(-shift);
+        if let (Some(target), Some(painted)) = (scroll_to, paint_to)
+            && target != painted
+            && scroll.state.offset[axis] == painted
+        {
+            // Respect a child-requested jump or a change in content extent.
+            let max = (scroll.content_size[axis] - view.size()[axis]).max(0.);
+            scroll.state.offset[axis] = target.clamp(0., max);
+            scroll.state.store(ui.ctx(), scroll.id);
+        }
         let mut wheel_delta = 0.;
         if !locked && ui.is_enabled() && !self.is_dragging() {
-            // Let children consume first, then pass only the unused wheel
-            // distance to an ancestor. Never reinterpret the other axis.
-            let delta = ui.input(|i| i.smooth_scroll_delta[axis]) * input.direction;
-            if delta != 0. && ui.rect_contains_pointer(view) {
-                self.velocity = 0.;
-                self.haptic.begin_fling(0.);
-                if !HORIZONTAL {
-                    self.haptic.on_pre_scroll(delta * density);
-                }
-                let offset = scroll.state.offset[axis];
-                let max = (scroll.content_size[axis] - view.size()[axis]).max(0.);
-                let used = delta.clamp(offset - max, offset);
-                if used != 0. {
-                    wheel_delta = -used;
-                    scroll.state.offset[axis] = offset - used;
-                    scroll.state.store(ui.ctx(), scroll.id);
-                    ui.input_mut(|i| {
-                        i.smooth_scroll_delta[axis] = (delta - used) * input.direction
-                    });
-                    ui.ctx().request_repaint();
-                }
+            let offset = scroll.state.offset[axis];
+            let max = (scroll.content_size[axis] - view.size()[axis]).max(0.);
+            wheel_delta = self.take_wheel(ui, axis, view, input.direction, offset, max);
+            if wheel_delta != 0. {
+                scroll.state.offset[axis] = offset + wheel_delta;
+                scroll.state.store(ui.ctx(), scroll.id);
             }
         }
         if let Some(bar) = bar {
@@ -348,6 +529,102 @@ impl PullToRefreshState {
             overscroll_offset: self.edge.offset * input.direction,
             rebounding: !self.is_dragging() && self.edge.active(),
         }
+    }
+}
+
+/// The Miuix theme's two-axis overscroll effect for custom canvases.
+/// Both axes share one contact but retain independent edge springs and
+/// logical positions. Call [Self::apply] explicitly for the drag response.
+/// Installing a palette does not intercept arbitrary egui scroll widgets.
+/// Use [OverscrollArea] for a list that should lock to its scrolling axis.
+///
+/// ```
+/// use egui::{Color32, Rect, Sense, Ui, Vec2, vec2};
+/// use miuix::OverscrollEffect;
+///
+/// // Store `offset` with the canvas and pass it back each frame.
+/// fn map(ui: &mut Ui, offset: &mut Vec2) {
+///     let view = ui.allocate_response(vec2(360., 220.), Sense::drag());
+///     let size = vec2(1600., 1200.);
+///     let pan = OverscrollEffect::apply(ui, &view, size, offset);
+///     let origin = view.rect.min - *offset + pan.translation;
+///     let paint = ui.painter_at(pan.clip_rect(view.rect));
+///     paint.rect_filled(Rect::from_min_size(origin, size), 0., Color32::DARK_GRAY);
+///     for point in [vec2(90., 80.), vec2(610., 250.), vec2(1400., 900.)] {
+///         paint.circle_filled(origin + point, 12., Color32::LIGHT_BLUE);
+///     }
+/// }
+/// ```
+#[derive(Clone, Copy, Debug, Default)]
+#[must_use = "apply the translation when painting the scrollable content"]
+pub struct OverscrollEffect {
+    /// Damped edge displacement in points, before rounding.
+    pub overscroll_offset: Vec2,
+    /// Translation for painting, rounded to physical pixels.
+    pub translation: Vec2,
+    /// Returning springs for x and y, respectively.
+    pub rebounding: [bool; 2],
+    /// Either displacement exceeds one physical pixel.
+    pub in_progress: bool,
+}
+
+impl OverscrollEffect {
+    /// Default layer clip within a stationary viewport. For decorations
+    /// outside the translated layer, paint with the parent clip instead.
+    pub fn clip_rect(&self, viewport: Rect) -> Rect {
+        viewport.intersect(viewport.translate(self.translation))
+    }
+
+    /// Update a bounded surface after allocating its drag response. The
+    /// response id owns the motion in this viewport. Keep it stable.
+    /// Offsets measure distance from the physical top left in points.
+    /// Positive drag moves the content right or down. A wheel passes any
+    /// unused distance to the parent. Do not also scroll the same region
+    /// with an egui ScrollArea.
+    pub fn apply(ui: &Ui, drag: &Response, content_size: Vec2, offset: &mut Vec2) -> Self {
+        let key = crate::list_popup::viewport_key(ui.ctx(), drag.id.with("miuix.pan"));
+        let range = ui.ctx().screen_rect().size().max(Vec2::splat(1.));
+        let density = ui.pixels_per_point();
+        let mut input = ScrollInput {
+            id: key,
+            rect: drag.rect,
+            drag: drag.clone(),
+            direction: 1.,
+            scope: ScrollScope::current(ui),
+            allow_cross_axis_overflow: false,
+            touch_slop: None,
+            header: 0.,
+            free_pan: true,
+        };
+        input.scope.locked |= !drag.enabled();
+        let mut out = Self::default();
+        for axis in 0..2 {
+            input.id = key.with(axis);
+            let (mut state, _) = PullToRefreshState::load(ui, input.id);
+            state.content_extent = if content_size[axis].is_finite() {
+                content_size[axis].max(0.)
+            } else {
+                0.
+            };
+            let max = (state.content_extent - input.rect.size()[axis]).max(0.);
+            state.set_offset(offset[axis].max(0.).min(max));
+            let _ = if axis == 0 {
+                state.update_scroll::<true>(ui, &input, range.x, None)
+            } else {
+                state.update_scroll::<false>(ui, &input, range.y, None)
+            };
+            if !input.locked() && ui.is_enabled() && !state.is_dragging() {
+                let wheel = state.take_wheel(ui, axis, drag.interact_rect, 1., state.offset, max);
+                state.offset += wheel;
+            }
+            offset[axis] = state.offset;
+            out.overscroll_offset[axis] = state.edge.offset;
+            out.translation[axis] = state.translation(density);
+            out.rebounding[axis] = !state.is_dragging() && state.edge.active();
+            ui.data_mut(|data| *data.get_temp_mut_or_default(input.id) = state);
+        }
+        out.in_progress = OverscrollState::report(ui, out.overscroll_offset);
+        out
     }
 }
 

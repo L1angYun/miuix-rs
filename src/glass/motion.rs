@@ -2,15 +2,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from GlassNavigationBar.kt and GlassNavigationIndicator.kt (Apache-2.0).
 
-use super::{EDGE, Motion, Spring};
+use super::motion_presets::{press_fill_spec, press_scale_spec};
+use super::{EDGE, GlassMotion, GlassTween, Motion, Spring};
+use crate::Easing;
 use egui::{Color32, Ui};
 
 // Default FloatSpringSpec displacement, in the animated value's own units.
 const VISIBILITY_THRESHOLD: f32 = 0.01;
-
-fn press_fill_spec(held: bool) -> (f32, f32) {
-    if held { (1., 0.2) } else { (0.95, 0.35) }
-}
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Timing {
@@ -67,10 +65,9 @@ impl Motion {
         let mut moving = std::mem::take(&mut self.timing.pending_press);
         if !moving {
             let step = millis(&mut self.timing.press_ns, dt);
-            let scale_spec = if was_held { (0.99, 0.15) } else { (0.99, 0.3) };
             moving = self.scale.step(
                 if was_held { pressed_scale } else { 1. },
-                scale_spec,
+                press_scale_spec(was_held),
                 step,
                 VISIBILITY_THRESHOLD,
             );
@@ -199,11 +196,12 @@ impl<T: Copy + PartialEq> ContentTween<T> {
         target: T,
         frame: u64,
         now: f64,
+        spec: GlassTween,
         interpolate: impl Fn(T, T, f32) -> T,
     ) -> T {
         self.sample_at(target, frame, now, |from, to, time| {
-            let fraction = (time / 0.150).clamp(0., 1.) as f32;
-            (fraction < 1.).then(|| interpolate(from, to, super::nav_content(fraction)))
+            let fraction = spec.fraction(time);
+            (fraction < 1.).then(|| interpolate(from, to, spec.easing.transform(fraction)))
         })
     }
 
@@ -260,7 +258,13 @@ impl ContentFrame {
         held: bool,
     ) -> (Color32, f32) {
         self.sample_with(item, target, held, |color, frame, now| {
-            color.sample(target, frame, now, crate::nav::mix_oklab)
+            color.sample(
+                target,
+                frame,
+                now,
+                GlassMotion::nav_content(),
+                crate::nav::mix_oklab,
+            )
         })
     }
 
@@ -304,9 +308,13 @@ impl ContentFrame {
             )
         });
         let tint = sample_color(color, self.frame, self.now);
-        let alpha = press.sample(strength, self.frame, self.now, |a, b, t| {
-            egui::lerp(a..=b, t)
-        });
+        let alpha = press.sample(
+            strength,
+            self.frame,
+            self.now,
+            GlassMotion::nav_content_float(),
+            |a, b, t| egui::lerp(a..=b, t),
+        );
         self.moving |= color.from != color.to || press.from != press.to;
         (tint, alpha)
     }
@@ -315,7 +323,7 @@ impl ContentFrame {
 #[cfg(test)]
 mod tests {
     use super::super::{DragLayout, Motion, at_slot};
-    use super::{Color32, ContentFrame, ContentTween};
+    use super::{Color32, ContentFrame, ContentTween, GlassMotion};
 
     #[test]
     fn action_fill_springs_independently_of_the_content_fade() {
@@ -459,6 +467,7 @@ mod tests {
                     f32::from(i == pressed),
                     frame,
                     frame as f64 / 60.,
+                    GlassMotion::nav_content_float(),
                     |a, b, t| egui::lerp(a..=b, t),
                 );
                 1. - 0.4 * strength

@@ -238,6 +238,27 @@ struct Plan {
 }
 
 impl Plan {
+    // The vertical pass reads the horizontal result. Its earlier reduction
+    // can be cleared and reused once no other band or final resolve needs it.
+    // A sharp band starting directly from the scene has no owned reduction.
+    fn reusable_recording(&self, index: usize) -> Option<usize> {
+        let stage = &self.stages[index];
+        if stage.params[3] != 3. {
+            return None;
+        }
+        let horizontal = &self.stages[stage.input?];
+        let id = horizontal.input?;
+        let recording = &self.stages[id];
+        (horizontal.params[3] == 2.
+            && recording.params[3] < 2.
+            && recording.size == stage.size
+            && !self.layers.contains(&id)
+            && !self.stages[index + 1..]
+                .iter()
+                .any(|later| later.input == Some(id)))
+        .then_some(id)
+    }
+
     fn add(&mut self, input: Option<usize>, size: [u32; 2], params: Params) -> usize {
         let index = self.stages.len();
         self.stages.push(Stage {
@@ -400,6 +421,7 @@ impl Plan {
 
 struct Image {
     input: Option<usize>,
+    reused: Option<usize>,
     size: [u32; 2],
     output: TextureView,
     scissor: [u32; 4],
@@ -432,20 +454,23 @@ impl Progressive {
             )
         };
         self.images.truncate(plan.stages.len());
-        for (i, stage) in plan.stages.into_iter().enumerate() {
+        for (i, stage) in plan.stages.iter().enumerate() {
             let scissor = stage.output_scissor();
-            if self
-                .images
-                .get(i)
-                .is_none_or(|im| im.size != stage.size || im.input != stage.input)
-            {
+            let reused = plan.reusable_recording(i);
+            if self.images.get(i).is_none_or(|im| {
+                im.size != stage.size || im.input != stage.input || im.reused != reused
+            }) {
                 self.images.truncate(i);
                 self.resolve = None;
                 let source = stage.input.map_or(rec.source, |j| &self.images[j].output);
                 let pass = bind(source, source, source);
-                let output = blur_image(rec.device, "Progressive level", stage.size);
+                let output = match reused {
+                    Some(j) => self.images[j].output.clone(),
+                    None => blur_image(rec.device, "Progressive level", stage.size),
+                };
                 self.images.push(Image {
                     input: stage.input,
+                    reused,
                     size: stage.size,
                     output,
                     scissor,
@@ -476,6 +501,7 @@ impl Progressive {
     pub(super) fn image_pixels(&self) -> u64 {
         self.images
             .iter()
+            .filter(|image| image.reused.is_none())
             .map(|image| super::work::pixels(image.size))
             .sum()
     }

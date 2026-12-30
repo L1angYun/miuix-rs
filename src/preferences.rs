@@ -146,7 +146,7 @@ impl<'a> SwitchPreference<'a> {
 impl Widget for SwitchPreference<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         let title = self.row.title;
-        let row = self.row.show(ui, |ui| {
+        let row = self.row.show_with_custom_role(ui, |ui| {
             let mut switch = Switch::new(&mut *self.checked);
             if let Some(colors) = self.colors {
                 switch = switch.colors(colors);

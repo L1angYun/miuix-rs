@@ -84,13 +84,20 @@ impl Item {
         slot
     }
 
-    pub(super) fn paint_glyph(&self, painter: &Painter, text: &str, center: Pos2, color: Color32) {
+    pub(super) fn paint_glyph(
+        &self,
+        painter: &Painter,
+        text: &str,
+        center: Pos2,
+        color: Color32,
+        size: f32,
+    ) {
         // As in Painter::text, but lay out on first paint only and apply the
         // current tint when drawing. A height query never needs the glyph.
         let glyph = self.glyph.get_or_init(|| {
             painter.layout_no_wrap(
                 text.to_owned(),
-                FontId::proportional(ICON),
+                FontId::proportional(size),
                 Color32::PLACEHOLDER,
             )
         });

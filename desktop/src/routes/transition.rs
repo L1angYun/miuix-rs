@@ -164,12 +164,23 @@ impl Transition<'_> {
         let p = self.palette;
         let depth = self.driver.depth();
         let is_upper = Some(layer.id) == self.upper_id;
+        let returning = nav_is_returning(
+            layer.removing,
+            self.driver.phase(),
+            self.upper_id.is_some() && !is_upper,
+        );
+        // At rest the desktop only paints the top page, so source.frame()
+        // never receives the end of a cancelled return. Retire its landing
+        // decision here, also when a new push covers the original page.
+        // Keep the recording itself for the next Back.
+        if !is_upper && !returning {
+            lifecycle.remove(layer.id);
+        }
         if !self.dim {
             layer.scrim = 0.;
         }
         if let Some(source) = self.expansion.filter(|_| is_upper) {
             let live = source.live(host.ctx());
-            let returning = nav_is_returning(layer.removing, self.driver.phase(), false);
             if let Some(frame) = source.frame(
                 lifecycle,
                 layer.id,

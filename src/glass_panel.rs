@@ -4,12 +4,9 @@
 
 //! A measured glass panel with a shared silhouette and an optional shadow.
 
-use crate::{
-    Palette,
-    glass_effect::{
-        EdgeStroke, GlassEffect, GlassMaterial, GlassMaterialRequest, GlassShadow, GlassShape,
-        GlassTarget,
-    },
+use crate::glass_effect::{
+    EdgeStroke, GlassEffect, GlassMaterial, GlassMaterialRequest, GlassShadow, GlassShape,
+    GlassTarget,
 };
 use egui::{Color32, Frame, InnerResponse, Shape, TextureId, Ui};
 
@@ -136,6 +133,7 @@ impl<'a> GlassPanel<'a> {
         self
     }
 
+    /// Override the inherited ink for this panel's content.
     pub fn content_color(mut self, color: Color32) -> Self {
         self.ink = Some(color);
         self
@@ -143,15 +141,17 @@ impl<'a> GlassPanel<'a> {
 
     pub fn show<R>(self, ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> InnerResponse<R> {
         let slot = ui.painter().add(Shape::Noop);
-        let ink = self
-            .ink
-            .unwrap_or_else(|| Palette::of(ui).on_surface_container);
         let result = Frame::NONE.inner_margin(self.padding).show(ui, |ui| {
-            ui.visuals_mut().override_text_color = Some(ink);
             // The upstream fallback applies opacity to the whole graphics
             // layer. With a backdrop, opacity applies to the material alone.
             ui.multiply_opacity(self.effect.fallback_opacity());
-            content(ui)
+            // Modifier.glassPanel decorates the caller's content without
+            // providing a new LocalContentColor, unlike GlassCard.
+            if let Some(ink) = self.ink {
+                crate::text::with_content_color(ui, ink, content).inner
+            } else {
+                content(ui)
+            }
         });
         self.effect.decorate(
             ui,
@@ -168,6 +168,32 @@ mod tests {
     use super::*;
     use egui::{CentralPanel, Context, Sense, vec2};
     use std::cell::Cell;
+
+    #[test]
+    fn panel_inherits_parent_ink_and_marks_an_explicit_surface_color() {
+        use crate::{Palette, content_color, with_content_color};
+
+        let ctx = Context::default();
+        let palette = Palette::DARK;
+        let _ = ctx.run(Default::default(), |ctx| {
+            palette.apply(ctx);
+            CentralPanel::default().show(ctx, |ui| {
+                with_content_color(ui, Color32::GREEN, |ui| {
+                    GlassPanel::new().show(ui, |ui| {
+                        assert_eq!(content_color(ui), Color32::GREEN);
+                        ui.allocate_space(vec2(60., 24.));
+                    });
+                });
+                GlassPanel::new()
+                    .content_color(palette.on_surface)
+                    .show(ui, |ui| {
+                        assert_eq!(content_color(ui), palette.on_surface);
+                        ui.allocate_space(vec2(60., 24.));
+                    });
+                assert_eq!(content_color(ui), palette.on_background);
+            });
+        });
+    }
 
     #[test]
     fn padding_and_foreground_are_scoped_to_the_measured_content() {

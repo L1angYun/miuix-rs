@@ -112,10 +112,15 @@ impl<K: Clone + PartialEq> NavExpansionHost<K> {
         let background = preset.background(display.effects.backdrop_color, background);
         let (_, source) = self.anchors.get(&layer.id)?;
         let live = source.live(ui.ctx());
+        let local = crate::nav::transition::window_to_host(display.bounds, display.host_scale)?;
         let frame = source.frame_for_surface(
             &mut self.lifecycle,
             layer.id,
-            (bounds, preset.options(display.effects.target_radius())),
+            (
+                bounds,
+                preset.options(display.effects.target_radius()),
+                Some(local),
+            ),
             1. + driver.depth() - layer.index as f32,
             nav_is_returning(layer.removing, driver.phase(), false),
             live.as_ref(),
@@ -142,7 +147,7 @@ impl<K: Clone + PartialEq> NavExpansionHost<K> {
             squircle: self.squircle,
             filter: self.filter,
         }
-        .show(layer, ui, background, content)
+        .show_with_scale(layer, ui, background, local.scaling, content)
         .flatten()
     }
 }
@@ -212,7 +217,14 @@ mod tests {
             let source = &host.anchors[&id].1;
             let mut radius = |p| {
                 source
-                    .frame_for_surface(&mut host.lifecycle, id, (bounds, options), p, false, None)
+                    .frame_for_surface(
+                        &mut host.lifecycle,
+                        id,
+                        (bounds, options, None),
+                        p,
+                        false,
+                        None,
+                    )
                     .unwrap()
                     .corner_radius
             };
@@ -365,6 +377,109 @@ mod tests {
             .data(|d| d.get_temp::<Vec<Vec<Pos2>>>(Id::new("outlines")))
             .unwrap();
         assert_eq!(clips, [shape.morph(&frame, true, ctx.pixels_per_point())]);
+    }
+
+    #[test]
+    fn nested_expansion_draws_live_local_corners_and_caches_a_host_relative_landing() {
+        use crate::nav::{NavExpandFrame, NavExpansionPreset, NavMotion, NavSettleSpec};
+        use egui::{Pos2, emath::TSTransform};
+        use std::time::Duration;
+
+        static TILE: NavExpansionPreset = NavExpansionPreset::new(
+            None,
+            28.,
+            NavMotion {
+                programmatic: NavSettleSpec::linear(Duration::from_millis(200)),
+                ..NavMotion::DEFAULT
+            },
+        );
+        let ctx = Context::default();
+        let mut nav = NavController::new(0);
+        let mut display = NavDisplay::new("scaled-expansion");
+        display.transition = Some(NavTransition::ExpansionWith(&TILE).into());
+        let mut host = NavExpansionHost::new(
+            |painter, _, path, _| {
+                painter
+                    .ctx()
+                    .data_mut(|d| d.insert_temp(Id::new("outline"), path.to_vec()));
+            },
+            true,
+        );
+        let bounds = Rect::from_min_size(pos2(20., 50.), vec2(400., 640.));
+        let tile = Rect::from_min_size(pos2(60., 130.), vec2(140., 80.));
+        let shape = NavSourceShape::Corners([8., 32., 16., 0.]);
+        let anchor = Id::new("live-tile");
+        for time in [0., 1., 1.05, 2., 2.15] {
+            if time == 2. {
+                assert!(nav.pop());
+            }
+            let _ = ctx.run(
+                RawInput {
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let mut ui = Ui::new(
+                        ctx.clone(),
+                        Id::new("nested"),
+                        UiBuilder::new().max_rect(bounds),
+                    );
+                    if time > 0. {
+                        // The moving parent now puts the entire window-space
+                        // recording outside the untransformed host rectangle.
+                        ctx.set_transform_layer(
+                            ui.layer_id(),
+                            TSTransform::new(vec2(600., 35.), 2.),
+                        );
+                    }
+                    ui.set_clip_rect(bounds.with_min_y(150.));
+                    display.show_with_expansion_context(
+                        &mut ui,
+                        &mut nav,
+                        Color32::WHITE,
+                        &mut host,
+                        |ui, page, nav| {
+                            if *page.route_key != 0 {
+                                return None;
+                            }
+                            let (_, source) = NavTransitionSource::capture(
+                                ui,
+                                shape.clone(),
+                                Color32::RED,
+                                |ui| ui.interact(tile, anchor, Sense::click()),
+                            );
+                            if time == 0. && nav.current() == Some(&0) {
+                                nav.push(1);
+                                return Some(source);
+                            }
+                            None
+                        },
+                    );
+                },
+            );
+            if time == 1.05 || time == 2.15 {
+                let visible = if time == 1.05 {
+                    tile
+                } else {
+                    tile.with_min_y(150.)
+                };
+                let progress = 1. + display.driver().depth() - 1.;
+                let expected =
+                    NavExpandFrame::resolve(bounds, tile, visible, progress, 32., 0.).unwrap();
+                let actual = ctx
+                    .data(|d| d.get_temp::<Vec<Pos2>>(Id::new("outline")))
+                    .unwrap();
+                assert_eq!(actual, shape.morph(&expected, true, ctx.pixels_per_point()));
+            }
+        }
+        let id = display.entries.last().unwrap().id;
+        let retained = host
+            .lifecycle
+            .return_bounds(id, anchor, true, None)
+            .unwrap();
+        assert_eq!(retained.full, tile.translate(-bounds.min.to_vec2()));
+        assert_eq!(retained.visible.top(), 100.);
+        assert!(!retained.is_live_visible);
     }
 
     #[test]

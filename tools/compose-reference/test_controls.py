@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """The two engines must receive exactly the same physical input and frame schedule."""
-from contextlib import redirect_stderr
-from io import StringIO
+from contextlib import redirect_stderr, redirect_stdout
+from io import BytesIO, StringIO, TextIOWrapper
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -226,6 +226,224 @@ class ControlTests(unittest.TestCase):
             data[c.PICKER_FILE] = data[c.PICKER_FILE].replace("17∶30", "18∶30")
             with self.assertRaisesRegex(ValueError, "Stale"):
                 c.validate(folder, files, images, meta)
+
+    def test_rust_picker_table_is_optional_but_bound_to_every_picker_capture(self):
+        first, last = "light-picker-idle", "dark-picker-digits-up-settled"
+        images = [first + ".png", last + ".png", "light-slider-idle.png"]
+        header = "capture\tselected"
+        rows = [last + "\t23∶59", first + "\t00∶01"]
+        table = "\n".join([header, *rows])
+        folder = Path("native")
+        data = dict.fromkeys(images, "png")
+        base = {"reference": "d" * 64}
+        meta = dict(base, rust="a" * 64)
+
+        def sign():
+            keys = set(data) - {"manifest.json"}
+            data["manifest.json"] = json.dumps(dict(meta, sha256=c.fingerprints(folder, keys)))
+
+        with (patch.object(Path, "iterdir", side_effect=lambda: [folder / name for name in data]),
+              patch.object(Path, "read_text", autospec=True, side_effect=lambda p, **kw: data[p.name]),
+              patch.object(Path, "read_bytes", autospec=True, side_effect=lambda p: data[p.name].encode())):
+            native = {}
+            sign()
+            self.assertEqual(c.validate(folder, {}, images, base, readings=native), meta)
+            self.assertEqual(native, {})
+            data[c.PICKER_FILE] = table
+            with self.assertRaisesRegex(ValueError, "Stale"):
+                c.validate(folder, {}, images, base)
+            sign()
+            self.assertEqual(c.validate(folder, {}, images, base, readings=native), meta)
+            self.assertEqual(native, {first: "00∶01", last: "23∶59"})
+            data[c.PICKER_FILE] = table.replace("23∶59", "23∶58")
+            with self.assertRaisesRegex(ValueError, "Changed picker"):
+                c.picker_values(folder, images, rust=True,
+                                checksum=json.loads(data["manifest.json"])["sha256"][c.PICKER_FILE])
+            with self.assertRaisesRegex(ValueError, "Stale"):
+                c.validate(folder, {}, images, base)
+            del data[c.PICKER_FILE]
+            with self.assertRaisesRegex(ValueError, "Stale"):
+                c.validate(folder, {}, images, base)
+            for bad in (header, table.splitlines()[0] + "\n" + rows[0], table + "\n" + rows[0],
+                        table.replace(first, first + ".png"), table.replace(first, "light-slider-idle"),
+                        table.replace(header, c.PICKER_HEADER), table + "\t0",
+                        table.replace("00∶01", "00:01"), table.replace("23∶59", "24∶00"),
+                        table.replace("23∶59", "23∶60")):
+                data[c.PICKER_FILE] = bad
+                sign()
+                with self.subTest(table=bad), self.assertRaises(ValueError):
+                    c.validate(folder, {}, images, base)
+
+    def test_png_only_replay_keeps_compose_scores_and_rejects_partial_replacement(self):
+        case = next(case for case in c.CASES if case.name == "picker")
+        files, regions, frames = c.batch([case])
+        images = [name + ".png" for name in regions]
+        frame = BytesIO()
+        Image.new("RGB", (720, 1563)).save(frame, format="PNG")
+
+        def draw(folder):
+            for name in images:
+                (folder / name).write_bytes(frame.getvalue())
+
+        def reference(folder):
+            draw(folder)
+            rows = [f"{name}\t16∶30\t50\t650\t670\t780" for name in frames]
+            (folder / c.PICKER_FILE).write_text("\n".join([c.PICKER_HEADER, *rows]), encoding="utf8")
+
+        with TemporaryDirectory() as tmp, redirect_stdout(StringIO()) as output:
+            root = Path(tmp)
+            compose, rust = root / "compose", root / "rust"
+            meta = c.reference_metadata([case])
+            c.record(compose, files, images, reference, meta)
+            native = dict(meta, rust="a" * 64, reference=c.digest(compose / "manifest.json"))
+            c.record(rust, {}, images, draw, native)
+            self.assertEqual(c.main(["--output", tmp, "--cases", case.name]), 0)
+            result = json.loads((root / "metrics.json").read_text(encoding="utf8"))
+            self.assertNotIn("pickerSelection", result)
+            self.assertNotIn("Picker selections matched", output.getvalue())
+            self.assertEqual(result["scoreTools"], {
+                name: c.digest(Path(c.__file__).with_name(name))
+                for name in ("controls.py", "control_compare.py")
+            })
+            for row in result["items"]:
+                value = row["pickerValue"]
+                self.assertNotIn("match", value)
+                self.assertNotIn("rust", value)
+                self.assertEqual((value["compose"], value["mae"]), ("16∶30", 0.0))
+
+            # Historical PNGs remain readable, but newly invoking --rust must
+            # never silently downgrade a picker recording to an image-only run.
+            binary = root / "mock"
+            binary.write_bytes(b"old executable")
+            previous = {p: p.read_bytes() for p in (root / "metrics.json", rust / "manifest.json")}
+            with (patch.object(c, "run", side_effect=lambda *args: draw(args[-1])),
+                  self.assertRaisesRegex(ValueError, "--rust.*picker-values")):
+                c.main(["--output", tmp, "--cases", case.name, "--rust", str(binary)])
+            self.assertEqual({p: p.read_bytes() for p in previous}, previous)
+
+            def broken(folder):
+                draw(folder)
+                (folder / c.PICKER_FILE).write_text(c.RUST_PICKER_HEADER, encoding="utf8")
+
+            with self.assertRaisesRegex(ValueError, "Missing picker"):
+                c.record(rust, {}, images, broken, native)
+            self.assertFalse((rust / c.PICKER_FILE).exists())
+            self.assertEqual(c.validate(rust, {}, images, native), native)
+
+    def test_picker_readout_change_during_png_checks_preserves_previous_recording(self):
+        name = "light-picker-idle"
+        images = [name + ".png"]
+        frame = BytesIO()
+        Image.new("RGB", (720, 1563)).save(frame, format="PNG")
+        with TemporaryDirectory() as tmp:
+            for side in ("compose", "rust"):
+                dest = Path(tmp) / side
+                traces = {"scenes.tsv": "scene"} if side == "compose" else {}
+                header = c.PICKER_HEADER if traces else c.RUST_PICKER_HEADER
+                extra = "\t50\t650\t670\t780" if traces else ""
+                table = f"{header}\n{name}\t16∶30{extra}\n"
+
+                def draw(folder):
+                    (folder / images[0]).write_bytes(frame.getvalue())
+                    (folder / c.PICKER_FILE).write_bytes(table.encode())
+
+                def changed(path, *, validate_only):
+                    # A different, still valid TSV cannot be signed as the checked one.
+                    result = read_frame(path, validate_only=validate_only)
+                    replacement = table.replace("650", "651") if traces else table.replace("16∶30", "16∶31")
+                    (path.parent / c.PICKER_FILE).write_bytes(replacement.encode())
+                    return result
+
+                c.record(dest, traces, images, draw, {"run": 1})
+                saved = {p.name: p.read_bytes() for p in dest.iterdir()}
+                read_frame = c.read_frame
+                with self.subTest(side=side), patch.object(c, "read_frame", changed):
+                    with self.assertRaisesRegex(ValueError, "Changed picker"):
+                        c.record(dest, traces, images, draw, {"run": 2})
+                    self.assertEqual({p.name: p.read_bytes() for p in dest.iterdir()}, saved)
+
+    def test_picker_replay_reports_actual_values_for_deduplicated_images(self):
+        case = next(case for case in c.CASES if case.name == "picker")
+        files, regions, frames = c.batch([case])
+        images = [name + ".png" for name in regions]
+        last = list(frames)[-1]
+        image = Image.new("RGB", (720, 1563))
+
+        def draw(dest, header, rows):
+            for name in images:
+                image.save(dest / name)
+            (dest / c.PICKER_FILE).write_text("\n".join([header, *rows]), encoding="utf8")
+
+        def reference(dest):
+            draw(dest, c.PICKER_HEADER, [f"{name}\t16∶30\t50\t650\t670\t780" for name in frames])
+
+        def replay(_binary, _mode, _source, dest):
+            draw(dest, "capture\tselected", [name + ("\t16∶31" if name == last else "\t16∶30")
+                                               for name in reversed(frames)])
+
+        with TemporaryDirectory() as tmp, patch.object(c, "run", replay), redirect_stdout(StringIO()) as output:
+            root = Path(tmp)
+            binary, html = root / "mock", root / "picker.html"
+            binary.write_bytes(b"mock replay")
+            c.record(root / "compose", files, images, reference, c.reference_metadata([case]))
+            self.assertEqual(c.main(["--output", tmp, "--cases", case.name, "--rust", str(binary),
+                                     "--html", str(html)]), 0)
+            report = json.loads((root / "metrics.json").read_text(encoding="utf8"))
+            self.assertEqual(report["pickerSelection"], dict(
+                matched=len(frames) - 1, total=len(frames), mismatches=[
+                    dict(name=last, frame=frames[last], compose="16∶30", rust="16∶31")]))
+            self.assertIn(f"{last} frame {frames[last]}", output.getvalue())
+            self.assertIn(f"{len(frames)-1}/{len(frames)}", output.getvalue())
+            payload = html.read_text(encoding="utf8").split("const items=", 1)[1].split(";\nconst $", 1)[0]
+            final = json.loads(payload)[-1]
+            self.assertEqual(final["imagesAt"], 0)
+            self.assertEqual(final["pickerValue"], report["items"][-1]["pickerValue"])
+            self.assertEqual(final["pickerValue"]["rust"], "16∶31")
+            self.assertFalse(final["pickerValue"]["match"])
+
+            # Recompute without a program, even with a redirected non-Unicode console.
+            args = ["--output", tmp, "--cases", case.name, "--html", str(html)]
+            original = {p: p.read_bytes() for p in (root / "metrics.json", html)}
+            with TextIOWrapper(BytesIO(), encoding="ascii") as stream, redirect_stdout(stream):
+                self.assertEqual(c.main(args), 0)
+                stream.seek(0)
+                self.assertIn("Compose 16:30, Rust 16:31", stream.read())
+            self.assertEqual({p: p.read_bytes() for p in original}, original)
+
+            # An incomplete native TSV must fail even when its manifest is current.
+            rust = root / "rust"
+            table = rust / c.PICKER_FILE
+            table.write_text(c.RUST_PICKER_HEADER + "\n", encoding="utf8")
+            manifest = rust / "manifest.json"
+            data = json.loads(manifest.read_text(encoding="utf8"))
+            data["sha256"][c.PICKER_FILE] = c.digest(table)
+            manifest.write_text(json.dumps(data), encoding="utf8")
+            with self.assertRaisesRegex(ValueError, "Missing picker"):
+                c.main(args)
+            self.assertEqual({p: p.read_bytes() for p in original}, original)
+
+    def test_picker_comparison_keeps_every_frame_even_for_identical_pngs(self):
+        a, b = "light-picker-idle", "light-picker-pressed"
+        frames = {a: 5, "light-switch-idle": 5, b: 9}
+        readings = {name: dict(compose="16∶30", region=[0, 0, 1, 1]) for name in (a, b)}
+        self.assertIsNone(c.compare_selections(readings, {}, frames))
+        self.assertNotIn("rust", readings[a])
+        with self.assertRaises(ValueError):
+            c.compare_selections(readings, {a: "16∶30"}, frames)
+        result = c.compare_selections(readings, {b: "16∶31", a: "16∶30"}, frames)
+        self.assertEqual(result, dict(matched=1, total=2, mismatches=[
+            dict(name=b, frame=9, compose="16∶30", rust="16∶31")]))
+        image = (np.zeros((1, 1, 3), dtype=np.uint8), b"png")
+        with (patch("control_compare._validate"),
+              patch("control_compare._pair", return_value=(image, image))):
+            report = c.evaluate(Path("a"), Path("b"), dict.fromkeys(frames, [0, 0, 1, 1]),
+                                readings=readings)
+        first, other, last = report["items"]
+        self.assertTrue(first["pickerValue"]["match"])
+        self.assertNotIn("pickerValue", other)
+        self.assertFalse(last["pickerValue"]["match"])
+        self.assertEqual(last["pickerValue"]["rust"], "16∶31")
+        self.assertEqual(last["pickerValue"]["mae"], 0.0)
 
     def test_picker_rejects_missed_drag_moved_tap_wrong_minute_and_bad_bounds(self):
         tap = "light-picker-settled\t16∶30\t50\t650\t670\t780"

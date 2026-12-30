@@ -74,8 +74,8 @@ pub(crate) fn run(
     let compare = args.iter().any(|s| s == "--compare-blur");
     let mut gpu = pollster::block_on(Gpu::new(None))?;
     let [width, height] = size;
-    let limit = gpu.device.limits().max_texture_dimension_2d;
-    if width.max(height) > limit {
+    gpu.generation.install(ctx);
+    if !gpu.capabilities()?.texture_fits(size) {
         return Err("Benchmark viewport exceeds GPU texture limits".into());
     }
     let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -96,6 +96,7 @@ pub(crate) fn run(
     let mut samples = Vec::with_capacity(count);
     let mut allocations = [None, None];
     for index in 0..WARMUP + count {
+        gpu.capabilities()?;
         let mut raw = input.take(size, density, index as f64 / 60.);
         if wheel && index >= WARMUP {
             scroll(&mut raw, index - WARMUP);
@@ -140,6 +141,7 @@ pub(crate) fn run(
         let submitted = Instant::now();
         gpu.device.poll(wgpu::PollType::Wait)?;
         let done = Instant::now();
+        gpu.capabilities()?;
         work.snapshot(gpu.blur.as_ref());
         let replay = if let Some((copy, preset)) = replay {
             if let Some(index) = preset {
@@ -150,6 +152,7 @@ pub(crate) fn run(
             gpu.paint_with(&texture, size, ctx, copy, &mut replay_work);
             gpu.device.poll(wgpu::PollType::Wait)?;
             let elapsed = second.elapsed();
+            gpu.capabilities()?;
             replay_work.snapshot(gpu.blur.as_ref());
             elapsed
         } else {
@@ -251,6 +254,48 @@ pub(crate) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Isolate both navigation stages from the rest of the real scrolling
+    /// gallery. Reuse the production input and count all egui layout passes.
+    #[test]
+    #[ignore = "CPU timings, run alone with --release --ignored --nocapture"]
+    fn docked_cpu_profile() {
+        let ctx = Context::default();
+        ctx.options_mut(|options| options.zoom_with_keyboard = false);
+        let mut gallery = Gallery::new(&ctx, false);
+        let mut demo = crate::demo::Demo::new(0, false, false);
+        demo.navigation("docked", false).unwrap();
+        gallery.demo = Some(demo);
+        let SnapshotViewport { size, density } = SnapshotViewport::README;
+        let mut input = Input::default();
+        const FRAMES: usize = 240;
+        let mut samples = Vec::with_capacity(FRAMES);
+        for index in 0..WARMUP + FRAMES {
+            let mut raw = input.take(size, density, index as f64 / 60.);
+            if index >= WARMUP {
+                scroll(&mut raw, index - WARMUP);
+            }
+            gallery.demo.as_mut().unwrap().bottom_cpu = Default::default();
+            let start = Instant::now();
+            let output = ctx.run(raw, |ctx| gallery.show(ctx));
+            let ui = start.elapsed();
+            let start = Instant::now();
+            let jobs = ctx.tessellate(output.shapes, output.pixels_per_point);
+            let tessellate = start.elapsed();
+            if index >= WARMUP {
+                let [measure, show] = gallery.demo.as_ref().unwrap().bottom_cpu;
+                let passes = output.platform_output.num_completed_passes;
+                let uploads = output.textures_delta.set.len();
+                let stages = [measure, show, ui - measure - show, tessellate];
+                samples.push((passes, uploads, jobs.len(), stages));
+            }
+        }
+        println!("\nframe,passes,uploads,jobs,measure_ns,show_ns,other_ui_ns,tessellate_ns");
+        for (i, (passes, uploads, jobs, stages)) in samples.into_iter().enumerate() {
+            let [a, b, c, d] = stages.map(|time| time.as_nanos());
+            println!("{i},{passes},{uploads},{jobs},{a},{b},{c},{d}");
+        }
+    }
 
     #[test]
     fn constrained_frame_count() {

@@ -17,12 +17,18 @@ mod rebound;
 /// Capture only the anchor, so adjacent content stays visible while it expands.
 pub struct GlassPopupAnchor {
     pub response: Response,
+    pub(crate) rtl: bool,
     layer: LayerId,
     shapes: Range<usize>,
     flat_backdrop: bool,
 }
 
 impl GlassPopupAnchor {
+    /// Window-space trigger bounds after clipping and the owner's transform.
+    pub fn bounds(&self) -> Rect {
+        origin(&self.response)
+    }
+
     pub fn show(ui: &mut Ui, button: impl FnOnce(&mut Ui) -> Response) -> Self {
         let layer = ui.layer_id();
         let start = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx().0);
@@ -30,6 +36,7 @@ impl GlassPopupAnchor {
         let end = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx().0);
         Self {
             response,
+            rtl: crate::controls::reading_rtl(ui),
             layer,
             shapes: start..end,
             flat_backdrop: crate::sheets::header_material(ui)
@@ -95,7 +102,7 @@ impl<'a> GlassTransformPopup<'a> {
     }
     /// Transfer the anchor drawing to the transition and restore it on collapse.
     pub fn anchored(anchor: &'a GlassPopupAnchor) -> Self {
-        let mut popup = Self::new(&anchor.response);
+        let mut popup = Self::new(&anchor.response).right_to_left(anchor.rtl);
         popup.options.anchor = Some(anchor);
         popup
     }
@@ -112,6 +119,14 @@ impl<'a> GlassTransformPopup<'a> {
     }
     pub fn surface(mut self, surface: GlassSurface) -> Self {
         self.menu = self.menu.surface(surface);
+        self
+    }
+    /// Resolve the animated material before the anchor and rows are composited.
+    pub fn surface_with(
+        mut self,
+        resolve: impl FnOnce(super::GlassPopupFrame) -> GlassSurface + 'a,
+    ) -> Self {
+        self.menu = self.menu.surface_with(resolve);
         self
     }
     pub fn align(mut self, align: RectAlign) -> Self {
@@ -425,11 +440,14 @@ fn transform_frame(start: Rect, end: Rect, size: f32, position: f32) -> Rect {
     Rect::from_center_size(center, dimensions.max(egui::Vec2::splat(0.01)))
 }
 
-pub(crate) fn origin(anchor: &Response) -> Rect {
+/// Clip the trigger in its owner layer and map it to window points.
+/// A fully clipped trigger retains its resting bounds for the closing animation.
+pub fn origin(anchor: &Response) -> Rect {
+    let local = super::clipped_anchor(anchor.rect, anchor.interact_rect);
     anchor
         .ctx
         .layer_transform_to_global(anchor.layer_id)
-        .map_or(anchor.rect, |transform| transform * anchor.rect)
+        .map_or(local, |transform| transform * local)
 }
 
 // The corner facing the trigger stays fixed as the primary is pushed back.
@@ -455,14 +473,31 @@ pub(super) fn align_top(anchor: Rect, window: Rect, height: f32, margin: f32) ->
     height <= below || below >= above
 }
 
-pub(super) fn place(
+/// Place a measured panel in the host's safe window, in logical points.
+/// `Align::Min` means start, `Align::Max` means end. The panel can use
+/// the top margin to follow its trigger, up to the safe area's top edge.
+/// Use [super::GlassPopupSizing::constrained] before measuring the panel.
+/// Nonfinite geometry or an empty host produces `Rect::NOTHING`.
+pub fn place_glass_popup(
     anchor: Rect,
     window: Rect,
     size: egui::Vec2,
     align: egui::Align,
     rtl: bool,
     margin: f32,
-) -> Rect {
+) -> super::GlassPopupPlacement {
+    if !window.is_finite() || !window.is_positive() || !anchor.is_finite() || !size.is_finite() {
+        return super::GlassPopupPlacement {
+            rect: Rect::NOTHING,
+            align_top: false,
+        };
+    }
+    let size = size.max(egui::Vec2::ZERO);
+    let margin = if margin.is_finite() {
+        margin.max(0.)
+    } else {
+        0.
+    };
     let x = match align {
         egui::Align::Center => anchor.center().x - size.x * 0.5,
         edge if (edge == egui::Align::Min) != rtl => anchor.left(),
@@ -471,13 +506,17 @@ pub(super) fn place(
     let left = window.left() + margin;
     let x = x.clamp(left, (window.right() - size.x - margin).max(left));
     let top = (window.top() + margin).min(anchor.top()).max(window.top());
-    let y = if align_top(anchor, window, size.y, margin) {
+    let align_top = align_top(anchor, window, size.y, margin);
+    let y = if align_top {
         anchor.top()
     } else {
         anchor.bottom() - size.y
     };
     let y = y.clamp(top, (window.bottom() - size.y - margin).max(top));
-    Rect::from_min_size(egui::pos2(x, y), size)
+    super::GlassPopupPlacement {
+        rect: Rect::from_min_size(egui::pos2(x, y), size),
+        align_top,
+    }
 }
 
 pub type GlassPopupFilter = fn(&egui::Painter, ShapeIdx, Rect, f32, f32);
@@ -513,7 +552,8 @@ impl Options<'_> {
         };
         let mut painter = ctx.layer_painter(layer).with_clip_rect(popup.host());
         if panel > 0. {
-            let mut face = popup.surface.corner_radius(radius);
+            let bounds = panel_bounds(rect, popup.host().min, painter.pixels_per_point());
+            let mut face = popup.face(bounds, radius);
             if self.transparent_anchor {
                 face = face.fade_from_transparent_anchor(size.clamp(0., 1.));
             }
@@ -526,7 +566,6 @@ impl Options<'_> {
             } else {
                 1.
             };
-            let bounds = panel_bounds(rect, popup.host().min, painter.pixels_per_point());
             painter.add(face.transform_popup_face(&painter, picture.palette, bounds, material));
         }
         let at_center = |from: Rect| {
@@ -620,26 +659,66 @@ mod tests {
     }
 
     #[test]
+    fn transformed_anchor_clips_before_rtl_alignment_and_safe_edge_clamping() {
+        let ctx = Context::default();
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let mut owner = ui.new_child(
+                    egui::UiBuilder::new().ui_stack_info(crate::menus::direction_info(true)),
+                );
+                let trigger = Rect::from_min_max(pos2(110., 50.), pos2(190., 100.));
+                let visible = Rect::from_min_max(pos2(130., 60.), pos2(175., 100.));
+                let host = Rect::from_min_max(pos2(30., 40.), pos2(460., 500.));
+                let size = vec2(200., 100.);
+                owner.set_clip_rect(visible);
+                let transform = TSTransform::new(vec2(20., 30.), 2.);
+                ctx.set_transform_layer(owner.layer_id(), transform);
+                let mut anchor = GlassPopupAnchor::show(&mut owner, |ui| {
+                    ui.interact(trigger, egui::Id::new("clipped"), egui::Sense::click())
+                });
+                {
+                    let popup = GlassTransformPopup::anchored(&anchor).window_bounds(host);
+                    assert_eq!(anchor.bounds(), transform * visible);
+                    assert_eq!(popup.menu.origin(), transform * visible);
+                    assert_eq!(popup.menu.placement(host)(size).min, pos2(248., 150.));
+                    let popup = popup.right_to_left(false);
+                    assert_eq!(popup.menu.placement(host)(size).min, pos2(170., 150.));
+                }
+                // A completely clipped anchor must keep a finite scale for exit.
+                anchor.response.interact_rect = Rect::NOTHING;
+                assert_eq!(origin(&anchor.response), transform * trigger);
+            });
+        });
+    }
+
+    #[test]
     fn placement_shares_the_anchor_edge_and_respects_safe_bounds() {
         use egui::Align;
         let window = Rect::from_min_size(pos2(10., 20.), vec2(420., 840.));
         let size = vec2(220., 180.);
         let top = Rect::from_min_size(pos2(360., 25.), vec2(44., 44.));
-        let below = place(top, window, size, Align::Max, false, 12.);
-        assert_eq!(below.right_top(), top.right_top());
-        assert_eq!(place(top, window, size, Align::Min, true, 12.), below);
-        let bottom = Rect::from_min_size(pos2(26., 800.), vec2(44., 44.));
+        let below = place_glass_popup(top, window, size, Align::Max, false, 12.);
+        assert!(below.align_top);
+        assert_eq!(below.rect.right_top(), top.right_top());
         assert_eq!(
-            place(bottom, window, size, Align::Min, false, 12.).left_bottom(),
-            bottom.left_bottom()
+            place_glass_popup(top, window, size, Align::Min, true, 12.),
+            below
         );
+        let bottom = Rect::from_min_size(pos2(26., 800.), vec2(44., 44.));
+        let above = place_glass_popup(bottom, window, size, Align::Min, false, 12.);
+        assert!(!above.align_top);
+        assert_eq!(above.rect.left_bottom(), bottom.left_bottom());
         assert_eq!(
-            place(bottom, window, size, Align::Center, false, 12.).left(),
+            place_glass_popup(bottom, window, size, Align::Center, false, 12.)
+                .rect
+                .left(),
             22.
         );
         let center = Rect::from_center_size(window.center(), vec2(44., 44.));
         assert_eq!(
-            place(center, window, size, Align::Center, false, 12.).center_top(),
+            place_glass_popup(center, window, size, Align::Center, false, 12.)
+                .rect
+                .center_top(),
             center.center_top()
         );
     }

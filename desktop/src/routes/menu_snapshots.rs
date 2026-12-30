@@ -27,8 +27,7 @@ struct Sample {
 }
 
 impl Sample {
-    fn new(dark: bool) -> Result<Self> {
-        let ctx = Context::default();
+    fn new(ctx: Context, dark: bool) -> Result<Self> {
         let mut gallery = Gallery::new(&ctx, dark);
         let mut demo = Demo::new(0, dark, false);
         demo.routes.open("Preferences")?;
@@ -132,7 +131,7 @@ pub(crate) fn capture(folder: &Path) -> Result<()> {
     for (theme, dark) in [("light", false), ("dark", true)] {
         for (host, window) in [("Overlay", false), ("Window", true)] {
             for (kind, cascading) in [("Icon", false), ("Cascading", true)] {
-                let mut sample = Sample::new(dark)?;
+                let mut sample = Sample::new(gpu.context(), dark)?;
                 let title = format!("{host} {kind} Menu");
                 let prefix = format!("{theme}-{host}-{kind}").to_lowercase();
                 let mut save = |sample: &mut Sample, phase: &str| -> Result<()> {
@@ -185,7 +184,7 @@ pub(crate) fn capture(folder: &Path) -> Result<()> {
 fn preferences_scroll_exposes_both_hosts_and_both_menu_triggers() -> Result<()> {
     for (host, window) in [("Overlay", false), ("Window", true)] {
         for kind in ["Icon", "Cascading"] {
-            let mut sample = Sample::new(false)?;
+            let mut sample = Sample::new(Context::default(), false)?;
             sample.open(&format!("{host} {kind} Menu"))?;
             sample.frame(0.095, vec![Event::PointerGone]);
             sample.expect_window(window)?;

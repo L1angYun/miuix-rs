@@ -205,6 +205,13 @@ impl Panel {
 }
 
 impl Cache {
+    pub(super) fn release(&mut self, renderer: &mut Renderer) {
+        for panel in self.panels.drain(..) {
+            renderer.free_texture(&panel.texture);
+        }
+        self.pipeline = None;
+    }
+
     /// Resolve images before blur collects prefixes. Every capture in this
     /// frame samples the same texture, including nested navigation groups.
     pub(super) fn prepare(

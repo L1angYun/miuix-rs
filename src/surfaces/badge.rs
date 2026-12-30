@@ -275,7 +275,7 @@ fn position(ui: &Ui, anchor: Rect, size: Vec2, bounds: Rect) -> Rect {
         Vec2::splat(6.)
     };
     let overlap = delta.round_to_pixels(density);
-    let x = if ui.layout().prefer_right_to_left() {
+    let x = if crate::controls::reading_rtl(ui) {
         (anchor.left() + overlap.x - size.x).max(bounds.left())
     } else {
         (anchor.right() - overlap.x).min(bounds.right() - size.x)
@@ -347,6 +347,11 @@ mod tests {
                 let bounded = badge.bounds(anchor).paint_on(&layer, anchor);
                 assert_eq!(bounded.min, pos2(if rtl { 100. } else { 108. }, 50.));
                 assert_eq!(cursor, layer.cursor());
+                // A glass bar may live in a slot packed against its reading order.
+                let opposite = layer
+                    .new_child(UiBuilder::new().ui_stack_info(crate::menus::direction_info(!rtl)));
+                let swapped = badge.paint_on(&opposite, anchor);
+                assert_eq!(swapped.min, pos2(if rtl { 112. } else { 96. }, 48.));
             }
         });
     }

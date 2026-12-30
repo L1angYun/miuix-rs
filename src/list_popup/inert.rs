@@ -50,9 +50,6 @@ pub fn paint_inert_popup(painter: &Painter, id: Id, bounds: Rect, content: impl 
     replay_rows(painter, &rows.shapes, bounds, TSTransform::IDENTITY);
 }
 
-// Disabled widgets still participate in egui's layer occlusion test. Remove
-// that hit map for the next pass without moving the recorded shapes. The
-// viewport registry retires the transform even if the owner disappears.
 pub(crate) fn inert_popup_ui<R>(
     ctx: &Context,
     layer: LayerId,
@@ -60,29 +57,44 @@ pub(crate) fn inert_popup_ui<R>(
     info: UiStackInfo,
     content: impl FnOnce(&mut Ui) -> R,
 ) -> R {
-    let screen = ctx.screen_rect();
-    let shift = screen.right() - bounds.left() + screen.width();
-    ctx.set_transform_layer(layer, TSTransform::from_translation(vec2(shift, 0.)));
     store_popup_with_input(ctx, layer.id, None::<()>, [None; 2], Some(layer));
+    let builder = UiBuilder::new()
+        .layer_id(layer)
+        .max_rect(bounds)
+        .ui_stack_info(info)
+        .closable();
+    record_inert_ui(ctx, layer, bounds, builder, content)
+}
+
+// The owner registers the layer for cleanup. PopupLayout already does so
+// with its own state, keeping the same UI id and scroll offsets when covered.
+pub(super) fn record_inert_ui<R>(
+    ctx: &Context,
+    layer: LayerId,
+    bounds: Rect,
+    builder: UiBuilder,
+    content: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    // Disabled widgets still participate in egui's layer occlusion test.
+    // The next pass uses the context's search radius. Move the whole hit
+    // map beyond it without moving recorded shapes.
+    let screen = ctx.screen_rect();
+    let margin = screen
+        .width()
+        .max(ctx.style().interaction.interact_radius + 1.);
+    let shift = screen.right() - bounds.left() + margin;
+    ctx.set_transform_layer(layer, TSTransform::from_translation(vec2(shift, 0.)));
 
     // An application row can query raw input or set the cursor and IME
     // directly. Restore the foreground's state even if the callback unwinds.
     let _restore = isolate_input(ctx);
-    let mut ui = Ui::new(
-        ctx.clone(),
-        layer.id,
-        UiBuilder::new()
-            .layer_id(layer)
-            .max_rect(bounds)
-            .ui_stack_info(info)
-            .closable()
-            .disabled(),
-    );
+    let mut ui = Ui::new(ctx.clone(), layer.id, builder.disabled());
+    ui.style_mut().interaction.interact_radius = 0.;
     ui.set_opacity(1.);
     content(&mut ui)
 }
 
-fn isolate_input(ctx: &Context) -> impl Drop + '_ {
+pub(crate) fn isolate_input(ctx: &Context) -> impl Drop + '_ {
     struct Restore<F: FnOnce()>(Option<F>);
     impl<F: FnOnce()> Drop for Restore<F> {
         fn drop(&mut self) {

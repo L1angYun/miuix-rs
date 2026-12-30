@@ -9,7 +9,9 @@ use miuix::typography::MeshLabels;
 use std::fmt::Write;
 
 mod controls;
+mod touch;
 pub(crate) use controls::replay_controls;
+pub(crate) use touch::replay_touch;
 
 #[derive(Default)]
 struct Frame {
@@ -165,6 +167,7 @@ pub(crate) fn replay(source: &Path, dest: &Path) -> Result<()> {
                 let stem = format!("{theme}-{kind}{suffix}");
                 let events = std::fs::read_to_string(source.join(format!("{stem}.tsv")))?;
                 let mut scene = Scene::with_insets(dark, kind, false)?;
+                gpu.generation.install(&scene.ctx);
                 for (i, frame) in parse(&events)?.into_iter().enumerate() {
                     let top = if timeline.is_some() && suffix == "-scroll" && i >= 3 {
                         let ((), labels) = MeshLabels::capture(|| scene.advance(frame.events));
@@ -212,6 +215,59 @@ pub(crate) fn replay(source: &Path, dest: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_touch_release_uses_the_finger_velocity_and_a_held_finger_stops() -> Result<()> {
+        use egui::{TouchDeviceId, TouchId, TouchPhase};
+        let SnapshotViewport { size, density } = SnapshotViewport::README;
+        let mut coasts = vec![];
+        // Exercise the whole desktop input path. Longer traces and exact
+        // pixel anchors live in tools/compose-reference/touch_fling.py.
+        for (moves, pause) in [(12usize, 0), (9, 0), (12, 6)] {
+            let mut scene = Scene::with_insets(true, "glass", false)?;
+            let mut input = crate::events::Input::default();
+            let mut positions = Vec::new();
+            let up = 4 + moves + pause + 1;
+            for i in 0..=up + 90 {
+                let phase = match i {
+                    4 => Some(TouchPhase::Start),
+                    n if (5..=4 + moves).contains(&n) => Some(TouchPhase::Move),
+                    n if n == up => Some(TouchPhase::End),
+                    _ => None,
+                };
+                if let Some(phase) = phase {
+                    let dy = 108. * (i - 4).min(moves) as f32 / moves as f32;
+                    let at = pos2(size[0] as f32 * 0.5, size[1] as f32 * 0.45 - dy) / density;
+                    assert!(input.touch(TouchDeviceId(1), TouchId(1), phase, at, None));
+                }
+                let raw = input.take(size, density, i as f64 / 60.);
+                let ((), labels) = MeshLabels::capture(|| scene.advance(raw.events));
+                if i >= 3 {
+                    let demo = scene.gallery.demo.as_ref().unwrap();
+                    assert_eq!(demo.page, 0);
+                    assert_eq!(demo.pager.position(), 0.);
+                    positions.push(body_top(&scene.output, &labels)?);
+                }
+            }
+            let idle = positions[0];
+            let final_y = *positions.last().unwrap();
+            assert!(positions[up - 3] < idle);
+            assert!(
+                positions[positions.len() - 10..]
+                    .iter()
+                    .all(|v| *v == final_y)
+            );
+            coasts.push(positions[up - 3] - final_y);
+        }
+        // The reference coasts by 45 and 74 pixels. Allow for the
+        // font-dependent alignment of both measured endpoints.
+        assert!(
+            (coasts[0] - 45).abs() <= 1 && (coasts[1] - 74).abs() <= 1,
+            "{coasts:?}"
+        );
+        assert_eq!(coasts[2], 0, "{coasts:?}");
+        Ok(())
+    }
 
     #[test]
     fn optional_scroll_images_only_use_intermediate_frames() -> Result<()> {

@@ -1,31 +1,77 @@
 <!-- SPDX-License-Identifier: GPL-3.0-only -->
 # NumberPicker 数字选择器
 
-B22 的 [`NumberPicker`](../src/pickers.rs#L93) 在整数闭区间里选值。允许用户直接修改数据时，绑定一个 `&mut i32` 即可。需要校验、审批或异步确认时，启用受控模式，由父级决定是否接受请求。下列函数在宿主的 egui 面板中调用，依赖和中文字体配置见[组件库接入](../README.md#组件库)。
+[`NumberPicker`](../src/pickers.rs) 从 `i32` 闭区间中选值。可以直接编辑数据，也可以启用受控模式，让父级决定是否接受每次请求。依赖和中文字体配置见[组件库接入](../README.md#组件库)。
+
+## 体验桌面示例
+
+在仓库根目录运行以下命令，或从 Home 打开 NumberPicker。
+
+```sh
+cargo run --release --locked -p miuix-desktop -- --route=NumberPicker
+```
+
+[示例页](../desktop/src/examples.rs)默认打开 **Time**，初始值为 `16∶30`。上下拖动数字，观察下方 **Selected**。快速松手后它会立即显示目标时间，此时滚轮可能还在转。切换 **Settings → Demo** 可编辑其他值，三种模式在当前页面内分别保存选值。
+
+| Demo | 列与范围 | 编辑规则 |
+| --- | --- | --- |
+| Time | 小时 0–23，分钟 0–59 | 两列独立循环。分钟从 59 回到 00，小时保持原值。 |
+| Date | 年 1900–2100，月 1–12，日 1–当月末日 | 年或月变动时立即检查当月天数，含闰年。 |
+| Custom | 1–7 | 依次显示星期一至星期日，隐藏补零开关。 |
+
+示例默认开启 **Enabled**、**Wrap Around** 和 **Leading Zero**。关闭补零只改变标签和读数的格式。**Visible Items** 可选 3、5 或 7 行，**Item Height** 可调 36–56 个逻辑点。示例关闭了鼠标点选，库里的独立控件默认允许鼠标点选，默认关闭循环。
 
 ## 直接绑定
 
-分钟轮可以从 59 继续滚到 00。让调用方跨帧保存 `minute`，函数返回本次调用前后数值是否不同。
+把小时和分钟分别保存在宿主状态里。先绘制两列，再读取两个响应，避免第一列变化时因 `||` 短路而跳过第二列。下面的离屏示例还验证了越界输入的处理。即使开启循环，传入的 60 分也会先修正到 59 分。只有继续向前选一格，分钟才会回到 00。
 
 ```rust
-fn minutes(ui: &mut miuix::egui::Ui, minute: &mut i32) -> bool {
+use miuix::{NumberPicker, egui};
+
+fn dial(ui: &mut egui::Ui, value: &mut i32, max: i32) -> egui::Response {
     ui.add(
-        miuix::NumberPicker::new(minute, 0..=59)
+        NumberPicker::new(value, 0..=max)
             .width(96.0)
             .wrap_around(true)
+            .click_to_select(false)
             .label(|n| format!("{n:02}")),
     )
-    .changed()
+}
+
+fn time_editor(ui: &mut egui::Ui, hour: &mut i32, minute: &mut i32) -> bool {
+    let changed = ui
+        .horizontal(|ui| {
+            let hours = dial(ui, hour, 23);
+            ui.label("∶");
+            let minutes = dial(ui, minute, 59);
+            hours.changed() || minutes.changed()
+        })
+        .inner;
+    ui.label(format!("Selected  {hour:02}∶{minute:02}"));
+    changed
+}
+
+fn main() {
+    let ctx = egui::Context::default();
+    let (mut hour, mut minute) = (7, 60);
+    let mut changed = false;
+    let _ = ctx.run(Default::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            changed |= time_editor(ui, &mut hour, &mut minute);
+        });
+    });
+    assert!(changed);
+    assert_eq!((hour, minute), (7, 59));
 }
 ```
 
-[`changed()`](../src/pickers/value.rs#L59) 只反映净变化。需要联动其他列时，用 [`on_value_change`](../src/pickers.rs#L134) 依次处理拖动采样得到的不同选值。相邻同值会去重，一次大幅移动可能跳过中间行。
+[`Response::changed()`](../src/pickers/value.rs) 只反映本次调用前后的净变化。需要联动其他列时，用 `on_value_change` 依次处理拖动采样得到的不同选值。相邻同值会去重，一次大幅移动可能跳过中间行。
 
-例如从 1 月 31 日拖到 2 月又回到 1 月，即使同一帧内月份最终没变，日期也应保留 2 月的最后一天。若直接跳到 3 月，日期仍为 31 日。参见[日期联动测试](../tests/number_picker_columns.rs#L51)和[桌面示例](../desktop/src/examples.rs#L611)。
+例如从 1 月 31 日拖到 2 月又回到 1 月，即使同一帧内月份最终没变，日期也应保留 2 月的最后一天。若直接跳到 3 月，日期仍为 31 日。[双列测试](../tests/number_picker_columns.rs)还验证了小时列变更范围时，分钟列仍可以独立循环。
 
 ## 受控模式下的确认和拒绝
 
-[`controlled(true)`](../src/pickers.rs#L145) 仍接受可变引用，但组件仅读取父级传入的值。`changed()` 保持为 `false`。每次构建控件时都要启用受控模式。回调可省略，若需接收请求则在本次调用中提供。在 `ui.add` 返回后更新已确认值，下次绘制时再传入。
+每次构建控件时调用 [`controlled(true)`](../src/pickers.rs)。组件仍接收可变引用，但仅读取父级传入的值，`changed()` 保持为 `false`。需要接收请求时，在本次调用中设置 `on_value_change`。等 `ui.add` 返回后再写回已确认值，下次绘制时传入。
 
 下面的座位数选择器只检查本次 `ui.add` 收到的最后一个请求。若请求超过余量，父级保留原值。若业务需要逐次审核，可在回调中把每个请求写入队列。
 
@@ -46,16 +92,16 @@ fn seats(ui: &mut miuix::egui::Ui, confirmed: &mut i32, available: i32) {
 
 | 父级操作 | 滚轮表现 |
 | --- | --- |
-| [拒绝全部请求](../tests/number_picker_controlled.rs#L168) | 拖动时可预览其他行，停稳后回到父级传入的值。 |
-| [延迟或合并确认](../tests/number_picker_controlled.rs#L188) | 惯性期间，父级改传待确认的值，滚轮继续滚动，移除首个匹配项及之前的请求。 |
-| [覆盖当前选择](../tests/number_picker_controlled.rs#L204) | 惯性期间，父级改传一个既不在待确认队列中又不同于末次请求的值，会停止滚动并对齐新值。 |
-| [手指仍在拖动时改值](../tests/number_picker_controlled.rs#L252) | 预览继续跟随手指，停稳后按父级最新值对齐。 |
+| 拒绝全部请求 | 拖动时可预览其他行。停稳后回到父级确认值，下次拖动也从这个值开始。 |
+| 延迟或合并确认 | 惯性期间收到待确认的值时继续滚动，移除首个匹配项及之前的请求。 |
+| 覆盖当前选择 | 惯性期间传入一个既不在待确认队列中又不同于末次请求的值，会停止滚动并对齐新值。 |
+| 手指仍在拖动时改值 | 预览继续跟随手指，停稳后按父级最新值对齐。 |
 
-[确认匹配](../src/pickers/value.rs#L83)只比较按区间修正后的整数，重复传入相同值不会消耗队列。异步确认时应由父级过滤过期结果。比如确认 8 时已一并移除了 6 和 7，此后再传回 6 可能被视为外部改值。
+[确认匹配](../src/pickers/value.rs)只比较按区间修正后的整数，重复传入相同值不会消耗队列。异步确认时应由父级过滤过期结果。比如确认 8 时已一并移除了 6 和 7，此后再传回 6 可能被视为外部改值。
 
 ## 禁用和显示范围
 
-`ui.add_enabled` 可以在保留布局的同时关闭交互。下面用 [`labels`](../src/pickers.rs#L218) 从区间下界开始依次提供名称，缺少名称的项回退到数字。
+`ui.add_enabled` 可以在保留布局的同时关闭交互。下面用 [`labels`](../src/pickers.rs) 从区间下界开始依次提供名称，缺少名称的项回退到数字。
 
 ```rust
 fn weekday(ui: &mut miuix::egui::Ui, day: &mut i32, enabled: bool) {
@@ -69,16 +115,33 @@ fn weekday(ui: &mut miuix::egui::Ui, day: &mut i32, enabled: bool) {
 }
 ```
 
-- [惯性中禁用](../tests/number_picker_sync.rs#L211)会停止滚动并保留已提交值。重新启用后从该值继续操作。[更改范围](../tests/number_picker_sync.rs#L201)时，旧的拖动与惯性状态都会清除，滚轮按新范围重新定位。
-- [输入越界](../src/pickers/value.rs#L43)时按最近端点显示。只有启用的直接绑定会写回修正值，此时 `changed()` 可能为真，回调不会触发。空区间显示横线并保留原值。
-- 默认占满可用宽度，显示 5 行。`visible_item_count` 至少为 3，偶数向上取奇数。[`item_height`](../src/pickers.rs#L181) 设置相邻行中心间距，默认 42 个逻辑点。非正数和非有限值会被忽略，小于 1 的正数按 1 计算。取整前的总高度为 `(行数 − 1) × 间距 + 42`。
+- 惯性中禁用会停止滚动。直接绑定保留已提交值，受控模式回到最近的父级确认值。重新启用后从该值继续操作。更改区间时，旧的拖动与惯性状态会清除。
+- [输入越界](../src/pickers/value.rs)时按最近端点显示。只有启用的直接绑定会写回修正值，此时 `changed()` 可能为真，回调不会触发。空区间显示横线并保留原值。只有一个可选值时不可操作。
+- 循环支持负数和 `i32::MIN..=i32::MAX`。若业务代码需要计算非空区间长度，用 `i64::from(hi) - i64::from(lo) + 1`，完整区间共 2³² 项。控件仅绘制可见区域附近的标签。
+- 默认占满可用宽度，显示 5 行。`visible_item_count` 至少为 3，偶数向上取奇数。`item_height` 设置相邻行中心间距，默认 42 个逻辑点。非正数和非有限值会被忽略，小于 1 的正数按 1 计算。取整前的总高度为 `(行数 − 1) × 间距 + 42`。
 
 ## 输入与可访问性
 
-- [快速松手](../tests/number_picker_input.rs#L213)触发惯性时，滚轮在处理松手的当次绘制中就报告预测目标，与上次相同则跳过回调。之后经过各行可产生触觉反馈，动画本身不会再逐行请求改值。若要立即关窗，先处理松手事件并保存选值或确认请求。
-- 触摸轻点不会选行。鼠标默认可以点选可见行，`click_to_select(false)` 关闭点选，仍支持拖动、滚轮和键盘。惯性中[重新拖动](../tests/number_picker_input.rs#L251)会从当前可见行继续。
-- [获得焦点后](../src/pickers.rs#L544)，↑ 和 ↓ 分别减、加 1，Page Up 和 Page Down 分别减、加 10，Home 和 End 跳至下界和上界。循环默认关闭。
-- 非空区间通过 [`WidgetInfo::slider`](../src/pickers.rs#L930) 提供数值、可操作状态和带范围的标签。只有一个可选值时，滚轮不可操作。例如星期轮选中周三时，数值为 3，标签为 `周三, 1 - 7`。受控模式报告父级传入并按区间修正的值，预览行可以与它不同。
-- [焦点与选值测试](../src/pickers/input_tests.rs#L868)检查 egui 的辅助功能事件。实际朗读依赖宿主接入平台辅助功能服务。
+- 快速松手触发[惯性](../src/pickers/fling.rs)时，当次绘制就报告预测目标，与上次相同则跳过回调。之后经过各行可产生触觉反馈，动画本身不会再逐行请求改值。若要立即关窗，先处理松手事件并保存选值或确认请求。
+- 触摸轻点不会选行。设置 `click_to_select(false)` 关闭鼠标点选，仍支持拖动、滚轮和键盘。惯性中再次拖动，超过拖动阈值后从当前可见行继续。
+- 获得焦点后，↑ 和 ↓ 分别减、加 1，Page Up 和 Page Down 分别减、加 10，Home 和 End 跳至下界和上界。
+- 非空区间通过 `WidgetInfo::slider` 提供数值、可操作状态和带范围的标签。例如星期轮选中周三时，数值为 3，标签为 `周三, 1 - 7`。受控模式报告按区间修正的父级确认值。在焦点保持期间，单纯的预览和被拒绝的请求不会触发 `ValueChanged`。父级稍后确认新值时，控件可在下一次布局报告变化。实际朗读依赖宿主接入平台辅助功能服务。
 
-上游在 `c27bc93` 引入的九项桌面用例在 Rust 侧分为[拖动与松手](../tests/number_picker_input.rs)、[循环与同步](../tests/number_picker_sync.rs)和[拒绝请求](../tests/number_picker_controlled.rs)三组。逐帧比较方法见[控件交互复测](CONTROLS.md#逐帧复测数字选择器)，截图只能反映当帧画面，提交时机要看回调和绑定值。
+## 验证选值
+
+上游 [NumberPickerTest.kt 的九项用例](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-ui/src/desktopTest/kotlin/top/yukonga/miuix/kmp/basic/NumberPickerTest.kt)在 Rust 中对应以下三组公共接口测试。另有[多列与焦点测试](../tests/number_picker_columns.rs)验证布局重试和延迟确认。
+
+| 测试 | 核验行为 |
+| --- | --- |
+| [拖动与松手](../tests/number_picker_input.rs) | 按住时逐次报告、松手后立即关闭、停稳值与提交值一致、惯性中重新抓取 |
+| [循环与同步](../tests/number_picker_sync.rs) | 双向跨界、外部改值打断惯性、区间平移、禁用后重启 |
+| [拒绝请求](../tests/number_picker_controlled.rs) | 父级忽略请求后恢复原值 |
+
+在仓库根目录运行以下命令。[示例检查脚本](../tools/test-quickstarts.ps1)用仅直接依赖 `miuix` 的临时项目运行本文 Rust 代码块。
+
+```powershell
+cargo test --locked -p miuix --test number_picker_input --test number_picker_sync --test number_picker_controlled --test number_picker_columns
+./tools/test-quickstarts.ps1
+```
+
+[逐帧回放](CONTROLS.md#逐帧复测数字选择器)使用默认的 Time 模式和两位补零格式。`compose/picker-values.tsv` 保存选中时间和区域坐标。[Rust 回放](../desktop/src/demo/bar_snapshots/replay/controls.rs)从当帧实际绘制的 **Selected** 行读取 `HH∶mm`，在 `rust/picker-values.tsv` 中保存截图名和时间。两端都有读数时，[对照工具](../tools/compose-reference/controls.py)在 `metrics.json` 的 `pickerSelection` 中列出匹配数、总数和不一致的帧。旧版 Rust 只有 PNG 时，报告省略这项统计。读数一致仍可能存在滚轮位置或字形差异。

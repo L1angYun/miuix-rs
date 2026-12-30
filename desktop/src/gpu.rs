@@ -11,6 +11,7 @@ pub(crate) mod about;
 pub(crate) mod benchmark;
 #[path = "blur.rs"]
 mod blur;
+mod capabilities;
 pub(crate) mod surface_timing;
 pub(crate) use blur::search_fade::{begin_search_fade, end_search_fade};
 
@@ -331,12 +332,21 @@ pub struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
     renderer: Renderer,
+    pub(crate) generation: std::sync::Arc<miuix::RenderDevice>,
     blur: Option<blur::Blur>,
     about: about::Cache,
     png_targets: Option<Box<PngTargets>>,
     // Drained before presentation. Keep only CPU storage across frames.
     captures: Vec<blur::Capture>,
     clips: SceneClips,
+}
+
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        // A replay or another renderer can still hold a registration token
+        // after the backend has gone away, even without a loss callback.
+        self.generation.invalidate();
+    }
 }
 
 impl Gpu {
@@ -377,8 +387,23 @@ impl Gpu {
         } else {
             None
         };
+        let generation = miuix::RenderDevice::new(capabilities::probe(
+            &adapter,
+            &device,
+            format,
+            window.is_some(),
+        ));
+        // The backend callback can arrive after a new renderer has been
+        // registered with the same context. Retire only its own generation.
+        let owner = std::sync::Arc::downgrade(&generation);
+        device.set_device_lost_callback(move |_, _| {
+            if let Some(generation) = owner.upgrade() {
+                generation.invalidate();
+            }
+        });
         let renderer = Renderer::new(&device, format, None, 1, false);
         Ok(Self {
+            generation,
             surface_timing: None,
             window,
             dialog: None,
@@ -393,6 +418,27 @@ impl Gpu {
             captures: Vec::new(),
             clips: SceneClips::default(),
         })
+    }
+
+    fn capabilities(&mut self) -> Result<miuix::RenderCapabilities> {
+        if let Some(caps) = self.generation.capabilities() {
+            return Ok(caps);
+        }
+        // Drop the device-bound caches on the host thread. The backend's
+        // loss callback only marks the generation as retired.
+        self.png_targets = None;
+        self.captures.clear();
+        if let Some(mut blur) = self.blur.take() {
+            blur.release(&mut self.renderer);
+        }
+        self.about.release(&mut self.renderer);
+        Err("Graphics device lost".into())
+    }
+
+    pub(crate) fn context(&self) -> egui::Context {
+        let ctx = egui::Context::default();
+        self.generation.install(&ctx);
+        ctx
     }
 
     /// A second native surface for the same egui context and texture atlas.
@@ -438,6 +484,12 @@ impl Gpu {
         size: [u32; 2],
         dialog: bool,
     ) -> Result<Option<wgpu::SurfaceTexture>> {
+        // A zero-sized window remains suspended. Reject oversized surfaces
+        // before mutating their configuration or allocating any textures.
+        let caps = self.capabilities()?;
+        if !size.contains(&0) && !caps.texture_fits(size) {
+            return Err("Window dimensions exceed this device's texture limit".into());
+        }
         let (surface, missing) = if dialog {
             (self.dialog.as_mut(), "No dialog surface attached")
         } else {
@@ -448,6 +500,7 @@ impl Gpu {
             .as_ref()
             .map(|_| std::time::Instant::now());
         let frame = Self::acquire_surface(&self.device, surface, size, missing)?;
+        self.capabilities()?;
         if let (Some(stream), Some(start)) = (&mut self.surface_timing, started) {
             stream.acquired(
                 size,
@@ -492,17 +545,22 @@ impl Gpu {
         size: [u32; 2],
         ctx: &egui::Context,
         output: egui::FullOutput,
-    ) {
+    ) -> Result<()> {
         let timing = self.surface_timing.is_some();
         let paint = timing.then(std::time::Instant::now);
         self.paint(&frame.texture, size, ctx, output);
+        // Loss can occur between acquisition and submission (including
+        // shader compilation). Do not present a skipped draw or count it.
+        self.capabilities()?;
         let submit = timing.then(std::time::Instant::now);
         frame.present();
+        self.capabilities()?;
         if let (Some(stream), Some(start), Some(submitted)) =
             (&mut self.surface_timing, paint, submit)
         {
             stream.presented([start, submitted, std::time::Instant::now()]);
         }
+        Ok(())
     }
 
     fn paint(
@@ -535,6 +593,9 @@ impl Gpu {
         recorder: &mut impl blur::work::Recorder,
         readback: Option<wgpu::TexelCopyBufferInfo<'_>>,
     ) {
+        let Some(capabilities) = self.generation.capabilities() else {
+            return;
+        };
         let screen = ScreenDescriptor {
             size_in_pixels: size,
             pixels_per_point: output.pixels_per_point,
@@ -553,7 +614,7 @@ impl Gpu {
             &mut jobs,
         );
         let preview = ctx.data_mut(|d| d.remove_temp::<usize>(egui::Id::new("glass-material")));
-        let filters = if jobs.iter().any(blur::is_backdrop) {
+        let filters = if capabilities::prepare_backdrop(capabilities, size, &mut jobs) {
             let dark = ctx.style().visuals.dark_mode;
             let preset = preview.unwrap_or(0);
             let scheme = if preset == 0 {
@@ -638,7 +699,12 @@ impl Gpu {
         let mut resolve = None;
         if let Some(scene) = filters {
             let blur = self.blur.as_mut().expect("prepared blur");
-            resolve = blur.resolve_search(&self.device, &self.queue, &mut self.captures);
+            resolve = blur.resolve_search(
+                &self.generation,
+                &self.device,
+                &self.queue,
+                &mut self.captures,
+            );
             // Only mesh prefixes in this same frame can be extended. A callback
             // can change the framebuffer or draw outside its declared bounds.
             let mesh_only = !blur.full_region
@@ -706,8 +772,7 @@ impl Gpu {
                     rendered = mesh_only.then_some(capture.index);
                 }
                 if capture.direct.is_none() {
-                    // The filter only reads jobs starting at capture.index.
-                    blur.apply(&mut encoder, &mut jobs, capture, recorder);
+                    blur.apply(&mut encoder, capture, recorder);
                 }
             }
             clips.hide_prefix(&mut jobs, 0);
@@ -769,10 +834,10 @@ impl Gpu {
             return Err("PNG export requires a headless GPU".into());
         }
         let [width, height] = size;
-        let limits = self.device.limits();
-        if size.contains(&0) || width.max(height) > limits.max_texture_dimension_2d {
+        if !self.capabilities()?.texture_fits(size) {
             return Err("Invalid PNG dimensions for this device".into());
         }
+        let limits = self.device.limits();
         let row = 4 * width;
         let pitch = wgpu::util::align_to(row, wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let bytes = u64::from(pitch) * u64::from(height);
@@ -829,6 +894,7 @@ impl Gpu {
             &mut (),
             Some(destination),
         );
+        self.capabilities()?;
         let (tx, rx) = mpsc::channel();
         let slice = buffer.slice(..);
         slice.map_async(wgpu::MapMode::Read, move |result| {
@@ -841,6 +907,7 @@ impl Gpu {
             rgba.extend_from_slice(&line[..row as usize]);
         }
         buffer.unmap();
+        self.capabilities()?;
         self.png_targets = Some(targets);
         Ok(rgba)
     }
@@ -910,6 +977,9 @@ fn scene_extension_needed(
         !bounds.is_finite() || bounds.intersects(clip.expand(density.recip()))
     })
 }
+
+#[cfg(test)]
+mod material_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1630,10 +1700,53 @@ mod tests {
 
     #[test]
     #[ignore = "requires a wgpu adapter"]
+    fn dropping_renderer_retires_retained_generation() -> Result<()> {
+        let gpu = pollster::block_on(Gpu::new(None))?;
+        let ctx = gpu.context();
+        let held = gpu.generation.clone();
+        drop(gpu);
+        assert_eq!(held.capabilities(), None);
+        assert_eq!(miuix::RenderCapabilities::current(&ctx), None);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn device_loss_retires_reports_and_rejects_stale_readback() -> Result<()> {
+        let mut gpu = pollster::block_on(Gpu::new(None))?;
+        let old = gpu.context();
+        let reused = gpu.context();
+        let replacement = miuix::RenderDevice::new(gpu.capabilities()?);
+        replacement.install(&reused);
+
+        let frame = old.run(Default::default(), |_| {});
+        gpu.readback([8, 8], &old, frame)?;
+        assert!(gpu.png_targets.is_some());
+        gpu.blur = Some(blur::Blur::new(&gpu.device));
+        gpu.device.destroy();
+        // Deliver pending device-loss callbacks, including explicit destruction.
+        let _ = gpu.device.poll(wgpu::PollType::Wait);
+        assert_eq!(miuix::RenderCapabilities::current(&old), None);
+        assert_eq!(
+            miuix::RenderCapabilities::current(&reused),
+            replacement.capabilities()
+        );
+        assert!(gpu.capabilities().is_err());
+        assert!(gpu.png_targets.is_none() && gpu.blur.is_none());
+        let error = gpu.readback([8, 8], &old, Default::default()).unwrap_err();
+        assert_eq!(error.to_string(), "Graphics device lost");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
     fn popup_filter_keeps_physical_blur_and_applies_opacity_to_the_group() -> Result<()> {
         let mut gpu = pollster::block_on(Gpu::new(None))?;
+        assert_eq!(gpu.capabilities()?.target, miuix::RenderTarget::Offscreen);
+        assert!(gpu.capabilities()?.can_capture([320, 256]));
         let mut render = |density: f32| -> Result<Vec<u8>> {
-            let ctx = egui::Context::default();
+            let ctx = gpu.context();
+            assert!(miuix::is_render_effect_supported(&ctx));
             let rect =
                 |x0, y0, x1, y1| Rect::from_min_max(pos2(x0, y0) / density, pos2(x1, y1) / density);
             let screen = rect(0., 0., 320., 256.);

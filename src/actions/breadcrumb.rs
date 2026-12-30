@@ -10,10 +10,15 @@ use crate::{
 };
 use egui::{
     Align, Color32, CursorIcon, Galley, Id, Key, Layout, Margin, Rect, Response, ScrollArea, Sense,
-    Shape, Ui, UiBuilder, Widget, WidgetInfo, WidgetType, pos2, scroll_area::ScrollBarVisibility,
-    text::TextWrapping, vec2,
+    Shape, Ui, UiBuilder, Widget, WidgetInfo, WidgetType,
+    cache::FramePublisher,
+    epaint::{TextureAtlas, mutex::Mutex},
+    pos2,
+    scroll_area::ScrollBarVisibility,
+    text::TextWrapping,
+    vec2,
 };
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 mod state;
 pub use state::BreadcrumbBarState;
@@ -239,9 +244,30 @@ struct Segment {
     label: Arc<Galley>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct SegmentStyle {
+    normal: TextStyle,
+    highlight: Option<usize>,
+    max_width: f32,
+    enabled: bool,
+    colors: BreadcrumbBarColors,
+    density: f32,
+    platform: bool,
+}
+
+// Each bar keeps just its last path. The atlas guard prevents reusing glyph
+// UVs after font replacement, even at the same density and with the same text.
+#[derive(Clone)]
+struct CachedPath {
+    atlas: Weak<Mutex<TextureAtlas>>,
+    style: SegmentStyle,
+    segments: Arc<[Segment]>,
+}
+
+type Paths = FramePublisher<Id, CachedPath>;
+
 impl BreadcrumbBar<'_> {
-    fn layout(&self, ui: &Ui, enabled: bool, colors: BreadcrumbBarColors) -> Vec<Segment> {
-        let mut x = 0.;
+    fn layout(&self, ui: &Ui, enabled: bool, colors: BreadcrumbBarColors) -> Arc<[Segment]> {
         // BreadcrumbBar.kt overrides only fontSize and fontWeight on Text.
         // The line height still comes from the enclosing main text style.
         let styles = TextStyles::of(ui);
@@ -250,9 +276,47 @@ impl BreadcrumbBar<'_> {
             font_weight: FontWeight::Normal,
             ..styles.main
         };
+        let style = SegmentStyle {
+            normal,
+            highlight: self.highlight,
+            max_width: self.max_width,
+            enabled,
+            colors,
+            density: ui.pixels_per_point(),
+            platform: crate::typography::uses_platform_metrics(ui),
+        };
+        let id = self
+            .id
+            .map_or(ui.next_auto_id(), |id| ui.make_persistent_id(id));
+        let atlas = ui.fonts(|fonts| fonts.texture_atlas());
+        // Scroll, RTL, margins and the outer viewport only place segments.
+        // Compare display labels directly, including the elided suffix.
+        let hit = ui.memory_mut(|memory| {
+            let paths = memory.caches.cache::<Paths>();
+            let path = paths.get(&id)?;
+            if path.style != style
+                || !std::ptr::eq(path.atlas.as_ptr(), Arc::as_ptr(&atlas))
+                || path.segments.len() != self.items.len()
+                || path
+                    .segments
+                    .iter()
+                    .enumerate()
+                    .any(|(i, s)| s.label.text() != self.items.label(i))
+            {
+                return None;
+            }
+            let path = path.clone();
+            let items = path.segments.clone();
+            paths.set(id, path);
+            Some(items)
+        });
+        if let Some(items) = hit {
+            return items;
+        }
+        let mut x = 0.;
         let padding = 2. * Self::ITEM_HORIZONTAL_PADDING;
         let available = (self.max_width - padding).max(0.);
-        (0..self.items.len())
+        let items: Arc<[Segment]> = (0..self.items.len())
             .map(|index| {
                 let highlighted = self.highlight == Some(index);
                 let style = if highlighted { normal.medium() } else { normal };
@@ -284,7 +348,16 @@ impl BreadcrumbBar<'_> {
                     label,
                 }
             })
-            .collect()
+            .collect();
+        ui.memory_mut(|memory| {
+            let path = CachedPath {
+                atlas: Arc::downgrade(&atlas),
+                style,
+                segments: items.clone(),
+            };
+            memory.caches.cache::<Paths>().set(id, path);
+        });
+        items
     }
 }
 

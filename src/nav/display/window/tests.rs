@@ -52,6 +52,208 @@ fn aliases() -> Vec<Event> {
 }
 
 #[test]
+fn absolute_component_updates_keep_the_first_touch_through_cancellation() {
+    use crate::nav::{NavBackGesture, NavSwipeDirection};
+    let ctx = Context::default();
+    frame(&ctx, 0., true);
+    let window = WindowNavigationEventScope::new(&ctx);
+    let mut updates = Vec::new();
+    let mut editor = window.predictive_back_handler_with_gesture(|update| updates.push(update));
+    let start = event(0., 65., 10);
+    assert!(editor.begin_sample(start.with_touch_x(f32::NAN)).is_none());
+    let first = editor.begin_sample(start.with_touch_x(510.)).unwrap();
+    let moved = event(1.1, 80., 20);
+    assert!(editor.progress_sample(first, moved.with_touch_x(440.)));
+    assert!(!editor.progress_sample(first, moved.with_touch_x(f32::INFINITY)));
+    editor.set_enabled(false);
+    assert!(!editor.finish(first, true));
+    editor.set_enabled(true);
+    let second = editor.begin(NavBackEvent::default()).unwrap();
+    assert!(!editor.progress_sample(first, moved.with_touch_x(10.)));
+    assert!(editor.finish(second, true));
+    assert!(editor.back());
+    drop(editor);
+
+    assert_eq!(updates.len(), 6);
+    assert_eq!(updates[0].action, NavBackAction::Progress(start));
+    assert_eq!(
+        updates[1].action,
+        NavBackAction::Progress(event(0.999, 80., 20))
+    );
+    let gesture = updates[1].gesture.unwrap();
+    assert_eq!(
+        gesture,
+        NavBackGesture {
+            progress: 0.999,
+            swipe_edge: CrossActivityEdge::Right,
+            initial_touch_x: Some(510.),
+            initial_touch_y: 65.,
+            touch_x: Some(440.),
+            touch_y: 80.,
+        }
+    );
+    assert_eq!(gesture.direction(), Some(NavSwipeDirection::RightToLeft));
+    assert_eq!(
+        updates[2],
+        NavBackUpdate {
+            action: NavBackAction::Cancel,
+            gesture: Some(gesture)
+        }
+    );
+    assert_eq!(updates[3].gesture.unwrap().direction(), None);
+    assert_eq!(updates[4].action, NavBackAction::Commit);
+    assert_eq!(updates[4].gesture, updates[3].gesture);
+    assert_eq!(
+        updates[5],
+        NavBackUpdate {
+            action: NavBackAction::Commit,
+            gesture: None
+        }
+    );
+}
+
+#[test]
+fn local_stream_preserves_missing_x_and_freezes_the_reversed_gesture() {
+    use crate::nav::NavSwipeDirection;
+    let ctx = Context::default();
+    frame(&ctx, 0., true);
+    let (mut display, mut nav) = stack();
+    display.swipe_direction = NavSwipeDirection::BottomToTop;
+    let mut stream = display.begin_predictive_back_stream(&ctx, &nav).unwrap();
+    let id = display.current_id().unwrap();
+    let left = |progress, y, t| NavBackEvent {
+        swipe_edge: CrossActivityEdge::Left,
+        ..event(progress, y, t)
+    };
+    assert!(!stream.progress_sample(&mut display, &ctx, left(0., 8., 5).with_touch_x(f32::NAN)));
+    assert!(stream.progress(&mut display, &ctx, left(0.6, 40., 10)));
+    assert!(stream.progress_sample(&mut display, &ctx, left(0.4, 48., 20).with_touch_x(90.)));
+    let gesture = display.predictive_gesture().unwrap();
+    assert_eq!(gesture.direction(), Some(NavSwipeDirection::LeftToRight));
+    assert_eq!(gesture.initial_touch_x, None);
+    assert_eq!(gesture.initial_touch_y, 40.);
+    assert_eq!(gesture.touch_x, Some(90.));
+    assert_eq!(gesture.touch_y, 48.);
+    assert!(!stream.finish(&mut display, &ctx, &mut nav, true));
+    let page = display.transition_context(id).unwrap();
+    assert_eq!(page.scope.phase, NavPhase::Cancel);
+    assert_eq!(page.predictive, Some(gesture));
+    assert!(page.swipe.is_none());
+    assert_eq!(nav.current(), Some(&1));
+    frame(&ctx, 1., true);
+    display.update(&ctx, &mut nav, ctx.screen_rect(), true);
+    assert!(display.predictive_gesture().is_none());
+    assert!(display.transition_context(id).unwrap().predictive.is_none());
+}
+
+#[test]
+fn custom_multi_pop_freezes_the_sample_until_the_original_exit_only() {
+    use crate::nav::{
+        NavGraphicsTransition, NavMotion, NavSettleSpec, NavTransform, NavTransition,
+    };
+    use std::time::Duration;
+
+    static LINEAR: NavGraphicsTransition = NavGraphicsTransition {
+        motion: NavMotion {
+            programmatic: NavSettleSpec::linear(Duration::from_secs(1)),
+            ..NavMotion::DEFAULT
+        },
+        ..NavGraphicsTransition::new(|_| NavTransform::default())
+    };
+    let ctx = Context::default();
+    frame(&ctx, 0., true);
+    let (mut display, mut nav) = stack();
+    nav.push(2);
+    display.transition = Some(NavTransition::Custom(&LINEAR).into());
+    display.set_on_back(|nav| nav.pop_until(|key| *key == 0));
+    let mut stream = display.begin_predictive_back_stream(&ctx, &nav).unwrap();
+    let owner = display.current_id().unwrap();
+    assert!(stream.progress_sample(&mut display, &ctx, event(0.5, 50., 10).with_touch_x(90.)));
+    let sample = display.predictive_gesture().unwrap();
+    assert!(stream.finish(&mut display, &ctx, &mut nav, true));
+    assert_eq!(nav.back_stack, [0]);
+    assert_eq!(
+        display.transition_context(owner).unwrap().predictive,
+        Some(sample)
+    );
+
+    frame(&ctx, 0.5, true);
+    display.update(&ctx, &mut nav, ctx.screen_rect(), true);
+    assert!(!display.contains(owner));
+    assert!(display.layers().any(|layer| layer.removing));
+    assert_eq!(display.predictive_gesture(), None);
+}
+
+#[test]
+fn replacing_the_top_in_a_back_handler_drops_the_sample() {
+    let ctx = Context::default();
+    frame(&ctx, 0., true);
+    let (mut display, mut nav) = stack();
+    display.set_on_back(|nav| nav.replace(2));
+    let mut stream = display.begin_predictive_back_stream(&ctx, &nav).unwrap();
+    let old = display.current_id().unwrap();
+    assert!(stream.progress(&mut display, &ctx, event(0.5, 50., 10)));
+    assert!(!stream.finish(&mut display, &ctx, &mut nav, true));
+    assert_eq!(nav.back_stack, [0, 2]);
+    assert!(!display.contains(old));
+    assert_eq!(display.predictive_gesture(), None);
+}
+
+#[test]
+fn bridged_positions_use_source_pixels_and_survive_the_exiting_route() {
+    let source = Context::default();
+    source.set_pixels_per_point(2.);
+    frame(&source, 30., true);
+    let target = Context::default();
+    frame(&target, 0., false);
+    let mut bridge = WindowNavigationEventScope::new(&target)
+        .bridge_from(&source)
+        .unwrap();
+    let (mut display, mut nav) = stack();
+    let start = event(0., 100., 10);
+    assert!(
+        bridge
+            .begin_sample(&mut display, &nav, start.with_touch_x(f32::NAN))
+            .is_none()
+    );
+    assert_eq!(display.driver().phase(), NavPhase::Idle);
+    let session = bridge
+        .begin_sample(&mut display, &nav, start.with_touch_x(800.))
+        .unwrap();
+    let id = display.current_id().unwrap();
+    assert!(bridge.progress_sample(
+        session,
+        &mut display,
+        event(0.4, 130., 40).with_touch_x(720.)
+    ));
+    assert!(bridge.progress_sample(
+        session,
+        &mut display,
+        event(0.4, 130., 60).with_touch_x(690.)
+    ));
+    assert!(bridge.finish(session, &mut display, &mut nav, true));
+    let page = display.transition_context(id).unwrap();
+    assert!(page.scope.removing);
+    assert_eq!(page.scope.phase, NavPhase::Commit);
+    assert_eq!(
+        page.scope.gesture.unwrap().touch_delta_y,
+        30. / source.pixels_per_point()
+    );
+    let absolute = page.predictive.unwrap();
+    assert_eq!(
+        (absolute.initial_touch_x, absolute.initial_touch_y),
+        (Some(800.), 100.)
+    );
+    assert_eq!((absolute.touch_x, absolute.touch_y), (Some(690.), 130.));
+    assert!(!bridge.progress_sample(session, &mut display, start.with_touch_x(0.)));
+    assert_eq!(display.predictive_gesture(), Some(absolute));
+    frame(&target, 1., true);
+    display.update(&target, &mut nav, target.screen_rect(), true);
+    assert!(display.predictive_gesture().is_none());
+    assert!(display.transition_context(id).is_none());
+}
+
+#[test]
 fn component_preview_rejects_late_callbacks_after_cancellation_and_reentry() {
     use NavBackAction::{Cancel, Commit, Progress};
 

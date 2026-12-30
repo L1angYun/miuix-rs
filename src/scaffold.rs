@@ -39,7 +39,7 @@ use egui::{
     vec2,
 };
 
-use crate::{Palette, geometry::squircle_points_with_extension};
+use crate::{Palette, SafeInsets, geometry::squircle_points_with_extension};
 
 /// Position above the bottom bar, or over it for `EndOverlay`.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -120,7 +120,7 @@ type Content<'a> = Box<dyn FnOnce(&mut Ui) + 'a>;
 #[derive(Default)]
 #[must_use = "call show(ui, ...) to lay out the page"]
 pub struct Scaffold<'a> {
-    insets: Margin,
+    insets: Option<SafeInsets>,
     background: Option<Color32>,
     rtl: Option<bool>,
     top: Option<(f32, Content<'a>)>,
@@ -169,7 +169,22 @@ fn viewport(ui: &mut Ui) -> (Rect, Response) {
 }
 
 fn slot<R>(ui: &mut Ui, id: Id, rect: Rect, draw: impl FnOnce(&mut Ui) -> R) -> R {
-    let mut child = ui.new_child(UiBuilder::new().id_salt(id).max_rect(rect));
+    slot_with_info(ui, id, rect, egui::UiStackInfo::default(), draw)
+}
+
+fn slot_with_info<R>(
+    ui: &mut Ui,
+    id: Id,
+    rect: Rect,
+    info: egui::UiStackInfo,
+    draw: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let mut child = ui.new_child(
+        UiBuilder::new()
+            .id_salt(id)
+            .max_rect(rect)
+            .ui_stack_info(info),
+    );
     child.shrink_clip_rect(rect);
     draw(&mut child)
 }
@@ -179,10 +194,17 @@ impl<'a> Scaffold<'a> {
         Self::default()
     }
 
-    /// Bars consume their own top or bottom inset. Horizontal insets apply to
+    /// Override the remaining [crate::WindowInsets] for this scaffold.
+    /// Pass [Margin::ZERO] for an edge-to-edge body. Bars consume their own
+    /// top or bottom inset. Horizontal insets apply to
     /// the body and floating items, leaving the bars edge-to-edge.
     pub fn content_window_insets(mut self, insets: Margin) -> Self {
-        self.insets = insets;
+        self.insets = Some(SafeInsets {
+            left: f32::from(insets.left),
+            top: f32::from(insets.top),
+            right: f32::from(insets.right),
+            bottom: f32::from(insets.bottom),
+        });
         self
     }
     pub fn container_color(mut self, color: Color32) -> Self {
@@ -247,14 +269,15 @@ impl<'a> Scaffold<'a> {
         let rtl = self
             .rtl
             .unwrap_or_else(|| ui.layout().prefer_right_to_left());
-        ui.painter().rect_filled(
-            page,
-            0.,
-            self.background
-                .unwrap_or_else(|| Palette::of(ui).page_surface),
-        );
-        let left = extent(self.insets.left as f32, page.width());
-        let right = extent(self.insets.right as f32, page.width() - left);
+        let palette = Palette::of(ui);
+        ui.painter()
+            .rect_filled(page, 0., self.background.unwrap_or(palette.page_surface));
+        let scope = crate::window::insets::Scope::of(ui);
+        let insets = self
+            .insets
+            .unwrap_or_else(|| scope.map(|s| s.remaining(ui)).unwrap_or_default());
+        let left = extent(insets.left, page.width());
+        let right = extent(insets.right, page.width() - left);
         let top = extent(self.top.as_ref().map_or(0., |s| s.0), page.height());
         let bottom = extent(
             self.bottom.as_ref().map_or(0., |s| s.0),
@@ -266,21 +289,18 @@ impl<'a> Scaffold<'a> {
         let start = if top > 0. {
             top
         } else {
-            extent(self.insets.top as f32, page.height() - bottom)
+            extent(insets.top, page.height() - bottom)
         };
         let end = if bottom > 0. {
             bottom
         } else {
-            extent(self.insets.bottom as f32, page.height() - start)
+            extent(insets.bottom, page.height() - start)
         };
         let body = Rect::from_min_max(page.min + vec2(left, start), page.max - vec2(right, end));
         let mut floating = body;
-        floating.min.y = page.top() + top + extent(self.insets.top as f32, page.height() - top);
-        floating.max.y = page.bottom()
-            - extent(
-                self.insets.bottom as f32,
-                (page.bottom() - floating.top()).max(0.),
-            );
+        floating.min.y = page.top() + top + extent(insets.top, page.height() - top);
+        floating.max.y =
+            page.bottom() - extent(insets.bottom, (page.bottom() - floating.top()).max(0.));
         let floating_toolbar = self
             .toolbar
             .as_ref()
@@ -309,12 +329,29 @@ impl<'a> Scaffold<'a> {
                 .max_rect(page)
                 .layout(Layout::top_down(if rtl { Align::Max } else { Align::Min }))
                 .ui_stack_info(
-                    egui::UiStackInfo::default()
+                    crate::text::content_scope()
                         .with_tag_value("miuix.scaffold.bounds", page.intersect(ui.clip_rect())),
                 ),
         );
+        // Scaffold.kt wraps all slots, including the popup host, in a
+        // Surface. Its onSurface ink is independent of the page fill.
+        if host.visuals().override_text_color != Some(palette.on_surface) {
+            host.visuals_mut().override_text_color = Some(palette.on_surface);
+        }
         let ui = &mut host;
-        let inner = slot(ui, id.with("body"), body, content);
+        // Only the body consumes its padding. Bars and popup hosts retain
+        // the original root edges, even on a translated navigation page.
+        let body_info = scope
+            .map(|s| {
+                s.consume(SafeInsets {
+                    left,
+                    right,
+                    top: start,
+                    bottom: end,
+                })
+            })
+            .unwrap_or_default();
+        let inner = slot_with_info(ui, id.with("body"), body, body_info, content);
         if let (Some(rect), Some((_, draw))) = (top_bar, self.top) {
             slot(ui, id.with("top"), rect, draw);
         }
@@ -346,12 +383,13 @@ impl<'a> Scaffold<'a> {
     }
 }
 
+mod fling;
 #[cfg(test)]
 mod floating_tests;
 mod overscroll;
 mod pull;
 mod scrollbar;
-pub use overscroll::{OverscrollArea, OverscrollAreaOutput};
+pub use overscroll::{OverscrollArea, OverscrollAreaOutput, OverscrollEffect, OverscrollState};
 pub use scrollbar::*;
 
 fn scroll_area(id: Id, horizontal: bool) -> ScrollArea {
@@ -390,6 +428,8 @@ pub struct PullToRefreshState {
     offset: f32,
     content_extent: f32,
     velocity: f32,
+    spline: Option<fling::Spline>,
+    pending_header: f32,
     spring_velocity: f32,
     spring_time: Option<f64>,
     completed: f64,
@@ -750,6 +790,31 @@ mod tests {
             button: PointerButton::Primary,
             modifiers: Modifiers::NONE,
         }
+    }
+
+    #[test]
+    fn scaffold_provides_surface_ink_to_every_slot_and_restores_the_parent() {
+        let ctx = Context::default();
+        let palette = Palette::DARK;
+        palette.apply(&ctx);
+        frame(&ctx, vec![], |ui| {
+            assert_eq!(crate::content_color(ui), palette.on_background);
+            let check = |ui: &mut Ui| {
+                assert_eq!(crate::content_color(ui), palette.on_surface);
+                let line = crate::Text::new("Value").layout(ui, Vec2::INFINITY);
+                assert_eq!(line.galley.job.sections[0].format.color, palette.on_surface);
+            };
+            Scaffold::new()
+                .container_color(Color32::BLACK)
+                .top_bar(52., check)
+                .bottom_bar(56., check)
+                .floating_action_button(FabPosition::End, check)
+                .snackbar(vec2(280., 48.), check)
+                .floating_toolbar(ToolbarPosition::BottomCenter, vec2(170., 48.), check)
+                .popup_host(check)
+                .show(ui, check);
+            assert_eq!(crate::content_color(ui), palette.on_background);
+        });
     }
 
     #[test]

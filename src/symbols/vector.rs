@@ -1,10 +1,160 @@
 // Copyright 2026, compose-miuix-ui contributors
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Quarter-pixel y quantization for small desktop ImageVector masks.
-//! This is a coverage approximation, not an implementation of Skia.
+//! Static vector snapshots of built-in symbols, with unflattened quadratic curves.
+//! Adapted from Miuix Symbol.kt and SymbolOutline.kt (Apache-2.0).
 
-use super::{Point, Rasterizer, point};
+use super::{
+    ASCENT, EM_HEIGHT, OUTLINES, Point, Rasterizer, Symbol, clamp_weight, point, short, variation,
+};
+use egui::{Color32, Pos2, Vec2, pos2, vec2};
+use std::fmt::Write as _;
+
+/// Absolute coordinates in the symbol's native, Y-down viewport.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PathNode {
+    MoveTo(Pos2),
+    LineTo(Pos2),
+    /// Quadratic control point followed by the endpoint.
+    QuadTo(Pos2, Pos2),
+    Close,
+}
+
+/// A single nonzero-filled path. Keep all contours together to preserve holes.
+/// Coordinates can extend beyond the viewport. No automatic RTL mirroring is applied.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImageVector {
+    /// Upstream display name, with the weight truncated to an integer.
+    /// Distinct fractional weights can share a name.
+    pub name: String,
+    /// Exact clamped weight used to compute the outline and advance.
+    pub weight: f32,
+    /// Intrinsic dimensions in logical points.
+    pub default_size: Vec2,
+    /// Weighted advance and em height in design units.
+    pub viewport: Vec2,
+    pub fill: Color32,
+    pub nodes: Vec<PathNode>,
+}
+
+impl Symbol {
+    /// Export a static outline at a continuous weight, with a default height of 24.
+    /// Values are clamped to 150–700 and NaN selects Regular. No painter is required.
+    ///
+    /// ```
+    /// use miuix::{Symbol, symbols::SymbolWeights};
+    /// let image = Symbol::Font.to_image_vector(SymbolWeights::MEDIUM).with_default_size(56.);
+    /// assert_eq!(image.name, "Font@430");
+    /// assert!(image.to_svg().contains("viewBox=\"0 0 1330 1330\""));
+    /// ```
+    #[must_use]
+    pub fn to_image_vector(self, weight: f32) -> ImageVector {
+        let weight = clamp_weight(weight);
+        let (delta, factor) = variation(weight);
+        let bytes = &OUTLINES[self.offset()..];
+        let count = short(bytes, 6) as usize;
+        let points = &bytes[8 + 2 * count..];
+        let at = |i: usize| {
+            let p = &points[13 * i..];
+            let coord = |j| f32::from(short(p, j)) + f32::from(short(p, j + 2 * delta)) * factor;
+            (pos2(coord(1), ASCENT - coord(3)), p[0] != 0)
+        };
+        let total = short(bytes, 6 + 2 * count) as usize;
+        let mut nodes = Vec::with_capacity(total + 2 * count);
+        let mut first = 0;
+        for c in 0..count {
+            let end = short(bytes, 8 + 2 * c) as usize;
+            if end - first >= 2 {
+                append_contour(&mut nodes, first, end, at);
+            }
+            first = end;
+        }
+        let viewport = vec2(self.advance_width_at(weight).max(1.0), EM_HEIGHT);
+        ImageVector {
+            name: format!("{}@{}", self.name(), weight as u32),
+            weight,
+            default_size: vec2(24.0 * (viewport.x / viewport.y), 24.0),
+            viewport,
+            fill: self.default_color().unwrap_or(Color32::BLACK),
+            nodes,
+        }
+    }
+}
+
+fn append_contour(
+    nodes: &mut Vec<PathNode>,
+    first: usize,
+    end: usize,
+    at: impl Fn(usize) -> (Pos2, bool),
+) {
+    use PathNode::*;
+    let midpoint = |a: Pos2, b: Pos2| pos2((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+    let (a, on_a) = at(first);
+    let (b, on_b) = at(end - 1);
+    let (start, range) = if on_a {
+        (a, first + 1..end)
+    } else if on_b {
+        (b, first..end - 1)
+    } else {
+        (midpoint(a, b), first..end)
+    };
+    nodes.push(MoveTo(start));
+    let mut control = None;
+    for (p, on) in range.map(at) {
+        if on {
+            nodes.push(match control.take() {
+                Some(ctrl) => QuadTo(ctrl, p),
+                None => LineTo(p),
+            });
+        } else if let Some(ctrl) = control.replace(p) {
+            nodes.push(QuadTo(ctrl, midpoint(ctrl, p)));
+        }
+    }
+    if let Some(ctrl) = control {
+        nodes.push(QuadTo(ctrl, start));
+    }
+    nodes.push(Close);
+}
+
+impl ImageVector {
+    /// Set the intrinsic height, preserving the weighted aspect ratio.
+    /// Invalid sizes leave the current dimensions unchanged.
+    #[must_use]
+    pub fn with_default_size(mut self, height: f32) -> Self {
+        let size = vec2(height * (self.viewport.x / self.viewport.y), height);
+        if size.is_finite() && size.min_elem() > 0.0 {
+            self.default_size = size;
+        }
+        self
+    }
+
+    /// Serialize the snapshot as a standalone SVG with one compound path.
+    pub fn to_svg(&self) -> String {
+        let [r, g, b, a] = self.fill.to_srgba_unmultiplied();
+        let mut svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{}" height="{}" viewBox="0 0 {} {}"><path fill="#{r:02x}{g:02x}{b:02x}" fill-opacity="{}" fill-rule="nonzero" d=""##,
+            self.default_size.x,
+            self.default_size.y,
+            self.viewport.x,
+            self.viewport.y,
+            f32::from(a) / 255.0,
+        );
+        for node in &self.nodes {
+            match node {
+                PathNode::MoveTo(p) => write!(svg, "M{} {}", p.x, p.y),
+                PathNode::LineTo(p) => write!(svg, "L{} {}", p.x, p.y),
+                PathNode::QuadTo(c, p) => write!(svg, "Q{} {} {} {}", c.x, c.y, p.x, p.y),
+                PathNode::Close => svg.write_char('Z'),
+            }
+            .expect("writing to a String");
+        }
+        svg.push_str("\"/></svg>");
+        svg
+    }
+}
+
+// Small desktop masks use quarter-pixel y quantization. Exported paths retain
+// the native coordinates before this coverage approximation.
 
 fn snap(y: f32) -> f32 {
     (y * 4.0).round() * 0.25
@@ -80,7 +230,104 @@ fn monotone(raster: &mut Rasterizer, a: Point, b: Point, c: Point) {
 #[cfg(test)]
 mod tests {
     use super::super::{Coverage, REGULAR, Symbol};
-    use egui::{Context, Vec2};
+    use super::{PathNode::*, append_contour};
+    use egui::{Color32, Context, Vec2, pos2, vec2};
+
+    #[test]
+    fn search_exports_the_lens_and_its_counter_as_one_nonzero_path() {
+        let image = Symbol::Search.to_image_vector(REGULAR);
+        assert_eq!(image.default_size, Vec2::splat(24.0));
+        assert_eq!(image.fill, Color32::BLACK);
+        // Both contours start at the bottom. Opposite initial directions
+        // preserve the hollow lens when the nonzero winding rule is used.
+        let svg = image.to_svg();
+        assert_eq!(svg.matches("<path ").count(), 1);
+        assert!(svg.contains("fill-rule=\"nonzero\""));
+        assert!(svg.contains("M564 967Q624 967 680.5 950"));
+        assert!(svg.contains("ZM564 882Q478 882 405 839.5"));
+        assert!(svg.ends_with("Z\"/></svg>"));
+        assert_eq!(svg.matches('Z').count(), 2);
+    }
+
+    #[test]
+    fn all_off_curve_contours_start_and_end_at_the_implied_midpoint() {
+        let points = [
+            pos2(0., 50.),
+            pos2(50., 0.),
+            pos2(100., 50.),
+            pos2(50., 100.),
+        ];
+        let mut nodes = Vec::new();
+        append_contour(&mut nodes, 0, points.len(), |i| (points[i], false));
+        let start = pos2(25., 75.);
+        assert_eq!(nodes.len(), 6);
+        assert_eq!(nodes[0], MoveTo(start));
+        assert_eq!(nodes[1], QuadTo(points[0], pos2(25., 25.)));
+        assert_eq!(nodes[4], QuadTo(points[3], start));
+        assert_eq!(nodes[5], Close);
+    }
+
+    #[test]
+    fn names_do_not_coalesce_fractional_weights_or_identical_outlines() {
+        let a = Symbol::Font.to_image_vector(330.25);
+        let b = Symbol::Font.to_image_vector(330.75);
+        assert_eq!(a.name, "Font@330");
+        assert_eq!(a.name, b.name);
+        assert_ne!(a.weight, b.weight);
+        assert_ne!(a.nodes, b.nodes);
+        let a = Symbol::Battery40Charging.to_image_vector(REGULAR);
+        let b = Symbol::Battery50Charging.to_image_vector(REGULAR);
+        assert_ne!(a.name, b.name);
+        assert_eq!(a.nodes, b.nodes);
+    }
+
+    #[test]
+    fn export_preserves_native_color_and_uses_the_weighted_advance() {
+        let red = Symbol::FavoritesFill.to_image_vector(REGULAR);
+        assert!(red.to_svg().contains("fill=\"#fa382e\""));
+        let wide = Symbol::SpeedPlayback0Point5x;
+        let image = wide.to_image_vector(515.).with_default_size(42.);
+        assert_eq!(image.viewport, vec2(1945., 1330.));
+        assert_eq!(image.default_size, vec2(42. * (1945. / 1330.), 42.));
+        assert!(Symbol::Next.to_image_vector(REGULAR).default_size.x < 24.);
+        assert_eq!(image.clone().with_default_size(f32::NAN), image);
+        assert_eq!(
+            wide.to_image_vector(f32::NAN),
+            wide.to_image_vector(REGULAR)
+        );
+        assert_eq!(
+            wide.to_image_vector(f32::INFINITY),
+            wide.to_image_vector(700.)
+        );
+        assert_eq!(
+            wide.to_image_vector(f32::NEG_INFINITY),
+            wide.to_image_vector(150.)
+        );
+        assert_eq!(
+            Symbol::Font.to_image_vector(150.).nodes[0],
+            MoveTo(pos2(197., 998.))
+        );
+        assert_eq!(
+            Symbol::Font.to_image_vector(700.).nodes[0],
+            MoveTo(pos2(96., 1018.))
+        );
+    }
+
+    #[test]
+    fn catalog_exports_closed_contours_at_both_weight_extremes() {
+        for &symbol in Symbol::ALL {
+            let thin = symbol.to_image_vector(150.);
+            let bold = symbol.to_image_vector(700.);
+            assert_eq!(thin.nodes.len(), bold.nodes.len(), "{symbol:?}");
+            for image in [thin, bold] {
+                assert!(matches!(image.nodes.first(), Some(MoveTo(_))));
+                assert!(matches!(image.nodes.last(), Some(Close)));
+                for contour in image.nodes.split_inclusive(|node| *node == Close) {
+                    assert!(matches!(contour, [MoveTo(_), .., Close]));
+                }
+            }
+        }
+    }
 
     #[test]
     fn desktop_coverage_preserves_shared_edges_and_interior_y_extrema() {

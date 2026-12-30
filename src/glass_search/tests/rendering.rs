@@ -255,6 +255,241 @@ fn both_pills_capture_results_once_before_the_band_and_their_solid_fills() {
 }
 
 #[test]
+fn constrained_icons_keep_their_height_before_fitting_and_layer_scaling() {
+    for rtl in [false, true] {
+        let overlay = GlassSearchOverlay::new("tight icons")
+            .horizontal_insets(190., 194.)
+            .right_to_left(rtl)
+            .backdrop_texture(TextureId::User(928))
+            .stroke(false)
+            .shadow(false);
+        let rect = Rect::from_min_size(pos2(20., 20.), vec2(44., 44.));
+        let (lens, text, _) = overlay.editor_parts(rect, false, 1.25);
+        assert_eq!(lens.size(), vec2(12., 28.));
+        assert_eq!(text.width(), 0.);
+        let ctx = Context::default();
+        let screen = raw(vec![]).screen_rect.unwrap();
+        let (field, full) = overlay.rectangles(screen, 1., 1.);
+        assert_eq!(field.width(), 0.);
+        assert_eq!(full, Rect::from_min_size(pos2(202., 4.), vec2(12., 44.)));
+        let mut previous = None;
+        for progress in [0.5, 1.] {
+            let (_, target) = overlay.rectangles(screen, progress, 1.);
+            let shift = 66. * (1. - progress) * if rtl { -1. } else { 1. };
+            assert_eq!(target.center(), full.center() + vec2(shift, 0.));
+            assert_eq!(target.size(), full.size() * progress);
+            let out = ctx.run(raw(vec![]), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let hit = button(ui, target, Id::new("cancel"), "Cancel");
+                    let colors = Colors::of(ui);
+                    overlay.paint_cancel(
+                        ui,
+                        &hit,
+                        Sample {
+                            progress,
+                            cancel: 1.,
+                            ..Sample::default()
+                        },
+                        1.,
+                        &colors,
+                    );
+                });
+            });
+            let (texture, bounds) = out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Mesh(m) if matches!(m.texture_id, TextureId::Managed(_)) => {
+                        Some((m.texture_id, m.calc_bounds()))
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(
+                bounds,
+                Rect::from_center_size(target.center(), Vec2::splat(12. * progress))
+            );
+            if let Some(first) = previous.replace(texture) {
+                assert_eq!(texture, first);
+            }
+        }
+    }
+}
+
+#[test]
+fn clear_slot_rounds_the_layout_offset_before_the_header_translation() {
+    let scale = 1.75;
+    let overlay = GlassSearchOverlay::new("fractional").top_inset(20.);
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(720., 1563.) / scale);
+    for progress in [0.5, 1.] {
+        let (field, _) = overlay.rectangles(screen, progress, scale);
+        let (_, _, clear) = overlay.editor_parts(field, true, scale);
+        // A 77 px row centers its 42 px clear button 18 px from the top.
+        assert!(((clear.top() - field.top()) * scale - 18.).abs() < 0.001);
+        assert!((clear.height() * scale - 42.).abs() < 0.001);
+    }
+}
+
+#[test]
+fn compressed_clear_keeps_the_full_button_height_and_action_label() {
+    for rtl in [false, true] {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut open = true;
+        let mut query = String::new();
+        let mut frame = |events| {
+            let mut result = None;
+            let output = ctx.run(raw(events), |ctx| {
+                result = GlassSearchOverlay::new("tight clear")
+                    .horizontal_insets(131., 131.)
+                    .right_to_left(rtl)
+                    .label("Find")
+                    .show(ctx, &mut open, &mut query, |_, q| q.to_owned());
+            });
+            (result.unwrap(), output)
+        };
+        let changed = |out: &egui::FullOutput, from: &str, to: &str| {
+            out.platform_output.events.iter().any(|event| {
+                matches!(event,
+                egui::output::OutputEvent::ValueChanged(info) if info.enabled
+                && info.typ == WidgetType::TextEdit
+                && info.prev_text_value.as_deref() == Some(from)
+                && info.current_text_value.as_deref() == Some(to))
+            })
+        };
+        frame(vec![]);
+        let (empty, _) = frame(vec![]);
+        assert!(empty.field.has_focus() && empty.inner.is_empty());
+        let (typed, output) = frame(vec![Event::Ime(ImeEvent::Commit("米".into()))]);
+        assert_eq!(typed.inner, "米");
+        assert!(typed.field.has_focus() && changed(&output, "", "米"));
+        let field = typed.field.rect;
+        let target = typed.clear.unwrap().rect;
+        // 80 dp minus two 16 dp pads, the 28 dp icon and an 8 dp gap.
+        assert_eq!(field.width(), 80.);
+        assert_eq!(target.size(), vec2(12., 24.));
+        assert_eq!(
+            target.center(),
+            field.center() + vec2(if rtl { -18. } else { 18. }, 0.)
+        );
+        let glyph = Rect::from_min_size(target.min + vec2(0., 2.), Vec2::splat(12.));
+        assert!(output.shapes.iter().any(|s| matches!(&s.shape,
+            egui::Shape::Mesh(m) if m.calc_bounds() == glyph)));
+        // Tap below the reduced glyph, still inside the 24 dp button.
+        let pos = target.center() + vec2(0., 10.);
+        let pointer = |pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        frame(vec![Event::PointerMoved(pos), pointer(true)]);
+        let (cleared, output) = frame(vec![pointer(false)]);
+        assert!(cleared.inner.is_empty() && cleared.field.has_focus());
+        assert!(changed(&output, "米", ""));
+        assert!(
+            output
+                .platform_output
+                .events
+                .iter()
+                .any(|event| matches!(event,
+            egui::output::OutputEvent::Clicked(info) if info.label.as_deref() == Some("Clear")))
+        );
+        let (idle, out) = frame(vec![]);
+        assert!(idle.field.has_focus() && idle.clear.is_none() && idle.inner.is_empty());
+        assert!(out.platform_output.ime.is_some());
+    }
+}
+
+#[test]
+fn cancel_exit_releases_the_filter_band_and_results_capture_at_their_own_boundaries() {
+    const PILLS: TextureId = TextureId::User(950);
+    const BAND: TextureId = TextureId::User(951);
+    const FILTER: TextureId = TextureId::User(952);
+    let ctx = Context::default();
+    let mut query = String::new();
+    let mut open = true;
+    let capture = |ui: &Ui, texture: TextureId| egui::PaintCallback {
+        rect: ui.max_rect().intersect(ui.clip_rect()),
+        callback: Arc::new(texture),
+    };
+    let mut draw = |time, events, inset| {
+        let mut result = None;
+        let output = ctx.run(
+            RawInput {
+                time: Some(time),
+                ..raw(events)
+            },
+            |ctx| {
+                result = GlassSearchOverlay::new("exit sources")
+                    .scroll_offset(12.)
+                    .ime_inset(inset)
+                    .backdrop_texture(PILLS)
+                    .backdrop_capture(capture)
+                    .progressive_texture(BAND)
+                    .progressive_capture(capture)
+                    .foreground_filter(|painter, slot, rect, alpha, radius| {
+                        assert!(alpha > 0. && alpha < 1. && radius > 0.);
+                        painter.set(
+                            slot,
+                            egui::Shape::Callback(egui::PaintCallback {
+                                rect,
+                                callback: Arc::new(FILTER),
+                            }),
+                        );
+                    })
+                    .show(ctx, &mut open, &mut query, |ui, text| {
+                        assert_eq!(ui.max_rect().height(), 840. - inset);
+                        (ui.is_enabled(), text.to_owned())
+                    });
+            },
+        );
+        let markers = output
+            .shapes
+            .iter()
+            .filter_map(|entry| {
+                let egui::Shape::Callback(cb) = &entry.shape else {
+                    return None;
+                };
+                let texture = *cb.callback.downcast_ref::<TextureId>()?;
+                if texture != FILTER {
+                    assert_eq!(cb.rect.height(), 840. - inset);
+                }
+                Some(texture)
+            })
+            .collect::<Vec<_>>();
+        (result, markers)
+    };
+    draw(0., vec![], 176.);
+    let (ready, markers) = draw(0.5, vec![Event::Text("old".into())], 176.);
+    assert_eq!(markers, [PILLS, BAND]);
+    let pos = ready.unwrap().cancel.rect.center();
+    let pointer = |pressed| Event::PointerButton {
+        pos,
+        pressed,
+        button: PointerButton::Primary,
+        modifiers: Modifiers::NONE,
+    };
+    draw(0.55, vec![Event::PointerMoved(pos), pointer(true)], 176.);
+    draw(0.60, vec![pointer(false)], 176.);
+    // The results remain mounted and disabled while the keyboard leaves.
+    let (start, markers) = draw(0.64, vec![Event::Text("ignored".into())], 96.);
+    let start = start.unwrap();
+    assert_eq!(start.inner, (false, String::new()));
+    assert_eq!(markers, [PILLS, BAND]);
+    let (moving, markers) = draw(0.69, vec![], 0.);
+    assert_eq!(markers, [PILLS, BAND, FILTER]);
+    assert!(moving.unwrap().field.rect.width() > start.field.rect.width());
+    // The 100 ms band and 150 ms Cancel fade finish before the geometry.
+    let (tail, markers) = draw(0.84, vec![], 0.);
+    assert!(!tail.unwrap().inner.0);
+    assert_eq!(markers, [PILLS]);
+    let (gone, markers) = draw(1.06, vec![], 0.);
+    assert!(gone.is_none() && markers.is_empty());
+    assert!(!open && query.is_empty());
+}
+
+#[test]
 fn moving_cancel_scales_one_icon_mask_after_its_invisible_delay() {
     let ctx = Context::default();
     let mut open = true;

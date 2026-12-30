@@ -269,6 +269,16 @@ impl MiuixIndication {
     }
 }
 
+// Compose FloatSpringSpec uses a 0.01 displacement threshold. With a
+// subcritical spring, the remaining amplitude includes the velocity term.
+// Stopping on raw alpha alone would cut a reversing animation short.
+fn indication_settled(x: f32, v: f32, damping: f32, stiffness: f32) -> bool {
+    let decay = damping * stiffness.sqrt();
+    let frequency_sq = stiffness - decay * decay;
+    let quadrature = v + x * decay;
+    frequency_sq > 0. && quadrature * quadrature <= (0.01 * 0.01 - x * x) * frequency_sq
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Indication {
     motion: Motion,
@@ -458,6 +468,10 @@ impl Indication {
                 }
             } else {
                 m.advance(target, dt, damping, stiffness);
+                if indication_settled(m.position.x - target.x, m.velocity.x, damping, stiffness) {
+                    m.position = target;
+                    m.velocity = Vec2::ZERO;
+                }
             }
         }
         m.frame = Some(frame);

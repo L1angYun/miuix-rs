@@ -1357,6 +1357,54 @@ fn the_next_click_reaches_a_button_behind_the_fading_menu() {
 }
 
 #[test]
+fn built_in_cascade_uses_the_transformed_origin_and_unscaled_parent_size() {
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let parent = Rect::from_min_max(pos2(130., 50.), pos2(190., 90.));
+    let clip = parent.with_max_x(170.).with_max_y(75.);
+    let transform = TSTransform::new(vec2(20., 30.), 2.);
+    for custom in [false, true] {
+        let mut id = Id::NULL;
+        let raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(640., 520.))),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                ui.set_clip_rect(clip);
+                ctx.set_transform_layer(ui.layer_id(), transform);
+                let trigger = ui.interact(parent, Id::new("scaled cascade"), Sense::click());
+                assert_eq!(trigger.interact_rect, clip);
+                id = Popup::default_response_id(&trigger);
+                let items = [DropdownItem::new("Sort")];
+                let entries = [DropdownEntry::new(&items)];
+                let inspect = |position: crate::PopupPosition| {
+                    assert_eq!(position.anchor, transform * clip);
+                    position.default_position()
+                };
+                let popup = CascadingListPopup::new(&trigger, &entries).visible(true);
+                if custom {
+                    popup.position_provider(&inspect).show(ui);
+                } else {
+                    popup.show(ui);
+                }
+            });
+        });
+        let state = ctx
+            .data(|d| d.get_temp::<State>(id.with("cascade")))
+            .unwrap();
+        let primary = state.primary.unwrap();
+        let expected = if custom {
+            pos2(360., 188.)
+        } else {
+            pos2(340., 178.)
+        };
+        assert_eq!(primary.rect.right_top(), expected);
+        assert_eq!(primary.layout.pivot, expected);
+    }
+}
+
+#[test]
 fn a_custom_cascade_positions_only_the_primary_then_tracks_the_moved_parent_row() {
     use std::cell::Cell;
     let ctx = Context::default();

@@ -256,6 +256,7 @@ impl Colors {
     }
 
     /// Upstream desktop fallback used when there is no key color.
+    /// Use [Self::platform_dynamic_in] to also honor host palette updates.
     pub fn platform_dynamic(dark: bool) -> Self {
         static SCHEMES: [std::sync::OnceLock<Colors>; 2] =
             [const { std::sync::OnceLock::new() }; 2];
@@ -331,7 +332,7 @@ impl ThemeController {
             return (if dark { self.dark } else { self.light }).with_mode(self.mode);
         }
         let Some(seed) = self.key_color else {
-            return Colors::platform_dynamic(dark);
+            return Colors::platform_dynamic_in(ctx, dark);
         };
         // Keep two seeds per appearance so a nested preview and its parent
         // do not evict each other's HCT table every pass.
@@ -369,6 +370,9 @@ impl ThemeController {
     }
 }
 
+mod android;
+pub use android::{AndroidPalette, AndroidPaletteSetting};
+
 impl From<Colors> for Palette {
     fn from(c: Colors) -> Self {
         Self {
@@ -393,11 +397,9 @@ impl From<Colors> for Palette {
             outline: c.outline,
             divider: c.divider_line,
             disabled: c.disabled_secondary,
-            disabled_text: if c.dark {
-                c.disabled_on_secondary
-            } else {
-                c.disabled_on_surface
-            },
+            // BasicComponent title and summary share this role with
+            // TextFieldPreference's disabled text and placeholder.
+            disabled_text: c.disabled_on_secondary_variant,
             disabled_primary: c.disabled_primary,
             disabled_on_primary: c.disabled_on_primary,
             disabled_on_primary_button: c.disabled_on_primary_button,

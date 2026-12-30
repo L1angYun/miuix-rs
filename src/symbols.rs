@@ -10,13 +10,16 @@ use ab_glyph_rasterizer::{Point, Rasterizer, point};
 use egui::{Color32, ColorImage, Painter, Pos2, Rect, Vec2, emath::GuiRounding, pos2, vec2};
 
 mod cache;
-mod vector;
+pub mod painter;
+pub mod vector;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum Coverage {
     Area,
     Vector,
 }
+
+const VECTOR_MAX_SIDE: usize = 128;
 
 fn desktop_coverage_key() -> egui::Id {
     egui::Id::new("miuix::desktop_symbol_coverage")
@@ -105,7 +108,7 @@ fn midpoint(a: Point, b: Point) -> Point {
 // curve tolerance can turn a small rounded corner into a single straight line.
 // For n equal parameter intervals a quadratic deviates from each chord by
 // at most |a - 2b + c| / (4 n²). Target 1/512 pixel without a larger bitmap.
-fn small_quad(raster: &mut Rasterizer, a: Point, b: Point, c: Point) {
+fn area_quad(raster: &mut Rasterizer, a: Point, b: Point, c: Point) {
     let dx = a.x - 2.0 * b.x + c.x;
     let dy = a.y - 2.0 * b.y + c.y;
     let curvature = (dx * dx + dy * dy).sqrt();
@@ -332,21 +335,15 @@ impl Symbol {
         };
         let dims = [size.x as usize, size.y as usize];
         let mut raster = Rasterizer::new(dims[0], dims[1]);
-        // Use the tighter tolerance for UI symbols only.
-        let small = dims[0].max(dims[1]) <= 128;
-        let vector = small && coverage == Coverage::Vector;
+        // A 56dp preview at 3x is already 168px. Keep area coverage
+        // equally precise on both sides of the desktop vector cutoff.
+        let vector = coverage == Coverage::Vector && dims[0].max(dims[1]) <= VECTOR_MAX_SIDE;
         let line = if vector {
             vector::line
         } else {
             Rasterizer::draw_line
         };
-        let quad = if vector {
-            vector::quad
-        } else if small {
-            small_quad
-        } else {
-            Rasterizer::draw_quad
-        };
+        let quad = if vector { vector::quad } else { area_quad };
         let mut begin = 0;
         for c in 0..count {
             let end = short(bytes, 8 + c * 2) as usize;
@@ -427,6 +424,25 @@ mod tests {
                     "{symbol:?} ({x}, {y}): alpha {alpha}, expected {expected}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn font_preview_keeps_quadratic_edges_at_triple_density() {
+        // 56dp at 3x. Integrate the original Font.kt quadratics over
+        // each pixel as in navigation_masks_follow_quadratic_pixel_coverage_at_25px.
+        for (weight, x, y, expected) in [
+            (SymbolWeights::MIN, 111, 123, 168),
+            (SymbolWeights::LIGHT, 130, 72, 79),
+            (SymbolWeights::NORMAL, 143, 69, 149),
+            (SymbolWeights::REGULAR, 131, 74, 161),
+            (SymbolWeights::MEDIUM, 116, 106, 46),
+            (SymbolWeights::DEMIBOLD, 102, 104, 170),
+            (SymbolWeights::MAX, 111, 93, 193),
+        ] {
+            let image = Symbol::Font.rasterize([168; 2], weight);
+            let alpha = image[(x, y)].a();
+            assert!(alpha.abs_diff(expected) <= 2, "Font at {weight}: {alpha}");
         }
     }
 

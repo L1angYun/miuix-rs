@@ -99,8 +99,7 @@ struct Sample {
 }
 
 impl Sample {
-    fn new(view: View, theme: Theme, long: bool) -> Result<Self> {
-        let ctx = Context::default();
+    fn new(ctx: Context, view: View, theme: Theme, long: bool) -> Result<Self> {
         let dark = theme == Theme::Dark;
         let mut gallery = Gallery::new(&ctx, dark);
         if !long {
@@ -321,7 +320,7 @@ pub(crate) fn capture(folder: &Path) -> Result<()> {
         for view in VIEWS {
             for (kind, long) in [("grouped", false), ("long", true)] {
                 let prefix = format!("{name}-{}-{kind}", view.name);
-                let mut sample = Sample::new(view, theme, long)?;
+                let mut sample = Sample::new(gpu.context(), view, theme, long)?;
                 sample
                     .capture(&mut gpu, folder, &prefix)
                     .map_err(|err| format!("{prefix}: {err}"))?;
@@ -334,7 +333,7 @@ pub(crate) fn capture(folder: &Path) -> Result<()> {
 #[test]
 fn preferences_scroll_exposes_the_window_dialog_trigger_in_each_viewport() -> Result<()> {
     for view in VIEWS {
-        let mut sample = Sample::new(view, Theme::Light, false)?;
+        let mut sample = Sample::new(Context::default(), view, Theme::Light, false)?;
         sample.open()?;
         sample.wait(22);
         sample.choose()?;

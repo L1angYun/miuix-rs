@@ -2,6 +2,7 @@
 """Replay control interactions on the real Compose and Rust demo pages at 60 Hz."""
 import argparse
 from dataclasses import dataclass
+from hashlib import sha256
 import json
 import os
 import re
@@ -14,6 +15,11 @@ from capture import (
 )
 from control_compare import evaluate, read_frame
 from gestures import nanos
+
+# These scripts produce metrics.json, including when rescoring archived PNGs.
+# The Rust program and the reference probe are pinned separately in manifests.
+SCORE_TOOLS = {name: digest(Path(__file__).with_name(name))
+               for name in ("controls.py", "control_compare.py")}
 
 
 @dataclass(frozen=True)
@@ -299,8 +305,9 @@ def batch(cases):
 
 
 PICKER_FILE = "picker-values.tsv"
-PICKER_HEADER = "capture\tselected\tleft\ttop\tright\tbottom"
-PICKER_IMAGE = re.compile(r"(?:light|dark)-(picker(?:-[a-z]+)?)-([a-zA-Z0-9]+)\.png")
+RUST_PICKER_HEADER = "capture\tselected"
+PICKER_HEADER = RUST_PICKER_HEADER + "\tleft\ttop\tright\tbottom"
+PICKER_IMAGE = re.compile(r"(?:light|dark)-(picker(?:-[a-z0-9]+)*)-([a-zA-Z0-9]+)\.png")
 
 
 def reference_metadata(cases):
@@ -311,24 +318,41 @@ def reference_metadata(cases):
                 regions={case.name: list(case.bounds) for case in cases})
 
 
-def picker_values(folder, images):
+def picker_values(folder, images, *, rust=False, checksum=None):
     expected = {name[:-4]: match.groups() for name in images
                 if (match := PICKER_IMAGE.fullmatch(name))}
     if not expected:
         return {}
-    lines = (folder / PICKER_FILE).read_text(encoding="utf8").splitlines()
-    if not lines or lines[0] != PICKER_HEADER:
+    path = folder / PICKER_FILE
+    if checksum is None:
+        lines = path.read_text(encoding="utf8").splitlines()
+    else:
+        # Parse the exact bytes covered by the validated manifest.
+        data = path.read_bytes()
+        if sha256(data).hexdigest() != checksum:
+            raise ValueError(f"Changed picker readouts: {path}")
+        lines = data.decode("utf8").splitlines()
+    if not lines or lines[0] != (RUST_PICKER_HEADER if rust else PICKER_HEADER):
         raise ValueError("Invalid picker readout header")
     values = {}
     for line in lines[1:]:
         name, selected, *coords = line.split("\t")
         if name not in expected or name in values:
             raise ValueError(f"Unexpected or duplicate picker readout: {name}")
+        if not re.fullmatch(r"([01][0-9]|2[0-3])∶[0-5][0-9]", selected):
+            raise ValueError(f"Invalid picker time: {name} {selected}")
+        if rust:
+            # A valid but unexpected selection is a measured difference.
+            # Only the Compose reference has geometry and gesture invariants.
+            if coords:
+                raise ValueError(f"Unexpected Rust readout columns: {name}")
+            values[name] = selected
+            continue
         scene, stage = expected[name]
-        minute_active = scene == "picker-both" and (
-            stage == "settled" or (stage.startswith("t") and int(stage[1:]) >= MINUTE_PRESS))
-        if (not re.fullmatch(r"([01][0-9]|2[0-3])∶[0-5][0-9]", selected)
-                or (not minute_active and not selected.endswith("∶30"))):
+        minute_active = scene in ("picker-digits-up", "picker-digits-down") or (
+            scene == "picker-both" and (
+                stage == "settled" or (stage.startswith("t") and int(stage[1:]) >= MINUTE_PRESS)))
+        if not minute_active and not selected.endswith("∶30"):
             raise ValueError(f"Unexpected picker value: {name} {selected}")
         left, top, right, bottom = map(int, coords)
         if not (0 <= left < right <= 720 and 0 <= top < bottom <= 1563):
@@ -351,16 +375,15 @@ def fingerprints(folder, names):
 
 def _check_files(folder, traces, images, *, fresh=False):
     expected = set(traces) | set(images)
-    if traces and any(PICKER_IMAGE.fullmatch(name) for name in images):
-        expected.add(PICKER_FILE)
     actual = {p.name for p in folder.iterdir() if fresh or p.suffix.lower() in (".png", ".tsv")}
+    # Traces belong to Compose. Older Rust binaries only wrote PNGs.
+    if (traces or PICKER_FILE in actual) and any(PICKER_IMAGE.fullmatch(name) for name in images):
+        expected.add(PICKER_FILE)
     if actual != expected:
         raise ValueError(f"Missing or unexpected files in {folder}: {sorted(actual ^ expected)}")
     for name, text in traces.items():
         if (folder / name).read_bytes() != text.encode():
             raise ValueError(f"Changed pointer trace: {name}")
-    if PICKER_FILE in expected:
-        picker_values(folder, images)
     return expected
 
 
@@ -372,6 +395,12 @@ def record(dest, traces, images, draw, metadata):
             (fresh / name).write_bytes(text.encode())
         draw(fresh)
         expected = _check_files(fresh, traces, images, fresh=True)
+        # Bind the validated table to the manifest, even if it changes
+        # during the subsequent PNG decodes.
+        picker_hash = None
+        if PICKER_FILE in expected:
+            picker_hash = digest(fresh / PICKER_FILE)
+            picker_values(fresh, images, rust=not traces, checksum=picker_hash)
         # A reference-only invocation returns immediately after recording.
         # Validate even the last PNG before replacing any previous evidence.
         for name in images:
@@ -381,6 +410,8 @@ def record(dest, traces, images, draw, metadata):
             raise ValueError(f"Use a separate --output for this selection: {dest}")
         manifest = dest / "manifest.json"
         data = dict(metadata, sha256=fingerprints(fresh, sorted(expected)))
+        if picker_hash != data["sha256"].get(PICKER_FILE):
+            raise ValueError(f"Changed picker readouts: {fresh / PICKER_FILE}")
         pending = fresh / manifest.name
         pending.write_text(json.dumps(data, indent=2, allow_nan=False), encoding="utf8")
         manifest.unlink(missing_ok=True)
@@ -389,7 +420,7 @@ def record(dest, traces, images, draw, metadata):
         pending.replace(manifest)
 
 
-def validate(folder, traces, images, meta):
+def validate(folder, traces, images, meta, *, readings=None):
     previous = json.loads((folder / "manifest.json").read_text(encoding="utf8"))
     if not isinstance(previous, dict):
         raise ValueError(f"Malformed recording manifest: {folder}")
@@ -404,7 +435,28 @@ def validate(folder, traces, images, meta):
         meta = {"rust": revision, **meta}
     if previous != dict(meta, sha256=fingerprints(folder, sorted(expected))):
         raise ValueError(f"Stale or incomplete recording: {folder}")
+    if PICKER_FILE in expected:
+        values = picker_values(folder, images, rust=not traces, checksum=previous["sha256"][PICKER_FILE])
+        if readings is not None:
+            readings.update(values)
     return meta
+
+
+def compare_selections(readings, native, frames):
+    """Attach semantic results by capture, independent of PNG bytes and row order."""
+    if not native:
+        return None
+    if readings.keys() != native.keys() or not native.keys() <= frames.keys():
+        raise ValueError("Picker capture sets differ")
+    mismatches = []
+    for name, frame in frames.items():
+        if name not in readings:
+            continue
+        value = readings[name]
+        value.update(rust=native[name], match=value["compose"] == native[name])
+        if not value["match"]:
+            mismatches.append(dict(name=name, frame=frame, compose=value["compose"], rust=value["rust"]))
+    return dict(matched=len(native) - len(mismatches), total=len(native), mismatches=mismatches)
 
 
 def main(argv=None):
@@ -458,7 +510,8 @@ def main(argv=None):
                lambda dest: run(java, "@gestures.args", dest, "controls", cwd=app), reference)
         if not args.rust and not args.html:
             return 0
-    validate(compose, files, images, reference)
+    readings, native = {}, {}
+    validate(compose, files, images, reference, readings=readings)
     meta = dict(reference, reference=digest(compose / "manifest.json"))
     if args.rust:
         binary = args.rust.resolve()
@@ -466,18 +519,32 @@ def main(argv=None):
 
         def replay(dest):
             run(binary, "--replay-controls", compose, dest)
+            if readings and not (dest / PICKER_FILE).is_file():
+                raise ValueError(f"--rust replay did not produce {PICKER_FILE}")
             if digest(compose / "manifest.json") != meta["reference"] or digest(binary) != meta["rust"]:
                 raise ValueError("Reference or binary changed during replay")
             validate(compose, files, images, reference)
 
         record(rust, {}, images, replay, meta)
-    meta = validate(rust, {}, images, meta)
-    report = evaluate(compose, rust, regions, args.html, readings=picker_values(compose, images))
-    report.update(meta, frames=frames)
+    meta = validate(rust, {}, images, meta, readings=native)
+    selections = compare_selections(readings, native, frames)
+    report = evaluate(compose, rust, regions, args.html, readings=readings)
+    if selections:
+        report["pickerSelection"] = selections
+    report.update(meta, frames=frames, scoreTools=SCORE_TOOLS)
     with TemporaryDirectory(dir=root) as tmp:
         pending = Path(tmp) / "metrics.json"
         pending.write_text(json.dumps(report, indent=2, allow_nan=False), encoding="utf8")
         pending.replace(root / "metrics.json")
+    if selections:
+        print(f"Picker selections matched {selections['matched']}/{selections['total']} frames.")
+        for row in selections["mismatches"]:
+            line = f"{row['name']} frame {row['frame']}: Compose {row['compose']}, Rust {row['rust']}"
+            try:
+                print(line)
+            except UnicodeEncodeError:
+                # Legacy redirected consoles may not support the ratio sign.
+                print(line.replace("∶", ":"))
     for item in report["items"]:
         if item["name"].endswith(("-settled", "-restored")):
             activity = item["regionFromIdle"]

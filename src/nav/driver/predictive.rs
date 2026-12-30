@@ -4,6 +4,7 @@
 
 use crate::nav::{
     CrossActivityEdge, CrossActivityGesture, NavController, NavDisplay, NavPredictiveBackSession,
+    NavSwipeDirection,
 };
 use egui::Context;
 
@@ -19,6 +20,15 @@ pub struct NavBackEvent {
 }
 
 impl NavBackEvent {
+    /// Preserve the horizontal coordinate when the native source supplies it.
+    /// Like `touch_y`, this is measured in physical pixels of the source window.
+    pub fn with_touch_x(self, x: f32) -> NavBackSample {
+        NavBackSample {
+            event: self,
+            touch_x: Some(x),
+        }
+    }
+
     pub(in crate::nav) fn normalized(mut self) -> Option<Self> {
         if !self.progress.is_finite() || !self.touch_y.is_finite() {
             return None;
@@ -28,13 +38,79 @@ impl NavBackEvent {
     }
 }
 
+/// An absolute platform event. The common Miuix event only supplies Y.
+/// Converting it with `into()` leaves X unknown, including at the first sample.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NavBackSample {
+    pub event: NavBackEvent,
+    pub touch_x: Option<f32>,
+}
+
+impl From<NavBackEvent> for NavBackSample {
+    fn from(event: NavBackEvent) -> Self {
+        Self {
+            event,
+            touch_x: None,
+        }
+    }
+}
+
+impl NavBackSample {
+    pub(in crate::nav) fn normalized(self) -> Option<Self> {
+        if self.touch_x.is_some_and(|x| !x.is_finite()) {
+            return None;
+        }
+        Some(Self {
+            event: self.event.normalized()?,
+            ..self
+        })
+    }
+
+    pub(in crate::nav) fn gesture(self, previous: Option<NavBackGesture>) -> NavBackGesture {
+        NavBackGesture {
+            progress: self.event.progress,
+            swipe_edge: self.event.swipe_edge,
+            initial_touch_x: previous.map_or(self.touch_x, |g| g.initial_touch_x),
+            initial_touch_y: previous.map_or(self.event.touch_y, |g| g.initial_touch_y),
+            touch_x: self.touch_x,
+            touch_y: self.event.touch_y,
+        }
+    }
+}
+
+/// The first and latest accepted platform samples, before any grab anchor.
+/// Positions remain in source-window physical pixels across a window bridge.
+/// X is absent when the producer only knows Y. A later X cannot fill in a
+/// missing DOWN coordinate.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NavBackGesture {
+    pub progress: f32,
+    pub swipe_edge: CrossActivityEdge,
+    pub initial_touch_x: Option<f32>,
+    pub initial_touch_y: f32,
+    pub touch_x: Option<f32>,
+    pub touch_y: f32,
+}
+
+impl NavBackGesture {
+    /// Physical dismissal direction away from the reported edge. Independent
+    /// of RTL, the route's pointer policy and the instantaneous drag velocity.
+    pub fn direction(&self) -> Option<NavSwipeDirection> {
+        match self.swipe_edge {
+            CrossActivityEdge::Left => Some(NavSwipeDirection::LeftToRight),
+            CrossActivityEdge::Right => Some(NavSwipeDirection::RightToLeft),
+            CrossActivityEdge::None => None,
+        }
+    }
+}
+
 /// Tracks vertical displacement and the last measured platform velocity.
 /// The stream owns no event queue. Deliver each callback in order, including
 /// samples delivered between two egui frames, then call [Self::finish].
 #[must_use = "finish the stream on either platform completion or cancellation"]
 pub struct NavPredictiveBackStream {
     pub(in crate::nav) session: NavPredictiveBackSession,
-    initial_y: Option<f32>,
+    pub(in crate::nav) gesture: Option<NavBackGesture>,
     last_time: u64,
     last_progress: f32,
     pub(in crate::nav) velocity: f32,
@@ -58,7 +134,7 @@ impl NavPredictiveBackStream {
     pub(in crate::nav) fn new(session: NavPredictiveBackSession) -> Self {
         Self {
             session,
-            initial_y: None,
+            gesture: None,
             last_time: 0,
             last_progress: 0.,
             velocity: 0.,
@@ -73,29 +149,40 @@ impl NavPredictiveBackStream {
         ctx: &Context,
         event: NavBackEvent,
     ) -> bool {
+        self.progress_sample(display, ctx, event.into())
+    }
+
+    /// As [Self::progress], also accepting an optional absolute X coordinate.
+    pub fn progress_sample<K: Clone + PartialEq>(
+        &mut self,
+        display: &mut NavDisplay<K>,
+        ctx: &Context,
+        sample: NavBackSample,
+    ) -> bool {
         if !self.session.is_active(display) {
             return false;
         }
-        let Some(gesture) = self.sample(event, ctx.pixels_per_point()) else {
+        let Some(sample) = sample.normalized() else {
             return false;
         };
-        self.session.progress(display, ctx, gesture)
+        let gesture = self.sample(sample, ctx.pixels_per_point());
+        display.apply_prediction(ctx, gesture, self.gesture)
     }
 
     pub(in crate::nav) fn sample(
         &mut self,
-        event: NavBackEvent,
+        sample: NavBackSample,
         density: f32,
-    ) -> Option<CrossActivityGesture> {
-        let event = event.normalized()?;
-        let initial_y = self.initial_y.unwrap_or(event.touch_y);
+    ) -> CrossActivityGesture {
+        let event = sample.event;
+        let absolute = sample.gesture(self.gesture);
+        self.gesture = Some(absolute);
         let progress = event.progress;
         let gesture = CrossActivityGesture {
             progress,
             edge: event.swipe_edge,
-            touch_delta_y: (event.touch_y - initial_y) / density,
+            touch_delta_y: (event.touch_y - absolute.initial_touch_y) / density,
         };
-        self.initial_y = Some(initial_y);
         let time = event.frame_time_millis;
         // A repeated timestamp replaces the baseline but does not erase a
         // valid velocity. Untimed samples affect only the visible gesture.
@@ -107,7 +194,7 @@ impl NavPredictiveBackStream {
             self.last_progress = progress;
             self.last_time = time;
         }
-        Some(gesture)
+        gesture
     }
 
     /// Resolve once. A deliberate reverse fling may veto platform completion.

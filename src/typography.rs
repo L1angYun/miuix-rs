@@ -62,6 +62,21 @@ pub(crate) fn paint_centered_galley(
 #[cfg(test)]
 mod theme_tests;
 
+/// Prepare an owned font face for egui, checking its index and metrics before
+/// registration. A standalone font uses index zero. A collection can expose
+/// additional faces. Returns `None` if the face cannot be loaded.
+///
+/// This checks the same parser and units used during egui font setup. Choose
+/// trusted fonts separately and check glyph coverage for the intended script.
+pub fn font_from_bytes(bytes: Vec<u8>, index: u32) -> Option<egui::FontData> {
+    use ab_glyph::{Font, FontRef};
+    let face = FontRef::try_from_slice_and_index(&bytes, index).ok()?;
+    face.units_per_em()?;
+    let mut data = egui::FontData::from_owned(bytes);
+    data.index = index;
+    Some(data)
+}
+
 /// Use the host font's own ascender, descender and advances for desktop
 /// text. Mobile layouts default to the more compact Miuix line boxes.
 /// Explicit line heights (for example, badge labels) keep their own metrics.
@@ -325,6 +340,24 @@ impl TextStyle {
         (self.line_height_for(ui) - ui.fonts(|fonts| fonts.row_height(&id))) * 0.5
     }
 
+    // Relative to the row top, including the line-height adjustment.
+    // Empty rows and leading fallback glyphs still use the primary face.
+    pub(crate) fn platform_baseline(self, ui: &Ui, font: &FontId) -> Option<f32> {
+        if !uses_platform_metrics(ui) {
+            return None;
+        }
+        let info = face_metrics(ui.ctx(), font)?;
+        Some(self.baseline_for_face(ui, &info))
+    }
+
+    fn baseline_for_face(self, ui: &Ui, info: &FaceMetrics) -> f32 {
+        let scale = ui.pixels_per_point();
+        let leading = self
+            .line_height_em
+            .map_or(0., |v| (v - info.height) * self.font_size);
+        ((info.ascent * self.font_size + leading * 0.5) * scale).round() / scale
+    }
+
     /// Position a laid-out sample inside an unrounded line box. Apply this
     /// once to the galley origin, including for text with wrapped lines.
     ///
@@ -332,22 +365,31 @@ impl TextStyle {
     /// the actual rasterized baseline so rounding the em size cannot move
     /// Latin text and ideographs by different amounts at fractional scales.
     pub fn galley_offset(self, ui: &Ui, galley: &Galley) -> Vec2 {
+        self.offset_with_face(ui, galley, None)
+    }
+
+    fn offset_with_face(self, ui: &Ui, galley: &Galley, face: Option<&FaceMetrics>) -> Vec2 {
         // Glyph positions are relative to their row. Blank lines have no
         // glyphs and must not disable baseline correction for later lines.
         let Some(row) = galley.rows.iter().find(|row| !row.glyphs.is_empty()) else {
             return Vec2::ZERO;
         };
         let first = &row.glyphs[0];
-        let font = self.font_id(ui);
-        if font.family == FontFamily::Proportional
-            || !galley
-                .job
-                .sections
-                .iter()
-                .any(|section| section.format.font_id.family == font.family)
-        {
-            return vec2(0., self.top_offset(ui));
-        }
+        let baseline = if let Some(face) = face {
+            Some(self.baseline_for_face(ui, face))
+        } else {
+            let font = self.font_id(ui);
+            if font.family == FontFamily::Proportional
+                || !galley
+                    .job
+                    .sections
+                    .iter()
+                    .any(|section| section.format.font_id.family == font.family)
+            {
+                return vec2(0., self.top_offset(ui));
+            }
+            self.platform_baseline(ui, &font)
+        };
         // epaint vertically centers fallback faces within the primary line.
         // Applying that glyph's own correction to the whole galley would
         // move every later line when an emoji is inserted at the start.
@@ -361,14 +403,7 @@ impl TextStyle {
             let extra = valign * (row.height() - first.line_height);
             ((first.font_ascent + extra) * scale).round() / scale
         };
-        if uses_platform_metrics(ui)
-            && let Some(info) = face_metrics(ui.ctx(), &font)
-        {
-            let scale = ui.pixels_per_point();
-            let leading = self
-                .line_height_em
-                .map_or(0., |v| (v - info.height) * self.font_size);
-            let baseline = ((info.ascent * self.font_size + leading * 0.5) * scale).round() / scale;
+        if let Some(baseline) = baseline {
             return vec2(0., baseline - primary_y);
         }
         // Use a common baseline for the whole run, including mixed scripts.
@@ -397,7 +432,7 @@ impl TextStyle {
     /// bearings. Explicit paragraph indents and the wrap limit stay intact.
     pub fn layout_galley(self, ui: &Ui, text: &str, color: Color32, max_width: f32) -> Arc<Galley> {
         let platform = uses_platform_metrics(ui);
-        let job = self.job_for_mode(ui, text, color, max_width, platform);
+        let (job, _) = self.job_for_mode(ui, text, color, max_width, platform);
         let mut galley = layout_paragraph(ui, job);
         if platform {
             return galley;
@@ -433,6 +468,35 @@ impl TextStyle {
     /// Build a wrappable egui text job with the selected font and line height.
     pub fn layout_job(self, ui: &Ui, text: &str, color: Color32, max_width: f32) -> LayoutJob {
         self.job_for_mode(ui, text, color, max_width, uses_platform_metrics(ui))
+            .0
+    }
+
+    // Navigation captions use one style throughout, including their tracking
+    // sections. Reuse its resolved face for this layout's baseline only.
+    pub(crate) fn layout_caption(
+        self,
+        ui: &Ui,
+        text: &str,
+        width: f32,
+        single: bool,
+    ) -> (Arc<Galley>, Vec2) {
+        let (mut job, face) = self.job_for_mode(
+            ui,
+            text,
+            Color32::PLACEHOLDER,
+            width.max(1.),
+            uses_platform_metrics(ui),
+        );
+        if single {
+            job.wrap.max_rows = 1;
+            job.wrap.break_anywhere = true;
+            job.break_on_newline = false;
+        } else {
+            job.halign = egui::Align::Center;
+        }
+        let galley = layout_paragraph(ui, job);
+        let offset = self.offset_with_face(ui, &galley, face.as_ref());
+        (galley, offset)
     }
 
     fn job_for_mode(
@@ -442,7 +506,7 @@ impl TextStyle {
         color: Color32,
         max_width: f32,
         platform: bool,
-    ) -> LayoutJob {
+    ) -> (LayoutJob, Option<FaceMetrics>) {
         let font = self.font_id(ui);
         // Resolve the primary face once for this job. Keep all font and
         // density lookups local so a subsequent job sees host changes.
@@ -457,7 +521,7 @@ impl TextStyle {
         job.wrap.max_width = max_width;
         if format.font_id.family != FontFamily::Proportional && !text.is_empty() {
             if platform {
-                let face = metrics.and_then(|info| info.data.upgrade());
+                let face = metrics.as_ref().and_then(|info| info.data.upgrade());
                 // Shaping can fall back for a missing glyph or a complex
                 // cluster. Keep that decision local to its paragraph so
                 // unrelated paragraphs retain their advances and wrapping.
@@ -470,7 +534,7 @@ impl TextStyle {
         } else {
             job.append(text, 0., format);
         }
-        job
+        (job, metrics)
     }
 }
 
@@ -880,6 +944,19 @@ impl TextStyles {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn font_bytes_require_a_parseable_face_at_the_requested_index() {
+        let defaults = egui::FontDefinitions::default();
+        let bytes = defaults.font_data["Hack"].font.to_vec();
+        assert!(font_from_bytes(Vec::new(), 0).is_none());
+        assert!(font_from_bytes(bytes[..16].to_vec(), 0).is_none());
+        assert!(font_from_bytes(bytes.clone(), 1).is_none());
+        let ptr = bytes.as_ptr();
+        let loaded = font_from_bytes(bytes, 0).unwrap();
+        assert_eq!(loaded.index, 0);
+        assert_eq!(loaded.font.as_ptr(), ptr);
+    }
 
     #[test]
     fn family_names_share_storage_but_registration_is_resolved_again() {

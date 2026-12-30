@@ -362,6 +362,127 @@ fn card_clicks_are_independent_of_feedback_and_child_activation() {
 }
 
 #[test]
+fn passive_cards_keep_external_feedback_without_owning_focus_or_clicks() {
+    for glass in [false, true] {
+        let ctx = Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let draw = |time, events, held, enabled| {
+            let (hit, output) = render(&ctx, 160., time, events, |ui| {
+                if !enabled {
+                    ui.disable();
+                }
+                let child = |ui: &mut Ui| {
+                    let (_, rect) = ui.allocate_space(vec2(160., 64.));
+                    ui.painter().circle_filled(rect.center(), 10., Color32::RED);
+                };
+                if glass {
+                    crate::GlassCard::new()
+                        .press_feedback(PressFeedbackType::Sink)
+                        .clickable(false)
+                        .hold_down(held)
+                        .show(ui, child)
+                        .response
+                } else {
+                    Card::new()
+                        .clickable(false)
+                        .press_feedback(PressFeedbackType::Sink)
+                        .hold_down(held)
+                        .show(ui, child)
+                        .response
+                }
+            });
+            assert!(!hit.sense.senses_click() && !hit.sense.is_focusable());
+            assert!(!hit.clicked() && !hit.has_focus());
+            let radius = output
+                .shapes
+                .iter()
+                .find_map(|item| match &item.shape {
+                    Shape::Circle(circle) => Some(circle.radius),
+                    _ => None,
+                })
+                .unwrap();
+            let expected = if held && enabled { 9.4 } else { 10. };
+            assert!((radius - expected).abs() < 1e-5);
+            hit
+        };
+        let first = draw(0., vec![], true, true);
+        first.request_focus();
+        let p = first.rect.center();
+        assert_eq!(draw(0.1, click(p), true, true).rect, first.rect);
+        draw(0.2, vec![], true, false);
+        draw(0.3, vec![], true, true);
+        draw(0.4, vec![], false, true);
+    }
+}
+
+#[test]
+fn short_only_cards_reject_cancelled_releases_key_repeats_and_native_holds() {
+    for glass in [false, true] {
+        let ctx = Context::default();
+        ctx.options_mut(|o| o.input_options.max_click_duration = 0.5);
+        let draw = |time, events, enabled| {
+            render(&ctx, 260., time, events, |ui| {
+                if !enabled {
+                    ui.disable();
+                }
+                let child = |ui: &mut Ui| ui.set_min_height(64.);
+                if glass {
+                    crate::GlassCard::new()
+                        .clickable(true)
+                        .long_press(false)
+                        .show(ui, child)
+                        .response
+                } else {
+                    Card::new()
+                        .clickable(true)
+                        .long_press(false)
+                        .show(ui, child)
+                        .response
+                }
+            })
+            .0
+        };
+        let first = draw(0., vec![], true);
+        first.request_focus();
+        let key = |repeat| Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat,
+            modifiers: Modifiers::NONE,
+        };
+        assert!(draw(0.01, vec![key(false)], true).clicked());
+        assert!(!draw(0.02, vec![key(true)], true).clicked());
+        let p = first.rect.center();
+        let down = || vec![Event::PointerMoved(p), button(p, true)];
+        let touch = |phase| Event::Touch {
+            device_id: egui::TouchDeviceId(1),
+            id: egui::TouchId(1),
+            phase,
+            pos: p,
+            force: None,
+        };
+        draw(0.1, down(), true);
+        assert!(!draw(0.11, vec![], false).enabled());
+        assert!(!draw(0.12, vec![button(p, false)], true).clicked());
+        let mut start = down();
+        start.push(touch(egui::TouchPhase::Start));
+        draw(0.2, start.clone(), true);
+        draw(0.21, vec![touch(egui::TouchPhase::Cancel)], true);
+        assert!(!draw(0.22, vec![button(p, false)], true).clicked());
+        assert!(draw(0.3, click(p), true).clicked());
+        draw(0.4, start, true);
+        assert!(!draw(1., vec![], true).long_touched());
+        let up = draw(
+            1.1,
+            vec![button(p, false), touch(egui::TouchPhase::End)],
+            true,
+        );
+        assert!(!up.clicked() && !up.long_touched());
+    }
+}
+
+#[test]
 fn a_long_press_can_be_the_only_action_and_never_repeats_or_fires_on_release() {
     for short in [false, true] {
         let ctx = Context::default();

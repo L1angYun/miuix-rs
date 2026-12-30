@@ -25,16 +25,17 @@ mod effect;
 mod insets;
 mod layout;
 mod motion;
+pub mod motion_presets;
 mod session;
+
+use motion_presets::{FOLLOW, LEAD, TRAIL};
+pub use motion_presets::{GlassEasing, GlassMotion, GlassTween};
 
 const INSET: f32 = 8.;
 const OVERHANG: f32 = 5.;
 const EDGE: f32 = INSET - OVERHANG;
 const ICON: f32 = 25.;
 const HEIGHT: f32 = 54.;
-const LEAD: (f32, f32) = (0.7, 0.4);
-const TRAIL: (f32, f32) = (0.75, 0.5);
-const FOLLOW: (f32, f32) = (1., 0.15);
 
 type IconPainter<'a> = dyn Fn(&Painter, usize, Rect, Color32, bool) + 'a;
 
@@ -191,7 +192,8 @@ pub struct GlassNavigationBar<'a> {
 }
 
 impl<'a> GlassNavigationBar<'a> {
-    /// The example app uses 24 points on either side and 21 below.
+    /// Fills the available width after system insets. The example app adds
+    /// an explicit 24-point [Self::horizontal_margin] on each side.
     pub fn new(selected: &'a mut usize, labels: &'a [&'a str]) -> Self {
         Self {
             selected: Some(selected),
@@ -208,7 +210,7 @@ impl<'a> GlassNavigationBar<'a> {
             icons: &[],
             paint_icon: None,
             badges: Badges::default(),
-            margin: 24.,
+            margin: 0.,
             insets: Insets::default(),
             bottom_cutout: 0.,
             caption_motion: std::cell::OnceCell::new(),
@@ -259,7 +261,8 @@ impl<'a> GlassNavigationBar<'a> {
         self
     }
 
-    /// Paint a 25-point vector icon using the supplied animated color.
+    /// Paint a vector icon using the animated color. Its 25-point square
+    /// scales down to fit the padded destination when space is limited.
     pub fn icon_painter(
         mut self,
         paint: impl Fn(&Painter, usize, Rect, Color32, bool) + 'a,
@@ -268,8 +271,9 @@ impl<'a> GlassNavigationBar<'a> {
         self
     }
 
+    /// Additional space on each side, outside the capsule. Defaults to zero.
     pub fn horizontal_margin(mut self, points: f32) -> Self {
-        self.margin = points.max(0.);
+        self.margin = crate::navigation::points(points);
         self
     }
 
@@ -1047,20 +1051,28 @@ impl GlassNavigationBar<'_> {
         // reading order. Resolve it once for layout, input and physical corners.
         let rtl = crate::controls::reading_rtl(ui);
         let (left, right) = self.side_padding(ui, rtl);
+        let ppp = ui.pixels_per_point();
+        let pixels = |value: f32| (value * ppp).round() / ppp;
+        let margin = pixels(self.margin);
         let width = if available.is_finite() {
             available.max(0.)
         } else {
-            Self::max_width(n) + 2. * self.margin + left + right
+            Self::max_width(n) + 2. * margin + left + right
         };
-        let ppp = ui.pixels_per_point();
-        let pixels = |value: f32| (value * ppp).round() / ppp;
-        let usable = (width - left - right - 2. * self.margin).max(0.);
+        let usable = (width - left - right - 2. * margin).max(0.);
         let w = usable.min(pixels(self.limit));
-        // GlassNavigationBarLayout uses placeRelative((width - groupWidth) / 2).
-        // Integer division leaves the odd pixel at the logical end.
         let spare = usable - w;
-        let bias = ((spare * ppp).round() * 0.5).floor() / ppp - spare * 0.5;
-        let center_shift = (left - right) * 0.5 + if rtl { -bias } else { bias };
+        let bias = if self.selected.is_none() {
+            // GlassActionBar uses Box(Alignment.BottomCenter), which rounds
+            // half a pixel up from physical left in either reading direction.
+            crate::navigation::centered(spare, ppp) - spare * 0.5
+        } else {
+            // GlassNavigationBarLayout uses placeRelative with integer division.
+            // The odd pixel stays at the logical end.
+            let offset = ((spare * ppp).round() * 0.5).floor() / ppp - spare * 0.5;
+            if rtl { -offset } else { offset }
+        };
+        let center_shift = (left - right) * 0.5 + bias;
         let slot = (w - 2. * INSET).max(0.) / n as f32;
         let measured_icon = pixels(ICON);
         let platform = crate::typography::uses_platform_metrics(ui);
@@ -1093,7 +1105,17 @@ impl GlassNavigationBar<'_> {
         }
     }
 
-    pub(crate) fn render(mut self, ui: &mut Ui, action: Option<&mut Option<usize>>) -> Response {
+    pub(crate) fn render(self, ui: &mut Ui, action: Option<&mut Option<usize>>) -> Response {
+        self.render_with_bounds(ui, action).0
+    }
+
+    // The response reserves the full row, including insets. Filters and
+    // the exit press guard follow only the measured glass surface.
+    pub(crate) fn render_with_bounds(
+        mut self,
+        ui: &mut Ui,
+        action: Option<&mut Option<usize>>,
+    ) -> (Response, Rect) {
         if self.inherit_squircle {
             self.squircle = crate::Squircle::of(ui).enabled();
         }
@@ -1114,7 +1136,7 @@ impl GlassNavigationBar<'_> {
                 Sense::hover(),
             );
             response.intrinsic_size = Some(Vec2::ZERO);
-            return response;
+            return (response, Rect::NOTHING);
         }
         let BarLayout {
             rtl,
@@ -1184,7 +1206,7 @@ impl GlassNavigationBar<'_> {
                 // Preserve a release already handled by a sizing pass.
                 session.save(ui.ctx(), key);
             }
-            return response;
+            return (response, Rect::NOTHING);
         }
         let (release, cancel, key_down, action_start) = ui.input(|i| {
             let action_start = if actions && i.pointer.primary_pressed() {
@@ -1537,7 +1559,7 @@ impl GlassNavigationBar<'_> {
         if slot <= 0. {
             state.frame = frame;
             session.save(ui.ctx(), key);
-            return response;
+            return (response, Rect::NOTHING);
         }
         let dynamic = self.dynamic.unwrap_or_else(|| theme.is_dynamic());
         let tint = if dynamic {
@@ -1682,9 +1704,11 @@ impl GlassNavigationBar<'_> {
             };
             // Box centers the column, which in turn centers the icon. A row
             // and label of opposite parity may each contribute a half pixel.
-            let column_width = measured.width.max(icon_height).min(width);
+            let available = (width - 2. * pixels(OVERHANG)).max(0.);
+            let column_width = measured.width.max(icon_height).min(available);
             let column = start + centered(width - column_width, ppp);
-            let x = column + centered(column_width - measured_icon, ppp) + measured_icon * 0.5;
+            let side = measured_icon.min(column_width);
+            let x = column + centered(column_width - side, ppp) + side * 0.5;
             let center = if platform || (!tracked_caption && caption.is_some()) {
                 let bounds = if actions {
                     item.rect
@@ -1699,18 +1723,22 @@ impl GlassNavigationBar<'_> {
                     .map_or(0., |g| label_size * 1.12 * g.rows.len() as f32);
                 pos2(x, bar.center().y - text_h / 2.)
             };
-            let icon = Rect::from_center_size(center, Vec2::splat(measured_icon));
-            if let Some(draw) = &self.paint_icon {
-                let paint = || draw(&painter, i, icon, color, selected);
-                if let Some(mask) = uniform.filter(|m| !m.contains(painter.clip_rect())) {
-                    mask.icon(ui, paint);
+            // Icon uses ContentScale.Fit, but BadgedBox retains the full height.
+            if side > 0. {
+                if let Some(draw) = &self.paint_icon {
+                    let icon = Rect::from_center_size(center, Vec2::splat(side));
+                    let paint = || draw(&painter, i, icon, color, selected);
+                    if let Some(mask) = uniform.filter(|m| !m.contains(painter.clip_rect())) {
+                        mask.icon(ui, paint);
+                    } else {
+                        paint();
+                    }
                 } else {
-                    paint();
-                }
-            } else {
-                let glyph = self.glyph(i);
-                if !glyph.is_empty() {
-                    measured.paint_glyph(&painter, glyph, center, color);
+                    let glyph = self.glyph(i);
+                    if !glyph.is_empty() {
+                        let size = ICON * (side / measured_icon);
+                        measured.paint_glyph(&painter, glyph, center, color, size);
+                    }
                 }
             }
             if icon_height > 0.
@@ -1718,6 +1746,7 @@ impl GlassNavigationBar<'_> {
             {
                 // BadgedBox is inside the pressed graphics layer. Its own
                 // error color is independent of the animated icon tint.
+                let icon = Rect::from_center_size(center, vec2(side, icon_height));
                 let paint =
                     || Badges::paint(ui, badge, icon, self.font_scale, press_alpha, self.squircle);
                 if let Some(mask) = uniform {
@@ -1726,7 +1755,8 @@ impl GlassNavigationBar<'_> {
                     paint();
                 }
             }
-            if !tracked_caption && let Some(g) = caption.as_ref() {
+            let caption = caption.as_ref().filter(|_| available > 0.);
+            if !tracked_caption && let Some(g) = caption {
                 let bounds = Rect::from_min_size(
                     pos2(column, center.y + icon_height * 0.5),
                     vec2(column_width, g.size().y),
@@ -1766,7 +1796,7 @@ impl GlassNavigationBar<'_> {
         if content.moving {
             ui.ctx().request_repaint();
         }
-        response.with_new_rect(rect)
+        (response.with_new_rect(rect), bar)
     }
 }
 
@@ -1980,11 +2010,11 @@ mod tests {
                 .show(ctx, |ui| {
                     let mut selected = 0;
                     ui.add(
-                        GlassNavigationBar::new(&mut selected, &[""; 5]).icon_painter(
-                            |_, i, r, _, _| {
+                        GlassNavigationBar::new(&mut selected, &[""; 5])
+                            .horizontal_margin(24.)
+                            .icon_painter(|_, i, r, _, _| {
                                 bounds.borrow_mut()[i] = r;
-                            },
-                        ),
+                            }),
                     );
                 });
         });
@@ -2070,6 +2100,7 @@ mod tests {
                     .show(ctx, |ui| {
                         ui.add(
                             GlassNavigationBar::new(&mut active, &labels)
+                                .horizontal_margin(24.)
                                 .backdrop_texture(texture)
                                 .icon_painter(|_, i, rect, color, selected| {
                                     icons.borrow_mut().push((i, rect, color, selected));

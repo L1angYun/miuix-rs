@@ -104,6 +104,11 @@ impl SquircleSurface {
                 .set(base, Shape::rect_filled(rect, 0., self.color));
             return out;
         }
+        // SquircleShaderMaskNode draws the children without a mask while
+        // an animated surface has zero width or height.
+        if !rect.is_positive() && Squircle::of(ui).enabled() {
+            return out;
+        }
         let path = squircle_points_with_corners(rect, radii, extension);
         if clip {
             crate::material::clip::surface(ui, base, rect, &path);
@@ -140,6 +145,34 @@ mod tests {
                 });
             });
         });
+    }
+
+    #[test]
+    fn zero_size_mask_keeps_custom_child_paint() {
+        for size in [vec2(48., 0.), vec2(0., 48.)] {
+            let ctx = Context::default();
+            let frame = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let out = SquircleSurface::new(8.)
+                        .color(Color32::BLUE)
+                        .show(ui, |ui| {
+                            ui.set_min_size(size);
+                            ui.painter().circle_filled(
+                                ui.min_rect().min + vec2(4., 4.),
+                                2.,
+                                Color32::RED,
+                            );
+                        });
+                    assert!(!out.response.rect.is_positive());
+                });
+            });
+            assert!(
+                frame
+                    .shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape, Shape::Circle(c) if c.fill == Color32::RED))
+            );
+        }
     }
 
     #[test]

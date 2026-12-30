@@ -191,9 +191,65 @@ fn custom_renderer_receives_the_same_scaled_corners_as_refraction() {
 }
 
 #[test]
+fn continuous_mask_follows_resolved_corners_before_layer_scaling() {
+    let capsule = GlassShape::CAPSULE;
+    let square = vec2(40., 40.);
+    let wide = vec2(480., 160.);
+    let mixed = GlassShape::corners(20., 8., 12., 0.);
+    let near = vec2(300., 40.02);
+    // An infinite top-start radius consumes its whole logical pair. The
+    // finite bottom-start must not trigger a continuous mask on a square.
+    let pair = GlassShape::corners(f32::INFINITY, 0., 0., 8.);
+    for (shape, size, expected) in [
+        (capsule, square, false),
+        (capsule, wide, true),
+        (capsule, vec2(160., 480.), true),
+        (capsule, vec2(4096., 0.5), true),
+        (capsule.extension(2.), vec2(0.5, 4096.), true),
+        (capsule, vec2(16384., 96.), true),
+        (mixed.extension(1.), near, false),
+        (mixed.extension(1.001), near, true),
+        (mixed.extension(2.), near, true),
+        (capsule.extension(1.), wide, false),
+        (GlassShape::RECTANGLE, wide, false),
+        (pair, square, false),
+        (GlassShape::corners(0., 8., 0., 20.), square, true),
+    ] {
+        assert_eq!(shape.requires_continuous_mask(size), expected);
+        for rtl in [false, true] {
+            let path = shape.contour(Rect::from_min_size(pos2(0., 0.), size), rtl);
+            assert!(path.len() >= 3);
+            for density in [0.375, 1.75, 3.] {
+                let field = shape.silhouette(size, rtl, density).unwrap();
+                let rows = field.shader_uniforms();
+                assert_eq!(rows[0][2] > 0., expected);
+                assert_eq!(rows[2..].iter().any(|r| r[2] > 0. || r[3] > 0.), expected);
+                assert!(field.distance(field.size() * 0.5) < 0.);
+                // Check the full clip, including the last join and the
+                // transition from each straight edge to the sampled curve.
+                // Keep the error below 1/8 texel, tighter for subpixel strips.
+                let tolerance = (field.size().min_elem() / 32.).min(0.125);
+                for (&a, &b) in path.iter().zip(path.iter().cycle().skip(1)) {
+                    for t in [0., 0.25, 0.5, 0.75] {
+                        let p = (a + (b - a) * t).to_vec2() * density;
+                        let distance = field.distance(p);
+                        assert!(
+                            distance.abs() <= tolerance,
+                            "{shape:?} {size:?} rtl={rtl} density={density} p={p:?} d={distance}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn invalid_layer_dimensions_do_not_create_glass_fields() {
     let shape = GlassShape::CAPSULE;
     for invalid in [0.0, -1.0, f32::INFINITY, f32::NAN] {
+        assert!(!shape.requires_continuous_mask(vec2(invalid, 10.)));
+        assert!(!shape.requires_continuous_mask(vec2(10., invalid)));
         assert!(shape.silhouette(vec2(invalid, 10.0), false, 1.0).is_none());
         assert!(shape.silhouette(vec2(8.0, 10.0), true, invalid).is_none());
     }

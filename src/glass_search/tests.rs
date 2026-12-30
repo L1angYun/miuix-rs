@@ -683,6 +683,74 @@ fn scroll_tweens_reverse_at_the_current_opacity_and_use_the_full_duration() {
 }
 
 #[test]
+fn aborted_cancel_and_held_escape_do_not_dismiss_a_reopened_search() {
+    for mid_exit in [false, true] {
+        let mut scene = Scene::new();
+        let ready = scene.frame(vec![Event::Text("old".into())]).unwrap();
+        scene.ctx.style_mut(|s| s.animation_time = 0.2);
+        let draw = |scene: &mut Scene, time, events| {
+            scene
+                .with_input(
+                    RawInput {
+                        time: Some(time),
+                        ..raw(events)
+                    },
+                    |_| {},
+                )
+                .unwrap()
+        };
+        let pos = ready.cancel.rect.center();
+        let away = pos + vec2(0., 120.);
+        let pointer = |pos, pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        let press = || vec![Event::PointerMoved(pos), pointer(pos, true)];
+        let pressed = draw(&mut scene, 0.30, press());
+        assert!(scene.open && pressed.cancel.is_pointer_button_down_on());
+        assert!(!pressed.field.has_focus() && !scene.ime);
+        draw(&mut scene, 0.34, vec![Event::PointerMoved(away)]);
+        let aborted = draw(&mut scene, 0.38, vec![pointer(away, false)]);
+        assert!(scene.open && !aborted.cancel.clicked());
+        assert_eq!(aborted.inner, "old");
+        assert!(!aborted.field.has_focus() && !scene.ime);
+
+        // Hold Escape across a successful Cancel, then release it only
+        // after the host has requested a new session with the same ID.
+        draw(&mut scene, 0.45, vec![key(Key::Escape)]);
+        draw(&mut scene, 0.60, press());
+        draw(&mut scene, 0.65, vec![pointer(pos, false)]);
+        assert!(!scene.open && scene.query.is_empty() && !scene.ime);
+        let progress = if mid_exit {
+            draw(&mut scene, 0.70, vec![]);
+            let closing = draw(&mut scene, 0.78, vec![]);
+            assert!(!closing.cancel.enabled() && closing.inner.is_empty());
+            assert!(closing.progress > 0. && closing.progress < 1.);
+            closing.progress
+        } else {
+            1.
+        };
+        scene.open = true;
+        let next = draw(
+            &mut scene,
+            0.78,
+            vec![escape_up(), Event::Text("new".into())],
+        );
+        assert!((next.progress - progress).abs() < 1e-5);
+        assert!(scene.open && next.field.has_focus() && scene.ime);
+        assert_eq!(next.inner, "new");
+        let settled = draw(&mut scene, 1.20, vec![]);
+        assert_eq!(settled.progress, 1.);
+        assert_eq!(settled.field.rect, ready.field.rect);
+        assert_eq!(settled.inner, "new");
+        draw(&mut scene, 1.25, vec![key(Key::BrowserBack)]);
+        assert!(!scene.open && scene.query.is_empty() && !scene.ime);
+    }
+}
+
+#[test]
 fn closing_keeps_the_modal_shield_until_the_fade_finishes() {
     let ctx = Context::default();
     let mut query = String::new();
@@ -755,6 +823,66 @@ fn page_input_mounts_search_immediately_and_starts_all_tracks_on_the_next_frame(
     ctx.style_mut(|style| style.animation_time = 0.);
     draw(0.7, false, false);
     assert_eq!(draw(0.8, true, true).0, Some(1.));
+}
+
+#[test]
+fn cancel_releases_focus_now_and_starts_the_exit_tracks_together_next_frame() {
+    let mut scene = Scene::new();
+    let ready = scene.frame(vec![Event::Text("keep".into())]).unwrap();
+    let pos = ready.cancel.rect.center();
+    let button = |pressed| Event::PointerButton {
+        pos,
+        pressed,
+        button: PointerButton::Primary,
+        modifiers: Modifiers::NONE,
+    };
+    scene.ctx.style_mut(|s| s.animation_time = 0.2);
+    let draw = |scene: &mut Scene, time, events, retry| {
+        let mut page = (0., 0., 0.);
+        let overlay = scene.with_input(
+            RawInput {
+                time: Some(time),
+                ..raw(events)
+            },
+            |ctx| {
+                page = GlassSearchOverlay::new("test").page_transition(ctx);
+                if retry && ctx.current_pass_index() == 0 {
+                    ctx.request_discard("Reflow on Cancel release");
+                }
+            },
+        );
+        (page, overlay)
+    };
+    draw(
+        &mut scene,
+        0.9,
+        vec![Event::PointerMoved(pos), button(true)],
+        false,
+    );
+    let (page, released) = draw(&mut scene, 1., vec![button(false)], true);
+    let covered = (0., 0.9, 1.);
+    assert_eq!(page, covered);
+    assert!(!scene.open && scene.query.is_empty() && !scene.ime);
+    assert!(!released.unwrap().field.has_focus());
+    assert!(scene.ctx.has_requested_repaint());
+    // An irregular first interval is not part of the animation duration.
+    let (page, first) = draw(&mut scene, 1.09, vec![], false);
+    let first = first.unwrap();
+    assert_eq!(page, covered);
+    assert_eq!(first.progress, 1.);
+    assert_eq!(first.field.rect, ready.field.rect);
+    assert!(!first.cancel.enabled() && !first.field.has_focus());
+    let ((alpha, scale, blur), moving) = draw(&mut scene, 1.14, vec![], false);
+    let moving = moving.unwrap();
+    let p = 1. - geometry(0.05 / Transition::DURATION);
+    assert!((moving.progress - p).abs() < 1e-5);
+    assert!(moving.field.rect.width() > first.field.rect.width());
+    assert!((alpha - page_easing(0.05 / 0.15, false)).abs() < 1e-5);
+    assert!((scale - (1. - 0.1 * p)).abs() < 1e-5);
+    assert!((blur - (1. - 0.05 / 0.12)).abs() < 1e-5);
+    let (page, gone) = draw(&mut scene, 1.5, vec![], false);
+    assert!(gone.is_none() && !scene.ime);
+    assert_eq!(page, (1., 1., 0.));
 }
 
 #[test]

@@ -82,7 +82,8 @@ pub use glass::GlassNavigationBar;
 pub use glass_controls::*;
 pub use glass_popup::{
     GlassDropdownPopup, GlassPopup, GlassPopupAnchor, GlassPopupBackProgress, GlassPopupFilter,
-    GlassPopupItem, GlassPopupSizing, GlassTransformPopup, set_glass_popup_filter,
+    GlassPopupFrame, GlassPopupItem, GlassPopupPlacement, GlassPopupSizing, GlassPopupVisuals,
+    GlassTransformPopup, place_glass_popup, set_glass_popup_filter,
 };
 pub use glass_style::*;
 pub use haptic::{
@@ -131,18 +132,20 @@ pub use input::{
     SearchBarResponse, SearchClearButton, SearchInput, TextField, TextFieldColors, TextFieldLayout,
     TextFieldOutput, TextFieldPreference, TextFieldPreferenceColors,
 };
-pub use list_popup::{ListPopup, ListPopupAlign, OverlayListPopup};
+pub use list_popup::{ListPopup, ListPopupAlign, OverlayListPopup, PopupLayout};
 pub use material::*;
 pub use menus::*;
 pub use nav::{NavBackStack, NavController};
 pub use navigation::{
-    FloatingNavigationBar, NavigationBar, NavigationBarDisplayMode, NavigationRail,
-    NavigationRailState, NavigationRailValue,
+    FloatingNavigationBar, NavigationBar, NavigationBarDisplayMode, NavigationBarInsets,
+    NavigationRail, NavigationRailState, NavigationRailValue,
 };
 pub use pager::*;
 pub use pickers::{NumberPicker, NumberPickerColors};
 pub use preferences::*;
-pub use press_feedback::{PressFeedbackType, PressInteraction, PressOrigin, Pressable};
+pub use press_feedback::{
+    PressFeedback, PressFeedbackType, PressInteraction, PressOrigin, Pressable,
+};
 pub use ranges::*;
 pub use scaffold::*;
 pub use sheets::*;

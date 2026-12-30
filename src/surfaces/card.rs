@@ -12,11 +12,11 @@ pub struct Card {
     radius: Option<f32>,
     fill: Option<Color32>,
     ink: Option<Color32>,
-    feedback: PressFeedbackType,
+    feedback: crate::PressFeedback,
     indication: bool,
     held: bool,
     clickable: Option<bool>,
-    long_press: bool,
+    long_press: Option<bool>,
     corners: Option<crate::Squircle>,
 }
 
@@ -76,14 +76,20 @@ impl Card {
     /// Recognize a held primary pointer, including a stationary mouse.
     /// Read `response.long_touched()` once at the host's long-press timeout.
     /// Add `clickable(true)` to handle short clicks on the same card.
+    /// Pass false to suppress native long touches as well.
     pub fn long_press(mut self, enabled: bool) -> Self {
-        self.long_press = enabled;
+        self.long_press = Some(enabled);
         self
     }
 
     /// Sink or tilt the card on press. For compatibility, enabling an effect
     /// without specifying an action also enables short clicks.
-    pub fn press_feedback(mut self, feedback: PressFeedbackType) -> Self {
+    pub fn press_feedback(self, feedback: PressFeedbackType) -> Self {
+        self.press_feedback_with(crate::PressFeedback::new(feedback))
+    }
+
+    /// Set a custom scale or tilt and spring. Click behavior follows [Self::press_feedback].
+    pub fn press_feedback_with(mut self, feedback: crate::PressFeedback) -> Self {
         self.feedback = feedback;
         self
     }
@@ -111,10 +117,10 @@ impl Card {
                 )
             }
         };
-        let short = self.clickable.unwrap_or(
-            !self.long_press && (self.indication || self.feedback != PressFeedbackType::None),
-        );
-        let interactive = short || self.long_press;
+        let long = self.long_press == Some(true);
+        let short = self
+            .clickable
+            .unwrap_or(!long && (self.indication || self.feedback.kind != PressFeedbackType::None));
         let mut out = Surface::new()
             .color(self.fill.unwrap_or(fill))
             .content_color(self.ink.unwrap_or(ink))
@@ -125,23 +131,21 @@ impl Card {
                     .enabled(),
             )
             .inside_margin(self.padding)
-            .clickable(interactive)
+            .clickable(short || long)
             .show_indication(self.indication)
-            .press_feedback(if interactive {
-                self.feedback
-            } else {
-                PressFeedbackType::None
-            })
+            .press_feedback_with(self.feedback)
             .hold_down(self.held)
-            .show(ui, |ui| {
+            .show_card(ui, |ui| {
                 if ui.available_width().is_finite() {
                     ui.set_min_width(ui.available_width());
                 }
                 ui.spacing_mut().item_spacing.y = 0.;
                 content(ui)
             });
-        if self.long_press {
-            recognize_hold(ui, &mut out.response, short);
+        match self.long_press {
+            Some(true) => recognize_hold(ui, &mut out.response, short),
+            Some(false) => out.response.flags.remove(Flags::LONG_TOUCHED),
+            None => {}
         }
         out
     }

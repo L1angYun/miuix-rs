@@ -35,6 +35,12 @@ impl Host {
         }
     }
 
+    // Custom layouts may stack even when they share the root scaffold.
+    pub fn stacked(mut self) -> Self {
+        self.local = true;
+        self
+    }
+
     pub fn is_open(self, ctx: &Context) -> bool {
         if Popup::is_id_open(ctx, self.id) {
             return true;

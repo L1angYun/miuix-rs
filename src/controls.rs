@@ -876,6 +876,7 @@ pub(crate) fn slider_hover(
     #[derive(Clone, Copy, PartialEq)]
     enum Pause {
         Mouse(Pos2),
+        Layout(u64),
         Touch,
     }
 
@@ -925,6 +926,22 @@ pub(crate) fn slider_hover(
     // for a real or layout-generated mouse sample before restoring hover.
     if cancelled || (released && !refresh) || (refresh && approaching(pos)) {
         return pause(Pause::Mouse(pos));
+    }
+    // A layout Move runs during Compose rendering, after the thumb scale
+    // target has been read. Re-entry takes effect on the next composition,
+    // even when the layout is repeated in this frame. Real moves are earlier.
+    if !down && !moved {
+        let frame = ui.ctx().cumulative_frame_nr();
+        if paused == Some(Pause::Layout(frame)) {
+            return None;
+        }
+        if refresh
+            && (released || matches!(paused, Some(Pause::Mouse(_))))
+            && ui.style().animation_time > 0.
+        {
+            ui.ctx().request_repaint();
+            return pause(Pause::Layout(frame));
+        }
     }
     if let Some(Pause::Mouse(previous)) = paused
         && !pressed
@@ -1332,12 +1349,18 @@ impl Track {
         (self.along(point) - current).abs() * self.start.distance(self.end) <= self.radius * 1.22
     }
 
-    fn drag(&self, down: &Track, grabbed: f32, pointer: &SliderPointer) -> Option<f32> {
+    fn drag(
+        &self,
+        down: &Track,
+        grabbed: f32,
+        pointer: &SliderPointer,
+        stepped: bool,
+    ) -> Option<f32> {
         let origin = pointer.origin;
         let on_thumb = down.near(origin, grabbed);
-        if pointer.tap && self == down {
-            // A tap on the knob itself must not move it toward the fingertip.
-            return (!on_thumb).then(|| self.along(origin));
+        if pointer.tap && self == down && on_thumb && !stepped {
+            // Preserve an unstepped value exactly when tapping its knob.
+            return None;
         }
         let offset = if on_thumb {
             origin - down.point(grabbed)
@@ -1345,7 +1368,19 @@ impl Track {
             Vec2::ZERO
         };
         let pos = if pointer.tap { origin } else { pointer.pos };
-        Some(self.along(pos - offset))
+        let at = pos - offset;
+        if !stepped {
+            return Some(self.along(at));
+        }
+        // Slider.kt divides from the left or top before mirroring in Float.
+        // Reversing the numerator instead can round a midpoint one tick up.
+        let (p, start, end) = if self.start.x == self.end.x {
+            (at.y, self.start.y, self.end.y)
+        } else {
+            (at.x, self.start.x, self.end.x)
+        };
+        let visual = unit((p - start.min(end)) / (end - start).abs());
+        Some(if start > end { 1. - visual } else { visual })
     }
 }
 
@@ -1422,7 +1457,7 @@ impl Slider<'_> {
                     response.request_focus();
                 }
                 let current = unit(self.scale().fraction(grabbed) as f32);
-                let fraction = input_track.drag(&down, current, pointer);
+                let fraction = input_track.drag(&down, current, pointer, self.steps > 0);
                 // No displacement means re-resolve the grabbed value. Keep an
                 // unstepped value exact instead of round-tripping through f32
                 // coordinates, which can otherwise emit a spurious changed().

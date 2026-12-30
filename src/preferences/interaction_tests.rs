@@ -780,6 +780,7 @@ fn glass_bars_block_hover_on_the_dropdown_row_beneath_them() {
                     } else {
                         overlay.add(
                             GlassNavigationBar::new(&mut selected, &["Home", "Add"])
+                                .horizontal_margin(24.)
                                 .default_window_insets_padding(false)
                                 .on_select(|index| callbacks.push(index)),
                         );
@@ -790,7 +791,7 @@ fn glass_bars_block_hover_on_the_dropdown_row_beneath_them() {
                 (row, tint)
             };
             let bounds = draw(vec![]).0.response.rect;
-            let item = bounds.center() + vec2(bounds.width() * 0.2, 0.);
+            let item = bounds.center() + vec2(41., 0.);
             let margin = bounds.left_center() + vec2(6., 0.);
             let hover =
                 palette
@@ -1005,6 +1006,105 @@ fn switch_drag_commits_once_on_release_in_both_directions() {
         assert!(released.changed() && after);
         let (idle, after) = draw(vec![]);
         assert!(!idle.changed() && after);
+    }
+}
+
+#[test]
+fn preference_rows_announce_one_role_on_focus_and_activation() {
+    use egui::output::OutputEvent;
+
+    fn announcement(output: &FullOutput) -> &OutputEvent {
+        let mut events = output
+            .platform_output
+            .events
+            .iter()
+            .filter(|e| e.widget_info().label.as_deref() == Some("Setting"));
+        let event = events.next().expect("missing row announcement");
+        assert!(
+            events.next().is_none(),
+            "{:?}",
+            output.platform_output.events
+        );
+        event
+    }
+
+    for (kind, role, before, after) in [
+        ("switch", WidgetType::Checkbox, Some(false), Some(true)),
+        ("check", WidgetType::Checkbox, Some(false), Some(true)),
+        ("mixed", WidgetType::Checkbox, None, None),
+        ("radio", WidgetType::RadioButton, Some(true), Some(true)),
+        ("arrow", WidgetType::Button, None, None),
+        ("dropdown", WidgetType::ComboBox, None, None),
+        ("spinner", WidgetType::ComboBox, None, None),
+        ("glass", WidgetType::ComboBox, None, None),
+    ] {
+        let ctx = Context::default();
+        let mut checked = false;
+        let mut selected = 0;
+        let mut draw = |events, focus: Option<egui::Id>, enabled: bool| {
+            frame(&ctx, events, |ui| {
+                if let Some(id) = focus {
+                    ui.memory_mut(|m| m.request_focus(id));
+                }
+                if !enabled {
+                    ui.disable();
+                }
+                let name = "Setting";
+                let labels = ["A", "B"];
+                match kind {
+                    "switch" => ui.add(SwitchPreference::new(name, &mut checked)),
+                    "check" => ui.add(CheckboxPreference::new(name, &mut checked)),
+                    "mixed" => ui.add(CheckboxPreference::controlled(
+                        name,
+                        ToggleableState::Indeterminate,
+                    )),
+                    "radio" => ui.add(RadioButtonPreference::new(name, true)),
+                    "arrow" => ui.add(ArrowPreference::new(name)),
+                    "dropdown" => {
+                        ui.add(crate::DropdownPreference::new(name, &mut selected, &labels))
+                    }
+                    "spinner" => {
+                        ui.add(crate::SpinnerPreference::new(name, &mut selected, &labels))
+                    }
+                    "glass" => ui.add(crate::GlassDropdownPreference::new(
+                        name,
+                        &mut selected,
+                        &labels,
+                    )),
+                    _ => unreachable!(),
+                }
+            })
+        };
+        let id = draw(vec![], None, true).0.id;
+        let (row, out) = draw(keyboard(Key::Enter, true), Some(id), false);
+        assert!(!row.enabled() && !row.clicked() && !row.changed());
+        assert!(
+            !out.platform_output
+                .events
+                .iter()
+                .any(|e| matches!(e, OutputEvent::Clicked(_)))
+        );
+        row.surrender_focus();
+        draw(keyboard(Key::Enter, false), None, true);
+        let (row, out) = draw(vec![], Some(id), true);
+        assert!(row.has_focus(), "{kind}");
+        let OutputEvent::FocusGained(info) = announcement(&out) else {
+            panic!("missing focus for {kind}")
+        };
+        assert_eq!(
+            (info.typ, info.enabled, info.selected),
+            (role, true, before)
+        );
+        // Opening a popup can discard the activation pass to measure its rows.
+        if role == WidgetType::ComboBox {
+            continue;
+        }
+        let (row, out) = draw(keyboard(Key::Space, true), None, true);
+        assert!(row.clicked(), "{kind}");
+        let OutputEvent::Clicked(info) = announcement(&out) else {
+            panic!("missing activation for {kind}")
+        };
+        assert_eq!((info.typ, info.enabled, info.selected), (role, true, after));
     }
 }
 

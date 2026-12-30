@@ -86,9 +86,11 @@ fn glass_row_assigns_odd_pixels_to_the_first_logical_destinations() {
             };
             ui.with_layout(layout, |ui| {
                 ui.add(
-                    GlassNavigationBar::new(&mut selected, &[""; 5]).icon_painter(
-                        |_, i, rect, _, _| centers.borrow_mut()[i] = rect.center().x * 1.75,
-                    ),
+                    GlassNavigationBar::new(&mut selected, &[""; 5])
+                        .horizontal_margin(24.)
+                        .icon_painter(|_, i, rect, _, _| {
+                            centers.borrow_mut()[i] = rect.center().x * 1.75
+                        }),
                 );
             });
             // 700px minus 42px margins and 14px row insets on each side

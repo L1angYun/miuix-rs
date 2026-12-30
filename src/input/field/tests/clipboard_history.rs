@@ -247,6 +247,49 @@ fn showing_a_password_keeps_both_editors_single_line_and_blocks_cut_and_copy() {
 }
 
 #[test]
+fn floating_password_label_identifies_edits_without_exposing_the_value() {
+    for glass in [false, true] {
+        let ctx = Context::default();
+        let mut value = String::new();
+        let mut run = |events, visible| {
+            frame(&ctx, events, |ui| {
+                if glass {
+                    ui.add(
+                        GlassTextField::new(&mut value)
+                            .label("密码")
+                            .password_with_visibility(visible),
+                    )
+                } else {
+                    ui.add(
+                        TextField::new(&mut value)
+                            .label("密码")
+                            .password_with_visibility(visible),
+                    )
+                }
+            })
+        };
+        let (field, empty) = run(vec![], false);
+        let labels = empty.shapes.iter().filter(|entry| {
+            matches!(&entry.shape, Shape::Text(t) if t.galley.text() == "密码" && !t.galley.rows.is_empty())
+        });
+        assert_eq!(labels.count(), 1);
+        field.request_focus();
+        for (visible, count) in [(false, 1), (true, 2)] {
+            let (field, output) = run(vec![Event::Text("😀".into())], visible);
+            assert!(field.changed());
+            let masked = egui::epaint::text::PASSWORD_REPLACEMENT_CHAR
+                .to_string()
+                .repeat(count);
+            assert!(output.platform_output.events.iter().any(|event| {
+                let info = event.widget_info();
+                info.hint_text.as_deref() == Some("密码")
+                    && info.current_text_value.as_deref() == Some(masked.as_str())
+            }));
+        }
+    }
+}
+
+#[test]
 fn toggling_password_visibility_keeps_the_preedit_separate_from_the_selection() {
     let ctx = Context::default();
     let mut value = "A😀B".to_owned();
@@ -401,6 +444,71 @@ fn clearing_a_password_from_the_model_ends_undo_but_user_deletion_does_not() {
     value.clear();
     assert!(!run(undo(), &mut value).changed());
     assert!(value.is_empty());
+}
+
+#[test]
+fn replacing_a_nonempty_password_starts_new_history_even_at_the_same_length() {
+    for glass in [false, true] {
+        let ctx = Context::default();
+        let mut state = TextEditState::default();
+        let mut run = |value: &mut String, events, visible| {
+            retried(&ctx, events, |ui| {
+                if glass {
+                    ui.add(
+                        GlassTextField::new(value)
+                            .state(&mut state)
+                            .password_with_visibility(visible),
+                    )
+                } else {
+                    ui.add(TextField::new(value).password_with_visibility(visible))
+                }
+            })
+            .0
+        };
+        let mut value = "甲a".to_owned();
+        run(&mut value, vec![], false).request_focus();
+        run(&mut value, vec![Event::Text("b".into())], false);
+        assert_eq!(value, "甲ab");
+        // Keep the same allocation and byte count when replacing the model.
+        value.replace_range(.., "乙cd");
+        let undo = || key(Key::Z, Modifiers::COMMAND);
+        assert!(!run(&mut value, undo(), true).changed());
+        assert_eq!(value, "乙cd");
+        let commit = Event::Ime(ImeEvent::Commit("字".into()));
+        assert!(run(&mut value, vec![commit], false).changed());
+        assert_eq!(value, "乙cd字");
+        assert!(run(&mut value, undo(), true).changed());
+        assert_eq!(value, "乙cd");
+        assert!(!run(&mut value, undo(), true).changed());
+    }
+}
+
+#[test]
+fn password_undo_ends_on_done_or_a_coalesced_window_blur_and_refocus() {
+    for done in [false, true] {
+        let ctx = Context::default();
+        let mut value = "a".to_owned();
+        let mut run = |events| {
+            frame(&ctx, events, |ui| {
+                ui.add(TextField::new(&mut value).password(true))
+            })
+            .0
+        };
+        run(vec![]).request_focus();
+        assert!(run(vec![Event::Text("b".into())]).changed());
+        let mut events = Vec::new();
+        if done {
+            let submitted = run(enter());
+            assert!(!submitted.has_focus());
+            submitted.request_focus();
+        } else {
+            events.extend([Event::WindowFocused(false), Event::WindowFocused(true)]);
+        }
+        events.extend(key(Key::Z, Modifiers::COMMAND));
+        let response = run(events);
+        assert!(response.has_focus() && !response.changed());
+        assert_eq!(value, "ab");
+    }
 }
 
 #[test]

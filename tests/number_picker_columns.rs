@@ -90,6 +90,84 @@ fn passing_february_clamps_the_day_even_when_the_month_returns_in_one_frame() {
 }
 
 #[test]
+fn a_focused_controlled_day_announces_only_confirmed_values_across_passes() {
+    use miuix::egui::{Key, WidgetType, output::OutputEvent};
+
+    let ctx = Context::default();
+    let mut day = 31;
+    let mut first = true;
+    let mut frame = |mut month: i32, key: Option<Key>, accept: Option<i32>| {
+        let mut requests = Vec::new();
+        let events = key
+            .into_iter()
+            .flat_map(|key| {
+                [true, false].map(|pressed| Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                })
+            })
+            .collect();
+        let out = draw(&ctx, events, |ui| {
+            ui.add(wheel(&mut month, 1..=12));
+            let last = if month == 2 { 28 } else { 31 };
+            let row = ui.add(
+                wheel(&mut day, 1..=last)
+                    .label(|d| format!("Day {d:02}"))
+                    .controlled(true)
+                    .on_value_change(|d| requests.push(d)),
+            );
+            assert!(!row.changed());
+            if first {
+                row.request_focus();
+                first = false;
+            }
+            assert!(row.has_focus());
+            if ctx.current_pass_index() == 0 {
+                if let Some(value) = accept {
+                    day = value;
+                }
+                ctx.request_discard("remeasure both date columns");
+            }
+        });
+        assert!(out.platform_output.num_completed_passes > 1);
+        let announcements = out
+            .platform_output
+            .events
+            .into_iter()
+            .filter_map(|event| match event {
+                OutputEvent::ValueChanged(info) if info.typ == WidgetType::Slider => {
+                    Some((info.value.unwrap() as i32, info.label.unwrap()))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        (requests, announcements)
+    };
+    assert_eq!(frame(1, None, None), (vec![], vec![]));
+    // A rejected wrap to 1 must not be announced as a change.
+    assert_eq!(frame(1, Some(Key::ArrowDown), None), (vec![1], vec![]));
+    assert_eq!(
+        frame(1, Some(Key::ArrowUp), Some(30)),
+        (vec![30], vec![(30, "Day 30, 1 - 31".into())])
+    );
+    // February changes the displayed day before the owner normalizes it.
+    assert_eq!(
+        frame(2, None, None),
+        (vec![], vec![(28, "Day 28, 1 - 28".into())])
+    );
+    assert_eq!(frame(2, None, Some(28)), (vec![], vec![]));
+    assert_eq!(frame(2, Some(Key::ArrowUp), None), (vec![27], vec![]));
+    assert_eq!(
+        frame(2, None, Some(27)),
+        (vec![], vec![(27, "Day 27, 1 - 28".into())])
+    );
+    assert_eq!(frame(2, None, None), (vec![], vec![]));
+}
+
+#[test]
 fn changing_hour_range_with_a_pending_echo_rebases_only_that_column() {
     let ctx = Context::default();
     let mut minute = 59;

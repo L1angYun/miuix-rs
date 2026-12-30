@@ -120,30 +120,17 @@ impl Pressable {
             return;
         }
         let input = PressInput::read(hit);
-        let (now, down, end) = ctx.input(|i| {
-            let up = i.pointer.primary_released() && !crate::controls::pointer_cancelled(i);
+        let (now, down, released) = ctx.input(|i| {
             (
                 i.time,
                 i.pointer.press_origin(),
-                i.pointer.interact_pos().filter(|_| up),
+                i.pointer.primary_released(),
             )
         });
-        // A stationary hold may outlive egui's click timeout. Distinguish
-        // that release from a drag whose first movement arrived with up.
-        let up = end.is_some_and(|end| {
-            clicked
-                || self
-                    .active
-                    .as_ref()
-                    .and_then(|s| s.down)
-                    .is_some_and(|start| {
-                        start.distance(end) <= ctx.options(|o| o.input_options.max_click_dist)
-                    })
-        });
-        if (!hit.contains_pointer() && !clicked)
-            || hit.dragged()
+        let up = released && !input.pointer_cancelled && self.valid_release(hit);
+        if hit.dragged()
             || hit.drag_stopped()
-            || (!input.pointer_down && !up)
+            || (!up && (!hit.contains_pointer() || !input.pointer_down))
         {
             self.cancel(&mut emit);
             return;
@@ -175,6 +162,52 @@ impl Pressable {
             self.active = None;
             emit(PressInteraction::Release(origin));
         }
+    }
+
+    // A hold may outlive egui's click timeout. Conversely, egui may report
+    // a click if the first large displacement arrives in the up event.
+    // Evaluate the gesture up to that event, not the end of the frame.
+    fn valid_release(&self, hit: &Response) -> bool {
+        let mut start = self.active.as_ref().and_then(|s| s.down);
+        let ctx = &hit.ctx;
+        let limit = ctx.options(|o| o.input_options.max_click_dist);
+        let release = ctx.input(|i| {
+            for event in &i.events {
+                match event {
+                    egui::Event::PointerMoved(pos)
+                        if start.is_some_and(|p| p.distance(*pos) > limit) =>
+                    {
+                        return None;
+                    }
+                    egui::Event::PointerGone if start.is_some() => return None,
+                    egui::Event::PointerButton {
+                        button: PointerButton::Primary,
+                        pressed,
+                        pos,
+                        ..
+                    } => {
+                        if *pressed {
+                            start = Some(*pos);
+                        } else {
+                            return (start?.distance(*pos) <= limit)
+                                .then_some((*pos, Some(*pos) == i.pointer.interact_pos()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        });
+        let Some((pos, at_pointer)) = release else {
+            return false;
+        };
+        if at_pointer {
+            return hit.contains_pointer();
+        }
+        let local = ctx
+            .layer_transform_from_global(hit.layer_id)
+            .map_or(pos, |t| t * pos);
+        hit.interact_rect.contains(local)
     }
 }
 
@@ -269,6 +302,114 @@ mod tests {
         assert!(frame(1., vec![]).is_empty());
         assert_eq!(frame(1.1, vec![button(false)]), [Release(origin())]);
         assert!(!press.is_pressed());
+    }
+
+    #[test]
+    fn a_hold_ends_at_the_release_event_even_with_batched_motion() {
+        let away = Event::PointerMoved(pos2(200., 200.));
+        for (events, end) in [
+            (vec![button(false), away.clone()], Release(origin())),
+            (vec![away, button(false)], Cancel(origin())),
+        ] {
+            let ctx = Context::default();
+            let mut press = Pressable::default();
+            let mut frame = |t, events| draw(&ctx, &mut press, t, events, "preview");
+            assert!(frame(0., vec![]).is_empty());
+            assert!(frame(0.1, down()).is_empty());
+            assert_eq!(frame(0.25, vec![]), [Press(origin())]);
+            assert!(frame(1., vec![]).is_empty());
+            assert_eq!(frame(1.1, events), [end]);
+            assert!(frame(1.2, vec![]).is_empty());
+            assert!(!press.is_pressed());
+        }
+    }
+
+    #[test]
+    fn a_displaced_up_without_a_move_is_not_a_tap() {
+        let ctx = Context::default();
+        let mut press = Pressable::new();
+        let mut frame = |t, events| draw(&ctx, &mut press, t, events, "preview");
+        let up = Event::PointerButton {
+            pos: pos2(80., 28.),
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        };
+        assert!(frame(0., vec![]).is_empty());
+        assert!(frame(0.1, down()).is_empty());
+        assert!(frame(0.15, vec![up.clone()]).is_empty());
+        let mut tap = down();
+        tap.push(up);
+        assert!(frame(0.2, tap).is_empty());
+        assert!(!press.is_pressed());
+    }
+
+    #[test]
+    fn batched_release_uses_layer_local_bounds_and_the_original_down() {
+        let ctx = Context::default();
+        let mut press = Pressable::new().delay(Duration::ZERO);
+        let mut frame = |t, events| draw(&ctx, &mut press, t, events, "preview");
+        assert!(frame(0., vec![]).is_empty());
+        let layer = ctx.read_response(origin().widget).unwrap().layer_id;
+        let transform = egui::emath::TSTransform::new(vec2(140., 0.), 2.);
+        ctx.set_transform_layer(layer, transform);
+        let pos = transform * pos2(24., 28.);
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        assert_eq!(
+            frame(0.1, vec![Event::PointerMoved(pos), button(true)]),
+            [Press(origin())]
+        );
+        assert_eq!(
+            frame(1., vec![button(false), Event::PointerMoved(Pos2::ZERO)]),
+            [Release(origin())]
+        );
+    }
+
+    #[test]
+    fn a_hold_obeys_the_host_slop_and_cannot_resume_after_an_excursion() {
+        for (limit, expected) in [(10., Release(origin())), (3., Cancel(origin()))] {
+            let ctx = Context::default();
+            ctx.options_mut(|o| o.input_options.max_click_dist = limit);
+            let mut press = Pressable::default().delay(Duration::ZERO);
+            let mut frame = |t, events| draw(&ctx, &mut press, t, events, "preview");
+            assert!(frame(0., vec![]).is_empty());
+            assert_eq!(frame(0.1, down()), [Press(origin())]);
+            let step = Event::PointerMoved(pos2(32., 28.));
+            let mut events = vec![step];
+            if limit < 8. {
+                events.push(Event::PointerMoved(pos2(24., 28.)));
+            }
+            let mut end = frame(1., events);
+            end.extend(frame(1.1, vec![button(false)]));
+            assert_eq!(end, [expected]);
+            assert!(!press.is_pressed());
+        }
+    }
+
+    #[test]
+    fn keyboard_clicks_stay_with_the_focused_control() {
+        for key in [egui::Key::Enter, egui::Key::Space] {
+            let ctx = Context::default();
+            let mut press = Pressable::default().delay(Duration::ZERO);
+            assert!(draw(&ctx, &mut press, 0., vec![], "preview").is_empty());
+            ctx.memory_mut(|m| m.request_focus(origin().widget));
+            let event = Event::Key {
+                key,
+                pressed: true,
+                physical_key: None,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            assert!(draw(&ctx, &mut press, 0.1, vec![event], "preview").is_empty());
+            let hit = ctx.read_response(origin().widget).unwrap();
+            assert!(hit.has_focus() && hit.clicked());
+            assert!(!press.is_pressed());
+        }
     }
 
     #[test]

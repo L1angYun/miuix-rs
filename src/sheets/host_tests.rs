@@ -232,6 +232,106 @@ fn return_focus_after_the_window_exits_without_overriding_a_new_selection() {
 }
 
 #[test]
+fn tab_skips_sheet_gesture_targets_after_open_and_reopen() {
+    for glass in [false, true] {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let frame = |mut open, key| {
+            let mut trigger = None;
+            let mut response = None;
+            let _ = ctx.run(input(420., key), |ctx| {
+                CentralPanel::default().show(ctx, |ui| trigger = Some(ui.button("Open")));
+                let body = |ui: &mut Ui| ui.button("Apply").id;
+                response = Some(if glass {
+                    GlassBottomSheet::new("tab").show(ctx, &mut open, body)
+                } else {
+                    BottomSheet::new("tab")
+                        .window(true)
+                        .show(ctx, &mut open, body)
+                });
+            });
+            (trigger.unwrap(), response.unwrap())
+        };
+        let opener = frame(false, None).0;
+        opener.request_focus();
+        for _ in 0..2 {
+            // Reopen immediately, on the pass that would restore the opener.
+            frame(true, None);
+            assert!(ctx.memory(|m| m.focused()).is_none());
+            frame(true, None);
+            let action = frame(true, Some(Key::Tab)).1.inner.unwrap();
+            assert_eq!(ctx.memory(|m| m.focused()), Some(action));
+            assert!(frame(true, Some(Key::Escape)).1.finished);
+        }
+        frame(false, None);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(opener.id));
+    }
+}
+
+#[test]
+fn newly_focused_sheet_actions_scroll_into_view_without_pinning_the_wheel() {
+    for glass in [false, true] {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut open = true;
+        let mut frame = |time, key, wheel, focus_first| {
+            let mut raw = input(420., key);
+            raw.time = Some(time);
+            if wheel {
+                raw.events.extend([
+                    Event::PointerMoved(raw.screen_rect.unwrap().center()),
+                    Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: vec2(0., 6.),
+                        modifiers: Modifiers::NONE,
+                    },
+                ]);
+            }
+            let mut sample = None;
+            let _ = ctx.run(raw, |ctx| {
+                let body = |ui: &mut Ui| {
+                    let first = ui.button("First");
+                    if focus_first {
+                        first.request_focus();
+                    }
+                    ui.add_space(1000.);
+                    (first.rect.top(), ui.button("Last"))
+                };
+                sample = if glass {
+                    GlassBottomSheet::new("scroll-focus")
+                        .progressive_blur(true)
+                        .body_scroll_id("page")
+                        .show(ctx, &mut open, body)
+                        .inner
+                } else {
+                    BottomSheet::new("scroll-focus")
+                        .show(ctx, &mut open, body)
+                        .inner
+                };
+            });
+            sample.unwrap()
+        };
+        let visible = |r: &egui::Response| r.interact_rect.contains(r.rect.center());
+        frame(0., None, false, false);
+        let (top, last) = frame(1., None, false, true);
+        assert!(!visible(&last));
+        frame(1.1, Some(Key::Tab), false, false);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(last.id));
+        frame(1.5, None, false, false);
+        assert!(visible(&frame(2., None, false, false).1));
+        for i in 0..12 {
+            frame(2.1 + i as f64 * 0.1, None, true, false);
+        }
+        assert!(!visible(&frame(4., None, false, false).1));
+        assert_eq!(ctx.memory(|m| m.focused()), Some(last.id));
+        frame(5., None, false, true);
+        frame(5.5, None, false, false);
+        let (restored, _) = frame(6., None, false, false);
+        assert!((restored - top).abs() < 1.);
+    }
+}
+
+#[test]
 fn keyboard_padding_can_be_disabled_without_losing_the_top_safe_area() {
     for glass in [false, true] {
         let ctx = Context::default();
@@ -493,6 +593,97 @@ fn window_frame_clips_the_scrim_sheet_and_body_without_remapping_the_texture() {
         vertices += mesh.vertices.len();
     }
     assert!(vertices > 4);
+}
+
+fn rounded_window_sheet() -> impl FnMut(Vec<Event>) -> Option<State> {
+    let ctx = Context::default();
+    ctx.style_mut(|style| style.animation_time = 0.);
+    let frame = crate::WindowComponentFrame {
+        top_corner_radius: 48.,
+        bottom_corner_radius: 32.,
+        ..Default::default()
+    };
+    let mut open = true;
+    let mut draw = move |events| {
+        let mut raw = input(420., None);
+        raw.events = events;
+        let mut dismissed = false;
+        let _ = ctx.run(raw, |ctx| {
+            dismissed = BottomSheet::new("corner")
+                .window(true)
+                .window_frame(frame)
+                .inside_margin(Vec2::ZERO)
+                .show(ctx, &mut open, |ui| ui.add_space(1200.))
+                .dismiss_requested;
+        });
+        let key = BottomSheet::new("corner").id.with("motion");
+        let state = ctx.data(|d| d.get_temp::<State>(key));
+        assert_eq!(state.is_none(), dismissed);
+        state
+    };
+    draw(vec![]).unwrap();
+    draw(vec![]).unwrap();
+    draw
+}
+
+fn corner_button(pos: egui::Pos2, pressed: bool) -> Event {
+    Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+#[test]
+fn rounded_window_frame_filters_handle_and_list_grabs_but_not_an_inside_drag() {
+    let outer = input(420., None).screen_rect.unwrap();
+    let corner = outer.left_top() + vec2(3., 3.);
+    let list = outer.left_bottom() + vec2(3., -3.);
+    for (start, end, visible) in [
+        (corner, corner + vec2(0., 90.), false),
+        (list, list - vec2(0., 90.), false),
+        (outer.center_top() + vec2(0., 3.), corner, true),
+    ] {
+        let mut draw = rounded_window_sheet();
+        let held = draw(vec![Event::PointerMoved(start), corner_button(start, true)]).unwrap();
+        assert_eq!(held.drag.is_some(), visible);
+        let moved = draw(vec![Event::PointerMoved(end)]).unwrap();
+        assert_eq!(moved.drag.is_some(), visible);
+        assert_eq!(moved.scroll_y, 0.);
+        assert_eq!(moved.y, 0.);
+    }
+}
+
+#[test]
+fn clipped_window_corner_rejects_wheel_and_routes_only_uncancelled_taps_to_the_frame() {
+    let outer = input(420., None).screen_rect.unwrap();
+    let pos = outer.left_bottom() + vec2(3., -3.);
+    let mut draw = rounded_window_sheet();
+    let wheel = |pos| {
+        vec![
+            Event::PointerMoved(pos),
+            Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0., -6.),
+                modifiers: Modifiers::NONE,
+            },
+        ]
+    };
+    assert_eq!(draw(wheel(pos)).unwrap().scroll_y, 0.);
+    assert!(draw(wheel(outer.center())).unwrap().scroll_y > 0.);
+    draw(vec![Event::PointerMoved(pos), corner_button(pos, true)]).unwrap();
+    draw(vec![Event::Touch {
+        device_id: egui::TouchDeviceId(1),
+        id: egui::TouchId(1),
+        phase: egui::TouchPhase::Cancel,
+        pos,
+        force: None,
+    }])
+    .unwrap();
+    assert!(draw(vec![corner_button(pos, false)]).is_some());
+    assert!(draw(vec![corner_button(pos, true)]).is_some());
+    assert!(draw(vec![corner_button(pos, false)]).is_none());
 }
 
 #[test]

@@ -322,6 +322,59 @@ fn nested_glass_keeps_the_edited_text_until_the_outer_dialog_finishes() {
 }
 
 #[test]
+fn dialog_launcher_release_uses_the_same_clock_with_or_without_a_modal_retry() {
+    fn tint(shape: &Shape, point: Pos2) -> Option<u8> {
+        if !shape.visual_bounding_rect().contains(point) {
+            return None;
+        }
+        // The outer row is clipped to the card corners and becomes a mesh.
+        let alpha = match shape {
+            Shape::Path(path) => path.fill.a(),
+            Shape::Mesh(mesh) => mesh.vertices.iter().map(|v| v.color.a()).max()?,
+            Shape::Vec(group) => return group.iter().find_map(|s| tint(s, point)),
+            _ => return None,
+        };
+        (0 < alpha && alpha < 255).then_some(alpha)
+    }
+
+    for kind in [Kind::Standard, Kind::Glass] {
+        let sample = |passes: usize| {
+            let mut scene = Scene::new();
+            scene.ctx.style_mut(|s| s.animation_time = 0.2);
+            let row = scene.label(kind.description(false), 0);
+            let alpha = |scene: &Scene| {
+                scene
+                    .output
+                    .shapes
+                    .iter()
+                    .find_map(|s| tint(&s.shape, row))
+                    .unwrap()
+            };
+            scene.click_at(row);
+            let outside = egui::pos2(30., 30.);
+            scene.frame(vec![Event::PointerMoved(outside)]);
+            for _ in 0..20 {
+                scene.frame(vec![]);
+            }
+            let held = alpha(&scene);
+            scene
+                .ctx
+                .options_mut(|o| o.max_passes = passes.try_into().unwrap());
+            scene.click_at(outside);
+            assert!(!scene.examples.dialog.open);
+            scene.frame(vec![]);
+            let start = alpha(&scene);
+            scene.frame(vec![]);
+            (held, start, alpha(&scene))
+        };
+        let normal = sample(1);
+        assert_eq!(normal.0, normal.1);
+        assert!(normal.2 < normal.1);
+        assert_eq!(sample(2), normal);
+    }
+}
+
+#[test]
 fn window_remains_mounted_during_animated_dismissal() {
     let mut scene = Scene::new();
     scene.ctx.style_mut(|s| s.animation_time = 0.2);

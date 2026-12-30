@@ -19,11 +19,14 @@ use std::{
 
 mod effects;
 mod expansion;
+mod swipe;
 mod window;
 pub use effects::{NavCornerClipMode, NavDisplayEffects};
 pub use expansion::NavExpansionHost;
+pub use swipe::{NavSwipeDismiss, NavSwipeGesture, NavSwipeResponse};
 pub use window::{
-    NavBackAction, PredictiveBackHandler, WindowNavigationEventBridge, WindowNavigationEventScope,
+    NavBackAction, NavBackUpdate, PredictiveBackHandler, WindowNavigationEventBridge,
+    WindowNavigationEventScope,
 };
 
 #[cfg(test)]
@@ -300,7 +303,7 @@ impl NavPredictiveBackSession {
         if !self.is_active(display) || !gesture.progress.is_finite() {
             return false;
         }
-        display.apply_prediction(ctx, gesture)
+        display.apply_prediction(ctx, gesture, None)
     }
 
     /// Resolve this stream once, returning whether it popped a destination.
@@ -379,6 +382,8 @@ pub struct NavDisplay<K> {
     serial: u64,
     predictive_generation: usize,
     predictive_progress: Option<f32>,
+    predictive_gesture: Option<super::NavBackGesture>,
+    predictive_exit: Option<Id>,
     window_gesture: Option<std::sync::Weak<WindowNavigationEventScope>>,
     entries: Vec<Entry<K>>,
     // Includes leaving entries, whose logical indices may no longer
@@ -393,8 +398,11 @@ pub struct NavDisplay<K> {
     pub effects: NavDisplayEffects,
     driver: NavDriver,
     swipe: Option<Swipe>,
+    swipe_gesture: Option<NavSwipeGesture>,
     edge: CrossActivityEdge,
     bounds: Rect,
+    host_scale: f32,
+    layout_direction: egui::Direction,
     pixels_per_point: f32,
     touch_delta_y: f32,
     /// Select the sample's 450 ms motion instead of the default navigation spring.
@@ -424,6 +432,8 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
             serial: 0,
             predictive_generation: 0,
             predictive_progress: None,
+            predictive_gesture: None,
+            predictive_exit: None,
             window_gesture: None,
             entries: vec![],
             indices: HashMap::new(),
@@ -434,8 +444,11 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
             effects: NavDisplayEffects::default(),
             driver: NavDriver::new(0),
             swipe: None,
+            swipe_gesture: None,
             edge: CrossActivityEdge::Left,
             bounds: Rect::ZERO,
+            host_scale: 1.,
+            layout_direction: egui::Direction::LeftToRight,
             pixels_per_point: 1.,
             touch_delta_y: 0.,
             cross_activity: false,
@@ -526,6 +539,40 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
     /// After the exit completes and the instance unloads, this returns None.
     pub fn transition_scope(&self, id: Id) -> Option<super::NavTransitionScope> {
         Some(self.entry_scope(self.entry_for(id)?))
+    }
+
+    /// The retained key, host geometry and motion sample for a page instance.
+    /// The same ID remains valid through exit until the display unloads it.
+    pub fn transition_context(&self, id: Id) -> Option<super::NavTransitionContext<'_, K>> {
+        Some(self.entry_context(self.entry_for(id)?))
+    }
+
+    /// Absolute platform samples during a gesture and its commit or cancel
+    /// settle. A displacement-only session does not supply absolute positions.
+    pub fn predictive_gesture(&self) -> Option<super::NavBackGesture> {
+        match self.driver.phase() {
+            NavPhase::Gesture | NavPhase::Cancel => self.predictive_gesture,
+            NavPhase::Commit | NavPhase::Programmatic => {
+                // A custom Back can retarget a commit across several pages.
+                // Keep the raw sample only until its original page unloads.
+                let &index = self.indices.get(&self.predictive_exit?)?;
+                self.predictive_gesture
+                    .filter(|_| index >= self.live && self.driver.depth() - index as f32 > -1.)
+            }
+            NavPhase::Idle => None,
+        }
+    }
+
+    fn entry_context<'a>(&self, entry: &'a Entry<K>) -> super::NavTransitionContext<'a, K> {
+        let scope = self.entry_scope(entry);
+        super::NavTransitionContext {
+            scope,
+            swipe: scope.gesture.and(self.swipe_gesture),
+            predictive: self.predictive_gesture(),
+            route_key: &entry.key,
+            layout_direction: self.layout_direction,
+            host_scale: self.host_scale,
+        }
     }
 
     fn entry_scope(&self, entry: &Entry<K>) -> super::NavTransitionScope {
@@ -738,9 +785,25 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
             .set_motion(policy.and_then(|spec| spec.custom_motion(self.cross_activity)));
     }
 
+    fn unload_finished_exits(&mut self) {
+        // A multi-pop unloads each leaving page at its own depth boundary.
+        let depth = self.driver.depth();
+        while self
+            .entries
+            .last()
+            .is_some_and(|e| e.index >= self.live && depth - e.index as f32 <= -1.)
+        {
+            let entry = self.entries.pop().unwrap();
+            self.indices.remove(&entry.id);
+        }
+    }
+
     fn reconcile(&mut self, stack: &[K], now: f64) {
         // Native callbacks may reconcile before this frame's update.
         self.driver.advance(now);
+        // The first sample past an exit can also reopen that route.
+        // Retire its old state key before looking for a reusable instance.
+        self.unload_finished_exits();
         let same = self.same_content.unwrap_or(K::eq);
         let refresh = |entry: &mut Entry<K>, key: &K| {
             entry.transition = self.entry_transition.and_then(|resolve| resolve(key));
@@ -763,6 +826,7 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         }
         let first = self.live == 0;
         self.change = edit;
+        self.predictive_exit = None;
         let replacing = self.live == stack.len();
         self.swipe = None;
         if stack.is_empty() {
@@ -886,6 +950,8 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         }
         self.predictive_generation = NavPredictiveBackSession::new(self.id).generation;
         self.predictive_progress = Some(0.);
+        self.predictive_gesture = None;
+        self.swipe_gesture = None;
         self.window_gesture = None;
         self.swipe = None;
         self.edge = CrossActivityEdge::Left;
@@ -902,6 +968,7 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
                     edge: self.edge,
                     touch_delta_y: self.touch_delta_y,
                 },
+                None,
             );
         }
     }
@@ -928,27 +995,38 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         false
     }
 
-    fn apply_prediction(&mut self, ctx: &Context, gesture: super::CrossActivityGesture) -> bool {
+    pub(super) fn apply_prediction(
+        &mut self,
+        ctx: &Context,
+        gesture: super::CrossActivityGesture,
+        absolute: Option<super::NavBackGesture>,
+    ) -> bool {
         if !self.local_prediction_enabled(ctx) {
             return false;
         }
-        if self.set_prediction(gesture) {
+        if self.set_prediction(gesture, absolute) {
             ctx.request_repaint();
         }
         true
     }
 
-    fn set_prediction(&mut self, gesture: super::CrossActivityGesture) -> bool {
+    fn set_prediction(
+        &mut self,
+        gesture: super::CrossActivityGesture,
+        absolute: Option<super::NavBackGesture>,
+    ) -> bool {
         let previous_depth = self.driver.depth();
         let travel = gesture.progress.clamp(0., super::driver::MAX_PROGRESS);
         let progress = Some(travel);
         self.driver.predict_back(travel);
         if self.driver.depth() != previous_depth
             || self.predictive_progress != progress
+            || self.predictive_gesture != absolute
             || self.edge != gesture.edge
             || self.touch_delta_y != gesture.touch_delta_y
         {
             self.predictive_progress = progress;
+            self.predictive_gesture = absolute;
             self.edge = gesture.edge;
             self.touch_delta_y = gesture.touch_delta_y;
             return true;
@@ -1021,6 +1099,7 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         self.swipe = None;
         self.window_gesture = None;
         let gesture = self.driver.phase() == NavPhase::Gesture;
+        let owner = self.current_id();
         let popped = if let Some(handler) = &mut self.on_back {
             handler(nav);
             nav.back_stack.len() < self.live
@@ -1043,6 +1122,7 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
                 self.driver.animate_to(self.live - 1, now);
             }
         }
+        self.predictive_exit = owner.filter(|_| gesture && popped && self.change.is_pop());
         popped
     }
 
@@ -1070,11 +1150,85 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         now: f64,
         direction: NavSwipeDirection,
     ) {
+        let mut capture = SwipeCapture {
+            id: self.id,
+            bounds: self.bounds,
+            scale: self.host_scale,
+            swipe: &mut self.swipe,
+            driver: &mut self.driver,
+            gesture: None,
+        };
+        let commit = capture.poll(ctx, hit_bounds, now, direction);
+        if let Some(gesture) = capture.gesture {
+            self.edge = gesture.edge;
+            // The legacy scope pairs window-space displacement with window bounds.
+            self.touch_delta_y = (gesture.touch_y - gesture.initial_touch_y) * self.host_scale;
+            self.swipe_gesture = Some(gesture);
+            self.predictive_progress = None;
+            self.predictive_gesture = None;
+        }
+        // Application callbacks may open a dialog in this context. Leave
+        // the input lock before changing the stack or invoking user code.
+        if let Some(velocity) = commit {
+            self.release(nav, now, true, velocity);
+            if self.on_back.is_some() {
+                ctx.request_repaint();
+            }
+        }
+    }
+}
+
+fn refresh_swipe(ctx: &Context, active: &mut Option<Swipe>, driver: &mut NavDriver, now: f64) {
+    if let Some(swipe) = active.as_mut() {
+        let frame = ctx.cumulative_frame_nr();
+        if frame.wrapping_sub(swipe.frame) > 1 {
+            // A nested display may miss UP entirely while offscreen.
+            // Run the cancellation from its last visible instant so a
+            // long absence doesn't start a fresh spring on return.
+            driver.release_back(swipe.last_seen, false, 0.);
+            *active = None;
+        } else {
+            swipe.frame = frame;
+            swipe.last_seen = now;
+        }
+    }
+}
+
+/// Borrow the caller's live driver so an interrupted settle retains its anchor.
+struct SwipeCapture<'a> {
+    id: Id,
+    bounds: Rect,
+    scale: f32,
+    swipe: &'a mut Option<Swipe>,
+    driver: &'a mut NavDriver,
+    gesture: Option<NavSwipeGesture>,
+}
+
+impl SwipeCapture<'_> {
+    fn cancel(&mut self, now: f64, velocity: f32) {
+        *self.swipe = None;
+        self.driver.release_back(now, false, velocity);
+    }
+
+    // Returns release velocity only for a committed swipe.
+    fn poll(
+        &mut self,
+        ctx: &Context,
+        hit_bounds: Rect,
+        now: f64,
+        direction: NavSwipeDirection,
+    ) -> Option<f32> {
         const SLOP: f32 = 8.0;
         if self.swipe.is_none() && !ctx.input(|i| i.pointer.button_pressed(PointerButton::Primary))
         {
-            return;
+            return None;
         }
+        let Some(local) = super::transition::window_to_host(self.bounds, self.scale)
+            .filter(|_| self.bounds.is_positive())
+        else {
+            self.cancel(now, 0.);
+            return None;
+        };
         let handle = self.id.with("back");
         let axis = direction.axis();
         if self
@@ -1082,7 +1236,7 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
             .as_ref()
             .is_some_and(|swipe| swipe.direction != direction)
         {
-            self.release(nav, now, false, 0.);
+            self.cancel(now, 0.);
         }
         let frame = ctx.cumulative_frame_nr();
         // Horizontal child controls own their drags. A vertical ScrollArea
@@ -1108,7 +1262,7 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
                     )
                 })
             {
-                self.release(nav, now, false, 0.0);
+                self.cancel(now, 0.0);
                 return;
             }
             // multi_touch() only sees the contacts still down at frame end.
@@ -1123,7 +1277,7 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
                         ..
                     } => {
                         if contact_down {
-                            self.release(nav, now, false, 0.);
+                            self.cancel(now, 0.);
                             return;
                         }
                         contact_down = true;
@@ -1144,10 +1298,10 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
                     } if hit_bounds.contains(pos) && self.swipe.is_none() && !child_drag => {
                         let mut history = GestureVelocity::default();
                         history.add(now, 0.);
-                        self.swipe = Some(Swipe {
-                            origin: pos,
+                        *self.swipe = Some(Swipe {
+                            origin: local * pos,
                             direction,
-                            extent: self.bounds.size().dot(axis).abs().max(1.0),
+                            extent: (self.bounds.size().dot(axis).abs() * local.scaling).max(1.0),
                             frame,
                             last_seen: now,
                             history,
@@ -1160,9 +1314,10 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
                         if lifted_at.take() == Some(pos) {
                             continue;
                         }
-                        let Some(swipe) = &mut self.swipe else {
+                        let Some(swipe) = self.swipe.as_mut() else {
                             continue;
                         };
+                        let pos = local * pos;
                         let delta = pos - swipe.origin;
                         let travel = delta.dot(axis);
                         swipe.history.add(now, travel);
@@ -1171,17 +1326,20 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
                                 || travel < -SLOP
                                 || delta.dot(axis.rot90()).abs() > travel.abs().max(SLOP)
                             {
-                                self.swipe = None;
+                                *self.swipe = None;
                                 continue;
                             }
                             if travel <= SLOP || !self.driver.begin_back(now) {
                                 continue;
                             }
-                            self.edge = direction.edge();
-                            self.predictive_progress = None;
                         }
-                        self.touch_delta_y = delta.y;
                         self.driver.predict_back((travel - SLOP) / swipe.extent);
+                        self.gesture = Some(NavSwipeGesture {
+                            progress: self.driver.progress(),
+                            edge: direction.edge(),
+                            initial_touch_y: swipe.origin.y,
+                            touch_y: pos.y,
+                        });
                     }
                     Event::PointerButton {
                         pos,
@@ -1199,40 +1357,81 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
                         }
                         // Only pressed movement drives progress and touch Y.
                         // The lift contributes to velocity, never a final jump.
-                        swipe.history.add(now, (pos - swipe.origin).dot(axis));
+                        swipe
+                            .history
+                            .add(now, (local * pos - swipe.origin).dot(axis));
                         let velocity = swipe.history.velocity().unwrap_or_default() / swipe.extent;
                         let commit = nav_back_commit_decision(self.driver.progress(), velocity);
-                        // A host may use this same egui context to open a dialog.
-                        // Drop the input lock before invoking application code.
-                        if commit && self.on_back.is_some() {
+                        if commit {
                             pending_commit = Some(velocity);
                             return;
                         }
-                        self.release(nav, now, commit, velocity);
+                        self.cancel(now, velocity);
                     }
                     // Loss and recovery can be batched with a synthetic
                     // button release. Cancel before that release is sampled.
                     Event::WindowFocused(false) | Event::PointerGone => {
-                        self.release(nav, now, false, 0.0);
+                        self.cancel(now, 0.0);
                     }
                     _ => {}
                 }
             }
         });
-        if let Some(velocity) = pending_commit {
-            self.release(nav, now, true, velocity);
-            ctx.request_repaint();
-        }
         if self.swipe.is_some() && self.driver.phase() == NavPhase::Gesture {
             ctx.set_dragged_id(handle);
         }
+        pending_commit
     }
+}
 
+impl<K: Clone + PartialEq> NavDisplay<K> {
     /// Reconcile logical destinations and sample input before painting.
     /// Set input to false for a covered display or if a nested stack owns back.
+    /// Bounds are in window points with LTR reading order and no layer
+    /// transform. Use [Self::update_in] for a transformed or RTL host.
     pub fn update(&mut self, ctx: &Context, nav: &mut NavController<K>, bounds: Rect, input: bool) {
+        self.host_scale = 1.;
+        self.layout_direction = egui::Direction::LeftToRight;
         let _ = self.update_impl(ctx, nav, bounds, bounds, input, false);
         self.driver.parent_lifecycle = NavEntryLifecycle::Resumed;
+    }
+
+    /// Like [Self::update], using a UI's layer, clip and reading order.
+    /// Supply the full host bounds in the UI's coordinates before page offsets.
+    pub fn update_in(&mut self, ui: &Ui, nav: &mut NavController<K>, bounds: Rect, input: bool) {
+        let _ = self.update_ui(ui, nav, bounds, input && ui.is_enabled(), false);
+    }
+
+    fn update_ui(
+        &mut self,
+        ui: &Ui,
+        nav: &mut NavController<K>,
+        bounds: Rect,
+        input: bool,
+        defer_back: bool,
+    ) -> Option<f64> {
+        // Clip only new pointer starts. Travel and custom transforms still
+        // use the full page, including while an ancestor is moving.
+        let global = ui
+            .ctx()
+            .layer_transform_to_global(ui.layer_id())
+            .unwrap_or_default();
+        self.host_scale = global.scaling;
+        self.layout_direction = if ui.layout().prefer_right_to_left() {
+            egui::Direction::RightToLeft
+        } else {
+            egui::Direction::LeftToRight
+        };
+        let pending = self.update_impl(
+            ui.ctx(),
+            nav,
+            global * bounds,
+            global * bounds.intersect(ui.clip_rect()),
+            input,
+            defer_back,
+        );
+        self.driver.parent_lifecycle = parent_lifecycle(ui);
+        pending
     }
 
     fn update_impl(
@@ -1257,19 +1456,7 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         });
         let mut pending = None;
         self.driver.set_cross_activity(self.cross_activity);
-        if let Some(swipe) = &mut self.swipe {
-            let frame = ctx.cumulative_frame_nr();
-            if frame.wrapping_sub(swipe.frame) > 1 {
-                // A nested display may miss UP entirely while offscreen.
-                // Run the cancellation from its last visible instant so a
-                // long absence doesn't start a fresh spring on return.
-                self.driver.release_back(swipe.last_seen, false, 0.);
-                self.swipe = None;
-            } else {
-                swipe.frame = frame;
-                swipe.last_seen = now;
-            }
-        }
+        refresh_swipe(ctx, &mut self.swipe, &mut self.driver, now);
         self.reconcile(&nav.back_stack, now);
         if self.driver.phase() != NavPhase::Gesture {
             self.window_gesture = None;
@@ -1311,17 +1498,7 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         if self.driver.phase() != NavPhase::Gesture && ctx.style().animation_time <= 0.0 {
             self.driver = NavDriver::new(self.live.saturating_sub(1));
         }
-        // Discard a leaving page when its relative depth reaches -1, even
-        // if a multi-page transition still has more pages to traverse.
-        let depth = self.driver.depth();
-        while self
-            .entries
-            .last()
-            .is_some_and(|e| e.index >= self.live && depth - e.index as f32 <= -1.)
-        {
-            let entry = self.entries.pop().unwrap();
-            self.indices.remove(&entry.id);
-        }
+        self.unload_finished_exits();
         if !matches!(self.driver.phase(), NavPhase::Idle | NavPhase::Gesture) {
             ctx.request_repaint();
         }
@@ -1389,8 +1566,22 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         background: Color32,
         mut content: impl FnMut(&mut Ui, &K, &mut NavController<K>, super::NavTransitionScope),
     ) {
+        self.show_with_context(ui, nav, background, |ui, page, nav| {
+            content(ui, page.route_key, nav, page.scope);
+        });
+    }
+
+    /// Like [Self::show_scoped], grouping the retained key, transition scope
+    /// and host coordinates in a single page context.
+    pub fn show_with_context(
+        &mut self,
+        ui: &mut Ui,
+        nav: &mut NavController<K>,
+        background: Color32,
+        mut content: impl FnMut(&mut Ui, super::NavTransitionContext<'_, K>, &mut NavController<K>),
+    ) {
         self.show_impl(ui, nav, background, None, |ui, display, entry, nav| {
-            content(ui, &entry.key, nav, display.entry_scope(entry));
+            content(ui, display.entry_context(entry), nav);
             None
         });
     }
@@ -1429,12 +1620,30 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
             super::NavTransitionScope,
         ) -> Option<NavTransitionSource>,
     ) {
+        self.show_with_expansion_context(ui, nav, background, host, |ui, page, nav| {
+            content(ui, page.route_key, nav, page.scope)
+        });
+    }
+
+    /// Like [Self::show_with_context], with [Self::show_with_expansion] source capture.
+    pub fn show_with_expansion_context(
+        &mut self,
+        ui: &mut Ui,
+        nav: &mut NavController<K>,
+        background: Color32,
+        host: &mut NavExpansionHost<K>,
+        mut content: impl FnMut(
+            &mut Ui,
+            super::NavTransitionContext<'_, K>,
+            &mut NavController<K>,
+        ) -> Option<NavTransitionSource>,
+    ) {
         self.show_impl(
             ui,
             nav,
             background,
             Some(host),
-            |ui, display, entry, nav| content(ui, &entry.key, nav, display.entry_scope(entry)),
+            |ui, display, entry, nav| content(ui, display.entry_context(entry), nav),
         );
     }
 
@@ -1452,21 +1661,7 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         ) -> Option<NavTransitionSource>,
     ) {
         let (bounds, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
-        // Clip only new pointer starts. Travel and custom transforms still
-        // use the full page, including while an ancestor is moving.
-        let global = ui
-            .ctx()
-            .layer_transform_to_global(ui.layer_id())
-            .unwrap_or_default();
-        let pending = self.update_impl(
-            ui.ctx(),
-            nav,
-            global * bounds,
-            global * bounds.intersect(ui.clip_rect()),
-            ui.is_enabled(),
-            true,
-        );
-        self.driver.parent_lifecycle = parent_lifecycle(ui);
+        let pending = self.update_ui(ui, nav, bounds, ui.is_enabled(), true);
         let current = self.current_id();
         if let Some((entry, widget)) = self.focus_owner
             && (Some(entry) != current || !ui.is_enabled())

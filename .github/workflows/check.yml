@@ -12,6 +12,8 @@ jobs:
           persist-credentials: false
       - name: Test symbol conversion
         run: node --test tools/test-import-symbols.mjs
+      - name: Check local Markdown links and source ranges
+        run: python -B -X utf8 tools/line_links.py --validate --local-only
       - name: Check the offline recording and benchmark tools
         shell: pwsh
         run: |
@@ -27,4 +29,6 @@ jobs:
         shell: pwsh
         run: ./tools/test-quickstarts.ps1
       - run: cargo test --workspace --locked
+      - name: Build the material guide examples as separate consumers
+        run: python -B -X utf8 tools/test-materials.py
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings

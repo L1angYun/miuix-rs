@@ -481,6 +481,50 @@ fn cancelled_swipe_keeps_the_star_destination_then_a_committed_swipe_releases_it
 }
 
 #[test]
+fn cancelled_offscreen_return_rechecks_the_star_on_the_next_back() {
+    let mut s = Screen::new();
+    s.tap(STAR);
+    s.wait(0.016);
+    s.wait(0.6);
+    let detail = s.current();
+    let anchor = s.routes.anchors[&detail].anchor;
+
+    // Start with the source clipped out. Making it visible mid-gesture
+    // must not replace the fallback while this attempt is still active.
+    let full = s.size;
+    s.size.y = 240.;
+    s.wait(0.016);
+    s.touch(0.016, pos2(12., 200.), TouchPhase::Start);
+    s.touch(0.2, pos2(120., 200.), TouchPhase::Move);
+    assert_eq!(s.phase(), NavPhase::Gesture);
+    assert!(s.routes.lifecycle.state(detail).is_some());
+    s.size = full;
+    s.wait(0.016);
+    assert!(
+        s.routes
+            .lifecycle
+            .return_bounds(detail, anchor, true, None)
+            .is_none()
+    );
+    s.touch(0.2, pos2(120., 200.), TouchPhase::End);
+    assert_eq!(s.phase(), NavPhase::Cancel);
+    s.wait(0.9);
+    assert_eq!(s.current(), detail);
+    assert_eq!(s.phase(), NavPhase::Idle);
+    assert_eq!(s.routes.anchors[&detail].anchor, anchor);
+
+    // The second attempt now has a live trigger. A stale centered
+    // fallback would reject its measurement until the page unloads.
+    s.escape();
+    let landing = s
+        .routes
+        .lifecycle
+        .return_bounds(detail, anchor, true, None)
+        .unwrap();
+    assert!(landing.full.contains(s.position(STAR)));
+}
+
+#[test]
 fn tab_cannot_reactivate_a_covered_editor_during_push_or_a_shielded_pop() {
     for style in [0, 1] {
         let ctx = Context::default();

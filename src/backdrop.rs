@@ -31,6 +31,7 @@
 //! ```
 
 mod blend;
+mod capabilities;
 mod clip;
 mod colors;
 mod effects;
@@ -40,6 +41,9 @@ mod software;
 #[cfg(test)]
 mod tests;
 
+pub use capabilities::{
+    RenderAdapter, RenderCapabilities, RenderDevice, RenderTarget, is_render_effect_supported,
+};
 pub use clip::BackdropClip;
 pub use colors::{BlendColorEntry, BlurBlendMode, BlurColors, BlurDefaults};
 pub use effects::{BackdropEffect, BackdropEffects, ProgressiveBlur, blur_image};

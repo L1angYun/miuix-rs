@@ -5,6 +5,21 @@ use super::*;
 use egui::{CentralPanel, Context, Event, Frame, Modifiers, PointerButton, RawInput, Shape};
 
 #[test]
+fn a_held_overlay_stops_at_the_float_spring_visibility_threshold() {
+    let mut motion = Motion::default();
+    motion.position = vec2(20. / 255., 0.);
+    let stiffness = folme_spring::<f32>(0.99, 0.3, None).stiffness;
+    let done = |m: &Motion| indication_settled(m.position.x, m.velocity.x, 0.99, stiffness);
+    for _ in 0..11 {
+        motion.advance(Vec2::ZERO, 1. / 60., 0.99, stiffness);
+        assert!(!done(&motion));
+    }
+    motion.advance(Vec2::ZERO, 1. / 60., 0.99, stiffness);
+    assert!(done(&motion));
+    assert!(!indication_settled(0., 1., 0.99, stiffness));
+}
+
+#[test]
 fn custom_content_is_centered_and_inherits_the_local_tint_and_enabled_state() {
     for floating in [false, true] {
         let ctx = Context::default();

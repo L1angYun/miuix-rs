@@ -400,6 +400,94 @@ fn explicit_scroll_stops_inertia_after_release() {
 }
 
 #[test]
+fn repeated_rows_share_segments_across_viewport_changes_and_drop_them_when_absent() {
+    let ctx = Context::default();
+    let draw = |width, clipped| {
+        let mut rows = None;
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 120.))),
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    if clipped {
+                        ui.set_clip_rect(Rect::NOTHING);
+                    }
+                    rows = Some([true, false].map(|enabled| {
+                        let id = ui.next_auto_id();
+                        ui.add(BreadcrumbBar::new(&PATH, &mut None).enabled(enabled));
+                        ui.memory_mut(|m| {
+                            m.caches.cache::<Paths>().get(&id).unwrap().segments.clone()
+                        })
+                    }));
+                });
+            },
+        );
+        rows.unwrap()
+    };
+    let first = draw(245., false);
+    assert_ne!(first[0][0].ink, first[1][0].ink);
+    for (width, clipped) in [(300., true), (520., true), (210., false)] {
+        let next = draw(width, clipped);
+        for (before, after) in first.iter().zip(&next) {
+            assert!(Arc::ptr_eq(before, after));
+        }
+    }
+    let previous = Arc::downgrade(&first[0]);
+    drop(first);
+    let _ = ctx.run(Default::default(), |_| {});
+    assert!(previous.upgrade().is_none());
+}
+
+#[test]
+fn layout_rechecks_labels_style_and_atlas_without_relying_on_path_identity() {
+    let ctx = crate::typography::test_metrics_context(false);
+    let draw = |text: &str, highlight: usize, width: f32, ink| {
+        let mut row = None;
+        let _ = ctx.run(Default::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let path = [
+                    BreadcrumbItem::new("raw").text(text),
+                    BreadcrumbItem::new("dir"),
+                ];
+                let colors = BreadcrumbBarColors {
+                    color: ink,
+                    ..BreadcrumbBarColors::of(ui)
+                };
+                row = Some(
+                    BreadcrumbBar::from_items(&path, &mut None)
+                        .highlight_index(highlight)
+                        .item_max_width(width)
+                        .layout(ui, true, colors),
+                );
+            });
+        });
+        row.unwrap()
+    };
+    let a = draw("A very long display label 1", 1, 60., Color32::RED);
+    let text = "A very long display label 2";
+    let b = draw(text, 1, 60., Color32::RED);
+    assert!(a[0].label.elided && b[0].label.elided);
+    assert_eq!(b[0].label.text(), text);
+    let c = draw(text, 1, 60., Color32::BLUE);
+    assert_eq!(c[0].ink, Color32::BLUE);
+    let d = draw(text, 0, 60., Color32::BLUE);
+    assert_eq!(d[0].style.font_weight, FontWeight::Medium);
+    let e = draw(text, 0, 160., Color32::BLUE);
+    assert!(e[0].width > d[0].width);
+    crate::typography::set_platform_metrics(&ctx, true);
+    let desktop = draw(text, 0, 160., Color32::BLUE);
+    assert!(!Arc::ptr_eq(&desktop, &e));
+    crate::typography::set_platform_metrics(&ctx, false);
+    let before = draw(text, 0, 160., Color32::BLUE);
+    ctx.set_fonts(egui::FontDefinitions::default());
+    let after = draw(text, 0, 160., Color32::BLUE);
+    assert!(!Arc::ptr_eq(&before, &after));
+    assert!(Arc::ptr_eq(&after, &draw(text, 0, 160., Color32::BLUE)));
+}
+
+#[test]
 fn custom_colors_width_caps_and_labels_keep_their_roles() {
     let ctx = Context::default();
     let path = [

@@ -33,7 +33,9 @@ python -B tools/compose-reference/controls.py --reuse --picker-dense --rust $exe
 python -B tools/compose-reference/controls.py --reuse --picker-dense regrab both --output target/picker-handoff --rust $exe
 ~~~
 
-`--picker-dense` 后可指定 `tap`、`drag`、`boundary`、`regrab`、`both`，省略名称时全部录制。该选项与 `--cases` 互斥，默认输出到 `target/picker-dense`。沿用同一组选项并省去 `--reuse` 可复用已校验的参照。`picker-values.tsv` 保存每帧的 Compose 选中值和语义区域。报告中的 `pickerValue` 对比该区域的像素，不能直接推断 Rust 的逻辑值。
+`--picker-dense` 后可指定 `tap`、`drag`、`boundary`、`regrab`、`both`，省略名称时全部录制。该选项与 `--cases` 互斥，默认输出到 `target/picker-dense`。沿用同一组选项并省去 `--reuse` 可复用已校验的参照。`compose/picker-values.tsv` 保存选中值和语义区域，`rust/picker-values.tsv` 保存同帧的 Rust 选中值。`pickerValue` 中的 `match` 直接比较两端报告的时间，`mae` 只比较读数区域的像素。`pickerSelection` 汇总匹配数、总数和所有不一致的帧。旧版 Rust 仅输出 PNG 时，报告省略 Rust 读数与匹配统计。
+
+含数字选择器的 `--rust` 新回放须生成完整的 Rust 读数表。旧版仅有 PNG 的记录可省去 `--rust` 复算图像误差，不能作为读数匹配的证据。
 
 ## 选择场景
 
@@ -65,9 +67,17 @@ python -B tools/compose-reference/controls.py --reuse --picker-dense regrab both
 
 ## 关键帧实测
 
-上游 `2cbbe8106ba3`。SHA-256 前 12 位分别为 Rust 程序 `810a3d302c78`、Kotlin 探针 `8bbd36243ece` 和参照清单 `68b5bcf64628`。
+B23 采用上游 `2cbbe8106ba3`。SHA-256 前 12 位分别为 Rust 程序 `53f5d05e0874`、Kotlin 探针 `eba472730e60` 和参照清单 `867bd1a094a7`。
 
-默认 32 项、64 条轨迹、478 对关键帧，不含 `--picker-dense`。每对等权，全图 MAE 为 0.138，区域 MAE 为 0.172。全图存在差异的有 478 对，控件区域存在差异的有 475 对。控件区域逐像素相同的帧为 `light-visibility-settled`、`dark-visibility-middle`、`dark-visibility-settled`。
+三个数据组的 Rust 程序指纹一致，已与指定的可执行文件逐字节计算的 SHA-256 核对。本次复核使用 `controls.py` `b4ecc3b2fd60` 和 `control_compare.py` `ff7d37e12c2a`。下表列出 SHA-256 前 12 位。计分脚本按上述顺序列出，未记录时无法从复核工具推断原版本。
+
+| 数据组 | Compose 清单 | Rust 清单 | 生成指标时的计分脚本 |
+| --- | --- | --- | --- |
+| 默认关键帧 | `867bd1a094a7` | `9b94fb9c8d8e` | `b4ecc3b2fd60` / `ff7d37e12c2a` |
+| 数字选择器逐帧 | `f9fdf487e497` | `88497d48cebe` | `b4ecc3b2fd60` / `ff7d37e12c2a` |
+| 玻璃搜索编辑 | `97c3dbe43274` | `eb70678b83fe` | `b4ecc3b2fd60` / `ff7d37e12c2a` |
+
+默认 32 项、64 条轨迹、478 对关键帧，不含 `--picker-dense`。每对等权，全图 MAE 为 0.138，区域 MAE 为 0.171。全图存在差异的有 478 对，控件区域存在差异的有 475 对。控件区域逐像素相同的帧为 `light-visibility-settled`、`dark-visibility-middle`、`dark-visibility-settled`。
 
 区域误差最高的是 `light-half-sheet-field-middle`（1.037）。全图误差最高的是 `dark-glass-dialog-early`（0.695），该帧区域误差为 0.794。
 
@@ -86,24 +96,24 @@ python -B tools/compose-reference/controls.py --reuse --picker-dense regrab both
 | `badge` | 5 | 0.151 `early` | 0.151 | 0.154 `early` | 0.154 |
 | `floating` | 5 | 0.331 `middle` | 0.130 | 0.152 `idle` | 0.102 |
 | `visibility` | 5 | 0.281 `early` | 0.000 | 0.247 `early` | 0.000 |
-| `slider` | 6 | 0.129 `middle` | 0.041 | 0.258 `middle` | 0.162 |
-| `range` | 6 | 0.150 `middle` | 0.059 | 0.416 `middle` | 0.317 |
+| `slider` | 6 | 0.041 `settled` | 0.041 | 0.246 `pressed` | 0.162 |
+| `range` | 6 | 0.083 `pressed` | 0.059 | 0.317 `settled` | 0.317 |
 | `picker` | 5 | 0.236 `idle` | 0.236 | 0.224 `idle` | 0.224 |
 | `picker-drag` | 6 | 0.408 `early` | 0.213 | 0.336 `early` | 0.204 |
 | `dialog` | 7 | 0.545 `early` | 0.024 | 0.791 `early` | 0.027 |
 | `glass-dialog` | 7 | 0.505 `early` | 0.266 | 0.794 `early` | 0.566 |
 | `sheet` | 7 | 0.179 `early` | 0.169 | 0.521 `early` | 0.334 |
-| `glass-sheet` | 8 | 0.363 `leaving` | 0.199 | 0.485 `early` | 0.247 |
-| `half-sheet` | 7 | 0.544 `leaving` | 0.170 | 0.526 `early` | 0.279 |
+| `glass-sheet` | 8 | 0.363 `leaving` | 0.199 | 0.484 `early` | 0.243 |
+| `half-sheet` | 7 | 0.544 `leaving` | 0.172 | 0.525 `early` | 0.278 |
 | `sheet-dismiss` | 11 | 0.448 `spring` | 0.169 | 0.521 `early` | 0.334 |
-| `half-sheet-rebound` | 11 | 0.287 `motion` | 0.170 | 0.526 `early` | 0.279 |
-| `half-sheet-fling` | 11 | 0.631 `spring` | 0.170 | 0.526 `early` | 0.279 |
-| `glass-sheet-reverse` | 12 | 0.213 `grip` | 0.199 | 0.485 `early` | 0.247 |
+| `half-sheet-rebound` | 11 | 0.288 `motion` | 0.172 | 0.525 `early` | 0.278 |
+| `half-sheet-fling` | 11 | 0.631 `spring` | 0.172 | 0.525 `early` | 0.278 |
+| `glass-sheet-reverse` | 12 | 0.199 `settled` | 0.199 | 0.484 `early` | 0.243 |
 | `segment` | 5 | 0.137 `early` | 0.027 | 0.190 `early` | 0.074 |
 | `popup` | 10 | 0.318 `middle` | 0.127 | 0.213 `middle` | 0.163 |
 | `dropdown` | 7 | 0.663 `early` | 0.075 | 0.728 `early` | 0.149 |
 | `glass-nav` | 5 | 0.426 `early` | 0.264 | 0.403 `early` | 0.213 |
-| `glass-action` | 12 | 0.416 `entering` | 0.157 | 0.448 `entering` | 0.125 |
+| `glass-action` | 12 | 0.416 `entering` | 0.157 | 0.449 `entering` | 0.125 |
 | `glass-search` | 5 | 0.198 `early` | 0.003 | 0.155 `early` | 0.006 |
 | `preference-field` | 10 | 0.002 `idle` | 0.002 | 0.022 `idle` | 0.022 |
 | `preference-disabled` | 5 | 0.002 `idle` | 0.002 | 0.035 `idle` | 0.035 |
@@ -127,11 +137,11 @@ python -B tools/compose-reference/controls.py --reuse --picker-dense regrab both
 
 | 阶段 | 浅色 | 深色 |
 | --- | ---: | ---: |
-| `glass-action-restored` | 0.198 | 0.184 |
+| `glass-action-restored` | 0.198 | 0.185 |
 | `sheet-dismiss-result` | 0.004 | 0.022 |
-| `half-sheet-rebound-result` | 0.170 | 0.279 |
+| `half-sheet-rebound-result` | 0.172 | 0.278 |
 | `half-sheet-fling-result` | 0.005 | 0.022 |
-| `glass-sheet-reverse-result` | 0.138 | 0.301 |
+| `glass-sheet-reverse-result` | 0.137 | 0.298 |
 | `search-clear-filled` | 0.114 | 0.154 |
 | `search-clear-cleared` | 0.006 | 0.026 |
 | `sheet-field-filled` | 0.229 | 0.222 |
@@ -155,6 +165,17 @@ python -B tools/compose-reference/controls.py --reuse --picker-dense regrab both
 
 相对各自的 `idle`，本轮未见只有一端的区域发生变化的帧。旧版记录（上游 `45e8c6bcea42`，Rust `016f3a782964`）中，`preference-field-pressed` 的浅色和深色均为 0 / 78。
 
+### 数字选择器的关键帧读数
+
+两端时间读数相同的有 22 / 22 对，不同的有 0 对。读数区域逐像素相同的有 0 对。下表按主题和轨迹统计，末帧时间按 Compose / Rust 排列。区域峰值取滚轮区域，读数 MAE 取时间文字区域的均值。
+
+| 轨迹 | 主题 | 首末帧 | 读数相同 | 末帧时间 | 区域峰值（帧号） | 读数 MAE |
+| --- | --- | ---: | ---: | --- | ---: | ---: |
+| `picker` | 浅色 | 5–57 | 5 / 5 | 16∶30 / 16∶30 | 0.23573（5）| 0.00448 |
+| `picker` | 深色 | 5–57 | 5 / 5 | 16∶30 / 16∶30 | 0.22438（5）| 0.03306 |
+| `picker-drag` | 浅色 | 5–62 | 6 / 6 | 18∶30 / 18∶30 | 0.40755（17）| 0.00448 |
+| `picker-drag` | 深色 | 5–62 | 6 / 6 | 18∶30 / 18∶30 | 0.33564（17）| 0.03329 |
+
 ## 容易漏看的差异
 
 - 五个底栏场景的控件区域都取底部 163 像素。切回全图检查设置行是否同时收起。Move 的示例回调为空，检查 `pressed` 到 `settled` 的按压高亮是否退回 `idle`，再看 `restored` 的导航栏。
@@ -164,6 +185,27 @@ python -B tools/compose-reference/controls.py --reuse --picker-dense regrab both
 完成比较没有像素误差门槛。若目标控件、焦点或输入值校验失败，请先看报错的场景和阶段。目录里原有的报告可能来自前一次运行。区域相对初始帧零变化可能是恢复原状，也可能漏掉了点击，应回看按下和过渡帧。虚拟采样时间不能用于推算实际帧率或输入延迟。
 
 ## 数字选择器的密集采样结果
+
+单独统计 5 项、10 条轨迹、770 对逐帧截图，使用上文相同的上游、探针和 Rust 程序，不计入默认的 478 对关键帧。参照清单 SHA-256 前 12 位为 `f9fdf487e497`。每帧等权，全图 MAE 为 0.11289，控件区域 MAE 为 0.34179。全图有差异的有 770 对，区域有差异的有 770 对。最大区域 MAE 为 0.59327，出现在 `light-picker-drag-t51`。
+
+两端时间读数相同的有 770 / 770 对，不同的有 0 对。读数区域逐像素相同的有 0 对。下表按主题和轨迹统计，末帧时间按 Compose / Rust 排列。区域峰值取滚轮区域，读数 MAE 取时间文字区域的均值。
+
+| 轨迹 | 主题 | 首末帧 | 读数相同 | 末帧时间 | 区域峰值（帧号） | 读数 MAE |
+| --- | --- | ---: | ---: | --- | ---: | ---: |
+| `picker-tap` | 浅色 | 5–57 | 53 / 53 | 16∶30 / 16∶30 | 0.23573（5）| 0.00448 |
+| `picker-tap` | 深色 | 5–57 | 53 / 53 | 16∶30 / 16∶30 | 0.22438（5）| 0.03306 |
+| `picker-drag` | 浅色 | 5–62 | 58 / 58 | 18∶30 / 18∶30 | 0.59327（51）| 0.00452 |
+| `picker-drag` | 深色 | 5–62 | 58 / 58 | 18∶30 / 18∶30 | 0.48787（51）| 0.03356 |
+| `picker-boundary` | 浅色 | 5–84 | 80 / 80 | 15∶30 / 15∶30 | 0.54327（45）| 0.00478 |
+| `picker-boundary` | 深色 | 5–84 | 80 / 80 | 15∶30 / 15∶30 | 0.45633（45）| 0.03321 |
+| `picker-regrab` | 浅色 | 5–93 | 89 / 89 | 21∶30 / 21∶30 | 0.57585（42）| 0.00477 |
+| `picker-regrab` | 深色 | 5–93 | 89 / 89 | 21∶30 / 21∶30 | 0.47533（42）| 0.03339 |
+| `picker-both` | 浅色 | 5–109 | 105 / 105 | 04∶18 / 04∶18 | 0.57452（45）| 0.00446 |
+| `picker-both` | 深色 | 5–109 | 105 / 105 | 04∶18 / 04∶18 | 0.47663（26）| 0.03393 |
+
+### B22 独立图像核验（历史）
+
+以下为 B22 的历史记录（Rust `810a3d302c78`）。当时 Rust 录制仅保存 PNG，时间通过校准图识别，位置按数字像素分布估读。这些样本不参与本次双端选中值统计。
 
 两种主题共 770 对，逐帧统计，不计入上面的 478 对。每帧等权的整页 MAE 为 0.11289，控件区域为 0.34179。最大区域误差 0.5933 出现在 `light-picker-drag-t51`。画面中的时间读数一致也可能有字形边缘和滚轮位置差异。
 
@@ -175,3 +217,40 @@ python -B tools/compose-reference/controls.py --reuse --picker-dense regrab both
 | 深色 | 385 / 385 | 0 | 490 | 0.202 px | 1.5 px |
 
 位置依据数字的像素分布估读，两列同时变化时可在同一帧取得两个样本。读数检查与 `controls.py` 的图像指标分开进行。库的绑定方式、惯性滚动与重抓行为见[数字选择器](NUMBER_PICKER.md)。
+
+## 玻璃搜索编辑与退出（独立轨迹）
+
+独立回放两种主题，每种 17 帧，共 34 对，不计入默认关键帧或选择器逐帧统计。展开玻璃搜索后提交“米”，依次点击清除和取消。第 139 帧松开取消按钮，第 187 帧检查恢复。区域覆盖原图顶部 720 × 700 像素。退出后的焦点没有单独验证。
+
+参照清单 SHA-256 前 12 位为 `97c3dbe43274`。每帧等权，全图 MAE 为 0.08323，控件区域 MAE 为 0.09666。全图有差异的有 34 对，区域有差异的有 34 对。最大区域 MAE 为 0.44619，出现在 `dark-glass-search-edit-tail`。
+
+| 阶段 | 帧号 | 浅色区域 MAE | 深色区域 MAE |
+| --- | ---: | ---: | ---: |
+| `idle` | 5 | 0.05393 | 0.12281 |
+| `pressed` | 8 | 0.05422 | 0.13160 |
+| `early` | 12 | 0.19823 | 0.15499 |
+| `middle` | 18 | 0.04082 | 0.13703 |
+| `settled` | 57 | 0.00315 | 0.00601 |
+| `typing` | 62 | 0.05811 | 0.05634 |
+| `filled` | 95 | 0.02702 | 0.02781 |
+| `cleardown` | 98 | 0.03130 | 0.03285 |
+| `deleting` | 102 | 0.01080 | 0.01308 |
+| `cleared` | 135 | 0.03412 | 0.03460 |
+| `canceldown` | 138 | 0.11633 | 0.10175 |
+| `release` | 139 | 0.00315 | 0.00601 |
+| `closing` | 142 | 0.01907 | 0.11285 |
+| `leaving` | 145 | 0.11923 | 0.05400 |
+| `retreat` | 148 | 0.33783 | 0.27256 |
+| `tail` | 154 | 0.29188 | 0.44619 |
+| `restored` | 187 | 0.05393 | 0.12281 |
+
+
+### 取消按钮拖离和焦点
+
+另取相同页面和时钟，浅色、深色各 19 对。第 59 帧提交“米”，65 帧采样，67 帧按下取消按钮，68 帧垂直下移 210 像素，69 帧松手。Compose Desktop 的独立语义探针在第 67 帧已经读到失焦，95 帧查询仍为“米”。此时顶部 720 × 700 像素的 MAE 分别为 0.02702 和 0.02781。随后点按清空，第 135 帧两端为空且恢复输入。第 139 帧正常取消，187 帧两端的正文区域均恢复到各自的初始画面。
+
+[搜索层](../src/glass_search.rs)在按下取消时释放查询焦点，完整点击才关闭。Rust 的[回放检查](../desktop/src/demo/bar_snapshots/replay/controls.rs)逐帧更新输入法位置，避免把上一次捕获后的旧位置误判为当前焦点。键盘候选窗和系统级返回事件没有在这组轨迹里测量。
+
+### 色相与读数
+
+从 ColorPicker 初始状态按下色相轨道，将指针从 (419, 258) 拖到 (240, 258)。在第 5、8、11、15、21 和 60 帧分别比较明暗两套主题。第 60 帧深色样本两端读数均为 `#5BF727`、`91, 247, 39, 1.0` 和 `105°, 93%, 56%`。Rust 在松手后保留了额外的蓝色焦点框。该帧色相区域 MAE 为 8.627，三行读数区域均低于 0.04。这 12 对独立样本未计入默认控件集。

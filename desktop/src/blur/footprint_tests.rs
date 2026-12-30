@@ -45,6 +45,168 @@ fn strips(screen: Rect, shift: f32) -> Mesh {
 }
 
 #[test]
+fn shared_scene_includes_the_full_gaussian_and_both_texels_at_odd_edges() {
+    let size = [720_u32, 1563];
+    let density = 1.75;
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(720., 1563.) / density);
+    let body = Rect::from_min_max(pos2(42., 1431.) / density, pos2(678., 1526.) / density);
+    let uv = egui::emath::RectTransform::from_to(screen, rect(0., 0., 1., 1.));
+    let mut mesh = Mesh::with_texture(BACKDROP);
+    mesh.add_rect_with_uv(body, uv.transform_rect(body), Color32::WHITE);
+    let mut jobs = [ClippedPrimitive {
+        clip_rect: screen,
+        primitive: Primitive::Mesh(mesh),
+    }];
+    let mut bands = GlassBands::default();
+    let id = TextureId::User(71);
+    let reduced = size.map(|v| v.div_ceil(2));
+    bands.prepare(&mut jobs, id, reduced, density * 0.5, false);
+    let thin = GlassMaterial::Thin(false);
+    let radius = (3. * SharedGlass::params(size, density, thin, 0)[2]).ceil() as u32;
+    let clip = bands.scene_clip(size, density, radius).unwrap();
+    let min = (clip.min.to_vec2() * density).round();
+    let max = (clip.max.to_vec2() * density).round();
+    assert_eq!(min, vec2(0., 1377.));
+    assert_eq!(max, vec2(720., 1563.));
+    for [x, y, w, h] in bands.scissors(radius) {
+        let first = [x.saturating_sub(radius), y];
+        let end = [x + w + radius, y + h];
+        for i in 0..2 {
+            assert!(min[i] <= (2 * first[i]) as f32);
+            assert!(max[i] >= (2 * end[i]).min(size[i]) as f32);
+        }
+    }
+    assert!(bands.scene_clip(size, density, size[1]).is_none());
+
+    // UVs still form a valid tile, but the clip now excludes the whole bar.
+    let Primitive::Mesh(mesh) = &mut jobs[0].primitive else {
+        unreachable!()
+    };
+    mesh.texture_id = BACKDROP;
+    jobs[0].clip_rect = rect(0., 0., 10., 10.);
+    bands.prepare(&mut jobs, id, reduced, density * 0.5, false);
+    assert!(bands.active().is_none());
+}
+
+#[test]
+#[ignore = "requires a wgpu adapter"]
+fn final_shared_capture_matches_full_replay_with_a_halo_only_extension() -> crate::gpu::Result<()> {
+    let mut gpu = pollster::block_on(Gpu::new(None))?;
+    let ctx = egui::Context::default();
+    ctx.set_visuals(egui::Visuals::light());
+    let size = [357, 521];
+    let density = 1.75;
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(357., 521.) / density);
+    let uv = egui::emath::RectTransform::from_to(screen, rect(0., 0., 1., 1.));
+    let mut draw = |full, extend, halo| -> crate::gpu::Result<Vec<u8>> {
+        gpu.blur
+            .get_or_insert_with(|| Blur::new(&gpu.device))
+            .full_region = full;
+        let frame = ctx.run(crate::Input::default().take(size, density, 0.), |ctx| {
+            let p = ctx.layer_painter(egui::LayerId::background());
+            p.rect_filled(screen, 0., Color32::BLACK);
+            if extend {
+                let header = rect(0., 0., screen.width(), 25.);
+                p.image(NAV, header, uv.transform_rect(header), Color32::WHITE);
+            }
+            let bar = rect(54., 198., 92., 30.);
+            if halo {
+                p.rect_filled(rect(30., 198., 23., 30.), 0., Color32::RED);
+            }
+            p.image(BACKDROP, bar, uv.transform_rect(bar), Color32::WHITE);
+        });
+        let pixels = gpu.readback(size, &ctx, frame)?;
+        let blur = gpu.blur.as_ref().unwrap();
+        let mut capture = Capture {
+            index: 0,
+            isolated_from: None,
+            direct: None,
+            layer: None,
+        };
+        let clip = blur.scene_clip(&capture).unwrap();
+        assert!(clip.width() < screen.width() && clip.height() < screen.height());
+        capture.direct = Some(blur.targets.as_ref().unwrap().scene.clone());
+        assert!(blur.scene_clip(&capture).is_none());
+        Ok(pixels)
+    };
+    for extend in [false, true] {
+        let plain = draw(false, extend, false)?;
+        assert!(plain == draw(true, extend, false)?);
+        let halo = draw(false, extend, true)?;
+        assert!(halo == draw(true, extend, true)?);
+        let red = 4 * (373 * 357 + 98);
+        assert!(halo[red] > plain[red]);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a wgpu adapter"]
+fn retained_progressive_and_shared_captures_match_fresh_targets_after_resize()
+-> crate::gpu::Result<()> {
+    let mut gpu = pollster::block_on(Gpu::new(None))?;
+    let ctx = egui::Context::default();
+    gpu.blur = Some(Blur::new(&gpu.device));
+    let mut previous = None;
+    // Fixed extent with new content, a DPI-only tier change, an odd resize,
+    // and a return to the original extent. The last consumer reads both layers.
+    for (size, density, seed) in [
+        ([257, 193], 1.75, 17_u8),
+        ([257, 193], 1.75, 97),
+        ([257, 193], 1., 219),
+        ([259, 191], 1.25, 7),
+        ([257, 193], 1.75, 17),
+    ] {
+        let [w, h] = size;
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(w as f32, h as f32) / density);
+        let uv = egui::emath::RectTransform::from_to(screen, rect(0., 0., 1., 1.));
+        let draw = |gpu: &mut Gpu, fresh| -> crate::gpu::Result<_> {
+            let blur = gpu.blur.as_mut().unwrap();
+            if fresh {
+                blur.release(&mut gpu.renderer);
+            }
+            blur.full_region = fresh;
+            let output = ctx.run(crate::Input::default().take(size, density, 0.), |ctx| {
+                let p = ctx.layer_painter(egui::LayerId::background());
+                let mut stripes = Mesh::default();
+                for x in 0..w {
+                    let c = (x as u8).wrapping_mul(73).wrapping_add(seed);
+                    stripes.add_colored_rect(
+                        rect(x as f32 / density, 0., 1. / density, screen.height()),
+                        Color32::from_rgb(c, !c, c.rotate_left(3)),
+                    );
+                }
+                p.add(stripes);
+                for inset in [6., 14.] {
+                    let band = screen.shrink(inset);
+                    p.rect_filled(band.shrink(10.), 0., Color32::from_white_alpha(seed));
+                    p.image(PROGRESSIVE, band, uv.transform_rect(band), Color32::WHITE);
+                }
+                let glass = Rect::from_center_size(screen.center(), vec2(38., 18.));
+                p.image(BACKDROP, glass, uv.transform_rect(glass), Color32::WHITE);
+            });
+            let pixels = gpu.readback(size, &ctx, output)?;
+            let t = gpu.blur.as_ref().unwrap().targets.as_ref().unwrap();
+            assert_eq!((t.size, t.density), (size, density));
+            assert_eq!(t.layers.len(), 2);
+            assert_ne!(t.layers[0].output, t.layers[1].output);
+            for layer in &t.layers {
+                assert!(matches!(layer.passes, LayerFilters::Progressive(_)));
+            }
+            Ok((pixels, t.shared.as_ref().unwrap().id))
+        };
+        let (actual, id) = draw(&mut gpu, false)?;
+        if let Some((extent, old_id)) = previous {
+            assert_eq!(old_id == id, extent == size);
+        }
+        let (expected, cold_id) = draw(&mut gpu, true)?;
+        assert!(actual == expected, "{size:?} at {density}, seed {seed}");
+        previous = Some((size, cold_id));
+    }
+    Ok(())
+}
+
+#[test]
 fn glass_splits_independent_quads_and_merges_overlapping_halos() {
     let clip_rect = rect(0., 0., 256., 512.);
     let id = TextureId::User(71);

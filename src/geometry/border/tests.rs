@@ -90,6 +90,23 @@ fn corner_limits_and_extension_are_applied_to_the_outer_edge() {
 }
 
 #[test]
+fn circle_border_keeps_the_same_hole_and_outer_edge_across_extensions() {
+    let bounds = Rect::from_min_size(pos2(24., 16.), vec2(42., 42.));
+    for width in [2., 19., 22.] {
+        let out = frame(&Context::default(), 1.5, |p| {
+            for extension in [1., 1.1, 2.] {
+                squircle_border_with_extension(p, bounds, 21., extension, (width, Color32::WHITE));
+            }
+        });
+        assert_eq!(out.len(), 3);
+        for mesh in &out[1..] {
+            assert_eq!(mesh.vertices, out[0].vertices);
+            assert_eq!(mesh.indices, out[0].indices);
+        }
+    }
+}
+
+#[test]
 fn wide_borders_cover_each_point_once_and_preserve_the_hole() {
     let ctx = Context::default();
     ctx.tessellation_options_mut(|o| o.feathering = false);

@@ -306,8 +306,6 @@ impl<'a> GlassIconDropdownMenu<'a> {
     /// and item indices, including a click on the current selection.
     pub fn show(mut self, ui: &mut Ui) -> DropdownResponse {
         self.options.text_styles = Some(TextStyles::of(ui));
-        self.rtl
-            .get_or_insert_with(|| crate::controls::reading_rtl(ui));
         let has_items = self.entries.iter().any(|e| !e.items.is_empty());
         let anchor = GlassPopupAnchor::show(ui, |ui| ui.add_enabled(has_items, self.button));
         self.show_anchored(&anchor)
@@ -371,7 +369,7 @@ impl<'a> GlassIconDropdownMenu<'a> {
             .flatten()
             .filter(|s| options.open.unwrap_or(was_open) && self.has_children(s.parent));
         let restore = ctx.data_mut(|data| data.remove_temp::<Index>(restore_id));
-        let rtl = self.rtl.unwrap_or(false);
+        let rtl = self.rtl.unwrap_or_else(|| anchor.is_some_and(|a| a.rtl));
         let controlled = options.open.is_some();
         let button_event = !controlled && anchor.is_some();
         // Escape and item activation return keyboard focus to the trigger.
@@ -618,6 +616,9 @@ fn panel<'a>(
                 WidgetInfo::labeled(WidgetType::Button, hit.enabled(), name)
             });
         }
+        // The row's press target has a 7dp inset on either side. A submenu
+        // grows from the entire visible row, including those two gutters.
+        let source = || crate::glass_popup::clipped_anchor(hit.rect, ui.clip_rect());
         if focus.observe(
             &hit,
             Some(row.index) == restore,
@@ -625,10 +626,10 @@ fn panel<'a>(
             item.selected,
         ) && row.kind == Kind::Submenu
         {
-            forward = Some((row, hit.rect));
+            forward = Some((row, source()));
         }
         if hit.enabled() && hit.clicked() {
-            result = Some((row, hit.rect));
+            result = Some((row, source()));
         }
     }
     if !focus?.finish(ui, focus_on_open)
@@ -710,6 +711,56 @@ mod tests {
         assert_eq!(rows[0].kind, Kind::Item);
         assert!(rows[0].item.enabled);
         assert!(!rows[1].item.enabled);
+    }
+
+    #[test]
+    fn rtl_submenu_expands_from_the_visible_row_including_both_gutters() {
+        use egui::{CentralPanel, Context, Event, Frame, RawInput};
+
+        let ctx = Context::default();
+        let children = [DropdownItem::new("Name")];
+        let items = [DropdownItem::new("Sort").children(&children)];
+        let entries = [DropdownEntry::new(&items)];
+        let menu = GlassIconDropdownMenu::new("...", "Menu", &entries);
+        let visible = Rect::from_min_max(egui::pos2(50., 15.), egui::pos2(270., 40.));
+        let frame = |events| {
+            let mut source = None;
+            let _ = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        let mut panel_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(visible.with_min_y(0.).with_max_y(200.)),
+                        );
+                        panel_ui.set_clip_rect(visible);
+                        source = panel(
+                            &mut panel_ui,
+                            Id::new("menu"),
+                            menu.rows(None),
+                            None,
+                            true,
+                            0.,
+                            true,
+                        )
+                        .map(|(_, rect)| rect);
+                    });
+                },
+            );
+            source
+        };
+        assert_eq!(frame(vec![]), None);
+        let forward = Event::Key {
+            key: Key::ArrowLeft,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        assert_eq!(frame(vec![forward]), Some(visible));
     }
 
     #[test]

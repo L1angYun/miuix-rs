@@ -19,6 +19,7 @@ mod blur_shadow;
 mod desktop_tests;
 mod interaction;
 mod measure;
+pub use bars::NavigationBarInsets;
 pub(crate) use bars::{centered, docked_slot as weighted_slot};
 pub(crate) use measure::column_width;
 mod rail;
@@ -48,11 +49,42 @@ pub enum NavigationBarDisplayMode {
     IconWithSelectedLabel,
 }
 
+impl NavigationBarDisplayMode {
+    const TAG: &'static str = "miuix.navigation.display_mode";
+
+    /// The nearest docked navigation mode, or [Self::IconAndText] outside a bar.
+    /// Nested layouts inherit it. A nested docked bar provides its own mode.
+    pub fn of(ui: &Ui) -> Self {
+        ui.stack()
+            .iter()
+            .find_map(|node| node.tags().get_downcast::<Self>(Self::TAG))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    fn attach(self, mut builder: UiBuilder) -> UiBuilder {
+        builder.ui_stack_info = builder.ui_stack_info.with_tag_value(Self::TAG, self);
+        builder
+    }
+
+    /// Supply a mode to a custom subtree without changing the enclosing bar.
+    /// As in Miuix, this does not change the default mode of another bar.
+    pub fn scope<R>(
+        self,
+        ui: &mut Ui,
+        content: impl FnOnce(&mut Ui) -> R,
+    ) -> egui::InnerResponse<R> {
+        ui.scope_builder(self.attach(UiBuilder::new()), content)
+    }
+}
+
 type IconPainter<'a> = dyn Fn(&Painter, usize, Rect, Color32, bool) + 'a;
+type IconContent<'a> = dyn Fn(&mut Ui, usize, Color32, bool) + 'a;
 
 enum Icons<'a> {
     Symbols(&'a [Symbol]),
     Custom(Box<IconPainter<'a>>),
+    Content(Box<IconContent<'a>>),
 }
 
 #[derive(Clone, Copy, Default)]
@@ -285,6 +317,19 @@ impl<'a, const V: bool, const F: bool> Navigation<'a, V, F> {
             if painter.clip_rect().intersect(ink).is_positive() {
                 match &self.paint_icon {
                     Some(Icons::Custom(draw)) => draw(&painter, tab.index, ink, tint, tab.selected),
+                    Some(Icons::Content(content)) => {
+                        let builder = UiBuilder::new()
+                            .id_salt(tab.hit.id.with("icon"))
+                            .max_rect(ink);
+                        let mut child = ui.new_child(builder);
+                        child.shrink_clip_rect(ink);
+                        if !tab.hit.enabled() && child.is_enabled() {
+                            child.disable();
+                            // Disabled destinations retain their normal resting colors.
+                            child.set_opacity(ui.opacity());
+                        }
+                        content(&mut child, tab.index, tint, tab.selected);
+                    }
                     Some(Icons::Symbols(symbols)) => {
                         if let Some(icon) = symbols.get(tab.index) {
                             icon.paint(&painter, ink, tint);
@@ -510,22 +555,13 @@ impl Caption {
         if bold {
             style = style.bold();
         }
-        let mut job = style.layout_job(ui, label, Color32::PLACEHOLDER, width.max(1.));
-        if single {
-            job.wrap.max_rows = 1;
-            job.wrap.break_anywhere = true;
-            job.break_on_newline = false;
-        } else {
-            job.halign = Align::Center;
-        }
-        let galley = crate::typography::layout_paragraph(ui, job);
+        let (galley, offset) = style.layout_caption(ui, label, width, single);
         let synthesize_bold = bold
             && galley
                 .job
                 .sections
                 .first()
                 .is_some_and(|s| Self::needs_synthetic_bold(ui, &s.format.font_id.family));
-        let offset = style.galley_offset(ui, &galley);
         Self {
             offset,
             galley,
@@ -604,6 +640,38 @@ mod tests {
         let _ = context.run(Default::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| test(ui));
         });
+    }
+
+    #[test]
+    fn caption_origin_matches_independent_baseline_after_density_and_mode_changes() {
+        let context = crate::typography::test_metrics_context(true);
+        for (density, platform) in [(1.75, true), (2., false), (1.25, true)] {
+            context.set_pixels_per_point(density);
+            crate::typography::set_platform_metrics(&context, platform);
+            let _ = context.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    assert_eq!(crate::typography::uses_platform_metrics(ui), platform);
+                    for (label, width, single) in [
+                        ("TextStyle", 82.285_71, false),
+                        ("Long destination", 32., true),
+                        ("\nA 🐾 label", 42., false),
+                        ("", 0., false),
+                    ] {
+                        for style in [TextStyle::new(12.), TextStyle::new(14.).line_height(1.2)] {
+                            for bold in [false, true] {
+                                let caption =
+                                    Caption::layout(ui, label, style, width, bold, single);
+                                let style = if bold { style.bold() } else { style };
+                                assert_eq!(
+                                    caption.offset,
+                                    style.galley_offset(ui, &caption.galley)
+                                );
+                            }
+                        }
+                    }
+                });
+            });
+        }
     }
 
     #[test]

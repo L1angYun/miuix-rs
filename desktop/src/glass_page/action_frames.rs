@@ -220,7 +220,9 @@ pub(crate) fn capture(folder: &Path) -> Result<()> {
     let mut log = Vec::new();
     writeln!(log, "theme,stage,frame,bar_px,action_px")?;
     for (theme, dark) in [("light", false), ("dark", true)] {
-        Scene::new(dark).run(|scene, stage, bounds| {
+        let mut sample = Scene::new(dark);
+        gpu.generation.install(&sample.ctx);
+        sample.run(|scene, stage, bounds| {
             let path = folder.join(format!("{theme}-{stage}.png"));
             gpu.snapshot(
                 &path,

@@ -389,9 +389,25 @@ impl<'a> Preference<'a> {
 
     /// Trailing widgets are packed inward from the logical end of the row.
     pub fn show<R>(self, ui: &mut Ui, trailing: impl FnOnce(&mut Ui) -> R) -> InnerResponse<R> {
-        let mut row = self;
-        let start = row.start.take();
-        row.show_slots(ui, start, trailing)
+        let (title, clickable) = (self.title, self.clickable);
+        let row = self.show_with_custom_role(ui, trailing);
+        if clickable {
+            row.response.widget_info(|| {
+                WidgetInfo::labeled(WidgetType::Button, row.response.enabled(), title)
+            });
+        }
+        row
+    }
+
+    // Specialized preferences publish their own WidgetInfo after resolving the
+    // final state. A second widget_info call would emit a second focus or click.
+    pub(crate) fn show_with_custom_role<R>(
+        mut self,
+        ui: &mut Ui,
+        trailing: impl FnOnce(&mut Ui) -> R,
+    ) -> InnerResponse<R> {
+        let start = self.start.take();
+        self.show_slots(ui, start, trailing)
     }
 
     pub(crate) fn show_slots<R>(
@@ -430,9 +446,6 @@ impl<'a> Preference<'a> {
             }
         }
         if self.clickable {
-            response.widget_info(|| {
-                WidgetInfo::labeled(WidgetType::Button, response.enabled(), self.title)
-            });
             focus_ring(ui, response, response.rect.shrink(4.0), 12.0);
             result.response = result.response.on_hover_cursor(CursorIcon::PointingHand);
         }

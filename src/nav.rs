@@ -24,8 +24,8 @@ pub(crate) use renderer::mix as mix_oklab;
 pub use renderer::{NavExpansion, NavFilter, nav_transform_group};
 pub use source::NavTransitionSource;
 pub use transition::{
-    NavExpansionPreset, NavGraphicsTransition, NavTransform, NavTransition, NavTransitionScope,
-    NavTransitionSpec,
+    NavExpansionPreset, NavGraphicsTransition, NavTransform, NavTransition, NavTransitionContext,
+    NavTransitionScope, NavTransitionSpec,
 };
 pub(crate) use velocity::GestureVelocity;
 mod driver;
@@ -35,12 +35,14 @@ pub use motion::{NavMotion, NavSettleSpec};
 mod gesture_tests;
 mod snapshot;
 pub use display::{
-    NavBackAction, NavCornerClipMode, NavDisplay, NavDisplayEffects, NavExpansionHost, NavLayer,
-    NavPredictiveBackSession, NavSwipeDirection, PredictiveBackHandler,
-    WindowNavigationEventBridge, WindowNavigationEventScope,
+    NavBackAction, NavBackUpdate, NavCornerClipMode, NavDisplay, NavDisplayEffects,
+    NavExpansionHost, NavLayer, NavPredictiveBackSession, NavSwipeDirection, NavSwipeDismiss,
+    NavSwipeGesture, NavSwipeResponse, PredictiveBackHandler, WindowNavigationEventBridge,
+    WindowNavigationEventScope,
 };
 pub use driver::{
-    NavBackEvent, NavDriver, NavPhase, NavPredictiveBackStream, nav_back_commit_decision,
+    NavBackEvent, NavBackGesture, NavBackSample, NavDriver, NavPhase, NavPredictiveBackStream,
+    nav_back_commit_decision,
 };
 
 /// Destinations in root-to-current order. See [`NavController::try_save_state_with`]

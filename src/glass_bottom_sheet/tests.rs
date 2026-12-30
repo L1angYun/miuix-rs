@@ -605,12 +605,11 @@ fn band_uses_surface_container_only_with_a_live_scene() {
 }
 
 #[test]
-fn prepared_surface_captures_once_and_only_the_lighting_is_clipped_to_the_natural_body() {
+fn prepared_surface_skips_invisible_panels_and_clips_only_the_lighting() {
     use egui::Shape;
     const PANEL: TextureId = TextureId::User(311);
     let ctx = Context::default();
     let rect = Rect::from_min_size(pos2(20., 20.), vec2(220., 120.));
-    let bottom = rect.bottom() + 24.;
     let out = ctx.run(raw(vec![]), |ctx| {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
@@ -626,7 +625,6 @@ fn prepared_surface_captures_once_and_only_the_lighting_is_clipped_to_the_natura
                     SheetPaint {
                         slot,
                         rect,
-                        bottom,
                         radius: 24.,
                         scrim: Color32::TRANSPARENT,
                     },
@@ -644,16 +642,76 @@ fn prepared_surface_captures_once_and_only_the_lighting_is_clipped_to_the_natura
             && mesh.texture_id == PANEL
         {
             captures += 1;
-            assert!((mesh.calc_bounds().bottom() - bottom).abs() < 1.);
+            assert!((mesh.calc_bounds().bottom() - rect.bottom()).abs() < 1.);
         }
     }
     assert_eq!((captures, lights), (1, 1));
 }
 
 #[test]
-fn fallback_surface_is_opaque_and_overscroll_extends_only_the_body() {
+fn upward_pull_extends_one_glass_capture_and_side_stroke_to_the_keyboard() {
+    use egui::Shape;
+    const PANEL: TextureId = TextureId::User(312);
+    for overlay in [false, true] {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut open = true;
+        let stroke = EdgeStroke::middle(false);
+        let mut frame = |events| {
+            let mut input = raw(events);
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(2.);
+            let mut body = Rect::NOTHING;
+            let out = ctx.run(input, |ctx| {
+                body = GlassBottomSheet::new("upward-pull")
+                    .progressive_blur(overlay)
+                    .window_insets(0., 100.)
+                    .backdrop_texture(PANEL)
+                    .stroke(stroke)
+                    .show(ctx, &mut open, |ui| ui.add_space(160.))
+                    .rect
+                    .unwrap();
+            });
+            (body, out)
+        };
+        let _ = frame(vec![]);
+        let (rest, _) = frame(vec![]);
+        assert_eq!(rest.bottom(), 500.);
+        let start = rest.center_top() + vec2(0., 12.);
+        let _ = frame(vec![Event::PointerMoved(start), button(start, true)]);
+        let (held, out) = frame(vec![Event::PointerMoved(start - vec2(0., 160.))]);
+        assert!(held.bottom() < rest.bottom());
+        assert_eq!(held.height(), rest.height());
+        let surface = held.union(rest);
+        let mut captures = 0;
+        let mut lights = 0;
+        for entry in out.shapes {
+            let Shape::Mesh(mesh) = entry.shape else {
+                continue;
+            };
+            let bottom = mesh.calc_bounds().bottom();
+            if mesh.texture_id == PANEL {
+                captures += 1;
+                assert!((bottom - surface.bottom()).abs() < 1.);
+            } else if entry.clip_rect == surface {
+                lights += 1;
+                // The bottom stroke is hidden past the clip by its width,
+                // bevel and one pixel, plus the mesh's half-pixel AA fringe.
+                let extra = stroke.width + stroke.bevel + 1.5 / out.pixels_per_point;
+                assert!((bottom - surface.bottom() - extra).abs() < 0.01);
+            }
+        }
+        assert_eq!((captures, lights), (1, 1), "overlay={overlay}");
+    }
+}
+
+#[test]
+fn fallback_surface_is_opaque_and_keeps_the_panel_clip() {
     let ctx = Context::default();
-    let rect = Rect::from_min_size(pos2(20., 20.), vec2(200., 100.));
+    let rect = Rect::from_min_size(pos2(20., 20.), vec2(200., 130.));
     let out = ctx.run(raw(vec![]), |ctx| {
         egui::CentralPanel::default().show(ctx, |ui| {
             let slot = ui.painter().add(egui::Shape::Noop);
@@ -665,7 +723,6 @@ fn fallback_surface_is_opaque_and_overscroll_extends_only_the_body() {
                     SheetPaint {
                         slot,
                         rect,
-                        bottom: 150.,
                         radius: 24.,
                         scrim: Color32::from_black_alpha(51),
                     },

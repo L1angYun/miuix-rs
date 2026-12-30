@@ -13,6 +13,56 @@ fn with_ui(mut test: impl FnMut(&mut Ui)) {
 }
 
 #[test]
+fn replacing_text_releases_galleys_and_font_reset_releases_fractional_size_keys() {
+    const FAMILY: &str = "Size retention probe";
+    const STEPS: usize = 128;
+    for vary_size in [false, true] {
+        let ctx = Context::default();
+        let mut defs = egui::FontDefinitions::default();
+        let stack = defs.families[&FontFamily::Proportional].clone();
+        defs.families.insert(FontFamily::Name(FAMILY.into()), stack);
+        ctx.set_fonts(defs);
+        let mut names = Vec::new();
+        let mut rows = Vec::new();
+        for step in 0..STEPS {
+            // Same family name, distinct allocation. Only a persistent key or a
+            // live galley can keep this allocation alive once the pass ends.
+            let name: Arc<str> = FAMILY.into();
+            names.push(Arc::downgrade(&name));
+            let size = if vary_size {
+                16. + step as f32 / 4096.
+            } else {
+                16.
+            };
+            let _ = ctx.run(Default::default(), |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let row = Text::new(format!("Item {step}"))
+                        .font_family(FontFamily::Name(name.clone()))
+                        .font_size(size)
+                        .layout(ui, Vec2::INFINITY);
+                    rows.push(Arc::downgrade(&row.galley));
+                });
+            });
+        }
+        // The page has gone away. Give epaint's galley cache time to age.
+        for _ in 0..3 {
+            let _ = ctx.run(Default::default(), |_| {});
+        }
+        assert!(rows.iter().all(|r| r.strong_count() == 0));
+        let live = names.iter().filter(|n| n.strong_count() != 0).count();
+        eprintln!("vary_size={vary_size}, remaining family keys={live}/{STEPS}");
+        if !vary_size {
+            assert!(live <= 1);
+        }
+        // No exact assertion for fractional keys. A future epaint version
+        // may coalesce or expire those keys before replacing font definitions.
+        ctx.set_fonts(egui::FontDefinitions::default());
+        let _ = ctx.run(Default::default(), |_| {});
+        assert!(names.iter().all(|n| n.strong_count() == 0));
+    }
+}
+
+#[test]
 fn text_styles_resolve_during_layout_and_restore_across_nested_scopes() {
     with_ui(|ui| {
         let label = Text::new("Choose a display size");
@@ -118,6 +168,73 @@ fn no_wrap_preserves_explicit_breaks_and_minimum_height() {
             .layout(ui, Vec2::INFINITY);
         assert_eq!(empty.size.y, 48.);
     });
+}
+
+#[test]
+fn desktop_baselines_match_the_painted_face_on_blank_and_fallback_lines() {
+    let ctx = crate::typography::test_metrics_context(true);
+    for scale in [1., 1.25, 1.75] {
+        let mut input = RawInput::default();
+        input
+            .viewports
+            .get_mut(&input.viewport_id)
+            .unwrap()
+            .native_pixels_per_point = Some(scale);
+        let _ = ctx.run(input, |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let styles = TextStyles::of(ui);
+                for style in [styles.main, styles.paragraph, styles.title1] {
+                    let layout = |s| Text::new(s).style(style).layout(ui, Vec2::INFINITY);
+                    let regular = layout("A");
+                    let reference = regular.offset.y + regular.galley.rows[0].glyphs[0].pos.y;
+                    for s in ["", "\n", "\nA\n", "⌘A\n⌘", "⌘\nA\n", "\n⌘A"] {
+                        let measured = layout(s);
+                        let last = measured.galley.rows.last().unwrap();
+                        assert!((measured.first_baseline - reference).abs() < 0.001, "{s:?}");
+                        assert!(
+                            (measured.last_baseline - last.pos.y - reference).abs() < 0.001,
+                            "{s:?}"
+                        );
+                    }
+                }
+            });
+        });
+    }
+}
+
+#[test]
+fn letter_spacing_crosses_runs_once_and_resets_at_hard_breaks() {
+    for platform in [true, false] {
+        let ctx = crate::typography::test_metrics_context(platform);
+        let _ = ctx.run(Default::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let layout = |text: Text<'_>, spacing| {
+                    text.letter_spacing(spacing).layout(ui, Vec2::INFINITY)
+                };
+                let base = layout(Text::new("A").append("米"), 0.);
+                let pen = base.galley.rows[0].glyphs[1].pos.x;
+                for spacing in [-2., 3.] {
+                    for text in [
+                        Text::new("A").append("").append("米"),
+                        Text::new("A").link("米", |_| {}),
+                    ] {
+                        let line = layout(text, spacing);
+                        assert_eq!(line.galley.text(), "A米");
+                        assert_eq!(line.galley.rows[0].glyphs[1].pos.x, pen + spacing);
+                    }
+                    for text in [
+                        Text::new("A\nA"),
+                        Text::new("A").append("\n").append("A"),
+                        Text::new("A\n\nA").font_family(FontFamily::Monospace),
+                    ] {
+                        let line = layout(text, spacing);
+                        let last = line.galley.rows.last().unwrap();
+                        assert_eq!(last.glyphs[0].pos.x, 0.);
+                    }
+                }
+            });
+        });
+    }
 }
 
 #[test]

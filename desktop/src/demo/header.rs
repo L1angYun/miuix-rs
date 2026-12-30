@@ -48,6 +48,13 @@ impl Layout {
     fn height(self, offset: f32) -> f32 {
         self.fixed + (self.height_change - offset).max(0.)
     }
+
+    fn list_padding(self, offset: f32) -> f32 {
+        // ScrollArea translates by the combined title and body offset.
+        // Scaffold keeps the first row below the compact subtitle while
+        // the large title consumes the rest of its collapse distance.
+        self.fixed + self.height_change.max(offset.min(self.travel))
+    }
 }
 
 impl PrimaryHeader {
@@ -161,7 +168,7 @@ impl PrimaryHeader {
                 // egui interprets set_min_height from the cursor, so reserve
                 // the viewport before laying out rows, never after them.
                 list.set_min_height(view.height() + layout.travel);
-                list.add_space(layout.height(0.));
+                list.add_space(layout.list_padding(offset));
             }
             content(list, catalog);
             if self.sub != 2 {
@@ -181,6 +188,9 @@ impl PrimaryHeader {
                 OverscrollArea::vertical()
                     .id_salt(salt)
                     .scroll_offset(offset)
+                    .collapsing_header(layout.travel)
+                    // Desktop touch slop is measured in physical pixels.
+                    .touch_slop(18. / ui.pixels_per_point())
                     .show(ui, draw),
             )
         } else {

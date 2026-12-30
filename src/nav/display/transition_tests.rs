@@ -600,3 +600,104 @@ fn scoped_pages_keep_duplicate_keys_distinct_through_exit_and_unload() {
     assert!(!settled[0].1.is_running());
     assert!(display.transition_scope(exit.id).is_none());
 }
+
+#[test]
+fn page_context_uses_the_whole_transformed_host_and_resets_for_window_updates() {
+    use egui::{Direction, emath::TSTransform};
+    let ctx = Context::default();
+    let mut display = NavDisplay::new("context-layout");
+    let mut nav = NavController::new(5_u8);
+    let window = pos2(167., 86.);
+    let _ = ctx.run(RawInput::default(), |ctx| {
+        let mut ui = Ui::new(
+            ctx.clone(),
+            Id::new("host"),
+            UiBuilder::new()
+                .layout(Layout::top_down(Align::Max))
+                .max_rect(screen()),
+        );
+        ui.set_clip_rect(screen().shrink(30.));
+        ctx.set_transform_layer(ui.layer_id(), TSTransform::new(vec2(80., -35.), 2.));
+        let mut seen = None;
+        display.show_with_context(&mut ui, &mut nav, Color32::WHITE, |_, page, _| {
+            seen = Some(page.scope.id);
+            assert_eq!(*page.route_key, 5);
+            assert_eq!(page.layout_direction, Direction::RightToLeft);
+            assert_eq!(page.layout_position_in_window(), pos2(120., 65.));
+            assert_eq!(page.window_to_local(window), Some(pos2(23.5, 10.5)));
+            assert_eq!(page.window_to_local(pos2(90., 45.)), Some(pos2(-15., -10.)));
+        });
+        let id = seen.unwrap();
+        display.update_in(&ui, &mut nav, screen(), false);
+        let page = display.transition_context(id).unwrap();
+        assert_eq!(page.layout_direction, Direction::RightToLeft);
+        assert_eq!(page.window_to_local(window), Some(pos2(23.5, 10.5)));
+        display.update(ctx, &mut nav, screen(), false);
+        let page = display.transition_context(id).unwrap();
+        assert_eq!(page.layout_direction, Direction::LeftToRight);
+        assert_eq!(page.window_to_local(window), Some(pos2(147., 36.)));
+        assert_eq!(page.window_to_local(pos2(f32::NAN, 0.)), None);
+        display.host_scale = 0.;
+        assert_eq!(
+            display
+                .transition_context(id)
+                .unwrap()
+                .window_to_local(window),
+            None
+        );
+    });
+}
+
+#[test]
+fn expansion_context_keeps_the_removed_key_and_excludes_page_motion() {
+    let ctx = Context::default();
+    let mut display = NavDisplay::new("context-exit");
+    display.entry_transition = Some(entry);
+    let mut nav = NavController {
+        back_stack: vec![1, 4],
+    };
+    let mut host = NavExpansionHost::new(|_, _, _, _| {}, true);
+    let mut exiting = None;
+    for time in [0., 1., 1.1, 2.] {
+        if time == 1. {
+            exiting = display.current_id();
+            assert!(nav.pop());
+        }
+        let mut moving = false;
+        let _ = ctx.run(
+            RawInput {
+                time: Some(time),
+                ..Default::default()
+            },
+            |ctx| {
+                let mut ui = Ui::new(
+                    ctx.clone(),
+                    Id::new("viewport"),
+                    UiBuilder::new().max_rect(screen()),
+                );
+                display.show_with_expansion_context(
+                    &mut ui,
+                    &mut nav,
+                    Color32::WHITE,
+                    &mut host,
+                    |ui, page, _| {
+                        if page.scope.removing {
+                            assert_eq!(Some(page.scope.id), exiting);
+                            assert_eq!(*page.route_key, 4);
+                            assert_eq!(page.window_to_local(screen().min), Some(Pos2::ZERO));
+                            moving = ui.max_rect().min.x > screen().min.x;
+                        }
+                        None
+                    },
+                );
+            },
+        );
+        if time == 1.1 {
+            assert!(moving);
+            let page = display.transition_context(exiting.unwrap()).unwrap();
+            assert_eq!(*page.route_key, 4);
+            assert_eq!(nav.current(), Some(&1));
+        }
+    }
+    assert!(display.transition_context(exiting.unwrap()).is_none());
+}

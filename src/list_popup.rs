@@ -20,6 +20,7 @@
 //! }
 //! ```
 
+mod custom;
 mod inert;
 mod layout;
 mod lifecycle;
@@ -28,8 +29,9 @@ mod recording;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use inert::inert_popup_ui;
+pub use custom::PopupLayout;
 pub use inert::paint_inert_popup;
+pub(crate) use inert::{inert_popup_ui, isolate_input};
 pub use layout::{ListPopupAlign, PopupPosition, PopupPositionProvider};
 pub(crate) use layout::{pivot, safe_bounds, valid_margins};
 pub(crate) use lifecycle::{
@@ -96,6 +98,7 @@ pub struct ListPopup<'a> {
     bounds: Rect,
     dim: bool,
     window: bool,
+    window_frame: Option<crate::WindowComponentFrame>,
     measured_size: Option<Vec2>,
     min_width: f32,
     max_height: Option<f32>,
@@ -106,15 +109,20 @@ pub struct ListPopup<'a> {
 }
 
 impl<'a> ListPopup<'a> {
-    /// Carry the owner's corner preference across the popup's detached UI.
+    /// Carry the owner's corners and reading direction across the detached UI.
+    /// [Self::window] also inherits [crate::WindowComponentFrame] bounds.
     pub fn new_in(ui: &Ui, anchor: &'a Response) -> Self {
         Self {
             corners: Squircle::of(ui),
+            rtl: crate::controls::reading_rtl(ui),
+            window_frame: crate::WindowComponentFrame::of(ui),
             ..Self::new(anchor)
         }
     }
 
     /// An anchor alone has no UI stack. Use [Self::new_in] for local themes.
+    /// Built-in placement follows the full layout rect through scrolling.
+    /// A custom [Self::position_provider] receives the clipped hit rect.
     pub fn new(anchor: &'a Response) -> Self {
         Self {
             anchor,
@@ -127,6 +135,7 @@ impl<'a> ListPopup<'a> {
             bounds: anchor.ctx.screen_rect(),
             dim: true,
             window: false,
+            window_frame: None,
             measured_size: None,
             min_width: 200.,
             max_height: None,
@@ -243,6 +252,15 @@ impl<'a> ListPopup<'a> {
         self
     }
 
+    pub(crate) fn content_bounds(&self) -> Rect {
+        self.window_frame
+            .filter(|_| self.window)
+            .map_or(self.bounds, |frame| {
+                self.bounds
+                    .intersect(frame.bounds(self.anchor.ctx.screen_rect()))
+            })
+    }
+
     pub(crate) fn host(&self) -> Host {
         Host::new(
             &self.anchor.ctx,
@@ -334,6 +352,7 @@ impl<'a> ListPopup<'a> {
         limit_rows: bool,
         content: impl FnOnce(&mut Ui, &mut Option<Vec2>) -> R,
     ) -> Option<InnerResponse<R>> {
+        self.bounds = self.content_bounds();
         let ctx = &self.anchor.ctx;
         let host = self.host();
         let id = host.id;
@@ -359,6 +378,7 @@ impl<'a> ListPopup<'a> {
         let allowed = self.anchor.enabled() && self.bounds.is_positive();
         let external_close = requested == Some(false) && !clicked;
         let mut dismiss_requested = false;
+        let mut corner_tap = false;
         if !allowed || external_close || (was_open && clicked) {
             if was_open || state.motion.open {
                 host.close(ctx);
@@ -370,6 +390,13 @@ impl<'a> ListPopup<'a> {
             // The previous frame's reveal owns the current pointer event. A
             // click in another scaffold never reached this popup's backdrop.
             let outside = host.tap(ctx).is_some_and(|p| {
+                corner_tap = self.window
+                    && self
+                        .window_frame
+                        .is_some_and(|frame| frame.clipped_corner(ctx.screen_rect(), p));
+                if corner_tap {
+                    return !ctx.input(crate::controls::pointer_cancelled);
+                }
                 state.picture.as_ref().is_some_and(|picture| {
                     !self.bounds.contains(p)
                         || !picture.layout.reveal(state.motion.values().0).1.contains(p)
@@ -403,6 +430,9 @@ impl<'a> ListPopup<'a> {
             let mut measured = state.first_eight.take().filter(|_| limit_rows);
             if let Some((out, close)) =
                 self.layout(host, &mut state, measured.map(|size| size.y), |ui| {
+                    // Controlled menus still render on a dismissal request.
+                    // A clipped row must not also consume the frame tap.
+                    let _guard = corner_tap.then(|| isolate_input(ctx));
                     content(ui, &mut measured)
                 })
             {
@@ -467,7 +497,7 @@ impl<'a> ListPopup<'a> {
             }
             return response;
         }
-        if self.window {
+        if self.window && self.bounds.is_positive() {
             crate::menus::request_window(ctx);
         }
         if let Some(picture) = &mut state.picture {
@@ -498,15 +528,16 @@ impl<'a> ListPopup<'a> {
     ) -> Option<(InnerResponse<R>, bool)> {
         let ctx = &self.anchor.ctx;
         let Host { id, layer, .. } = host;
-        let popup = Popup::from_response(self.anchor).id(layer.id);
-        let anchor = popup.get_anchor_rect()?;
-        let placement = MenuPlacement::new(anchor, self.bounds)
+        let placement = MenuPlacement::for_popup(self.anchor, self.provider)
+            .bounds(self.bounds)
             .align(self.align)
             .rtl(self.rtl)
             .margin_sides(self.margin.unwrap_or_else(|| self.align.margins()))
             .min_width(self.min_width)
             .max_height(self.max_height.unwrap_or(f32::INFINITY))
             .constrain_height_to_viewport(self.window);
+        let anchor = placement.anchor();
+        let popup = Popup::new(layer.id, ctx.clone(), anchor, self.anchor.layer_id);
         let constraints = placement.constraints();
         // ListPopupLayout resolves the host and its margins before
         // ListPopupColumn applies its intrinsic eight-child viewport.
@@ -578,6 +609,9 @@ impl<'a> ListPopup<'a> {
                         let mut builder = egui::UiBuilder::new();
                         if self.rtl {
                             builder = builder.ui_stack_info(crate::menus::direction_info(true));
+                        }
+                        if let Some(frame) = self.window_frame.filter(|_| self.window) {
+                            builder.ui_stack_info = frame.attach(builder.ui_stack_info);
                         }
                         ui.scope_builder(self.corners.attach(builder), content)
                             .inner
@@ -669,9 +703,7 @@ impl Picture {
         }
         // During dismissal there is no live layout. Resolve the pivot again
         // against the current anchor, then map the original rows and clips.
-        let anchor = Popup::from_response(popup.anchor)
-            .get_anchor_rect()
-            .unwrap_or(popup.anchor.rect);
+        let anchor = MenuPlacement::for_popup(popup.anchor, popup.provider).anchor();
         let area = self.layout.rect;
         let fit = fit_recording(area.size(), popup.bounds.size());
         let size = area.size() * fit;

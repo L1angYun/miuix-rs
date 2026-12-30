@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from GlassShape.kt, GlassShadow.kt, GlassOverlays.kt and GlassShaderCore.kt (Apache-2.0).
 
+use super::{EdgeBlendMode, brush::Brushes};
 use crate::geometry::{DEFAULT_EXTENSION, squircle_points_with_corners};
 use egui::{Color32, Mesh, Pos2, Rect, Ui, Vec2, vec2};
 
@@ -43,11 +44,7 @@ impl GlassShape {
 
     /// Set the corner span from 1 (circular arcs) to 2. The default is 1.1.
     pub fn extension(mut self, extension: f32) -> Self {
-        self.extension = if extension.is_nan() {
-            DEFAULT_EXTENSION
-        } else {
-            extension.clamp(1.0, 2.0)
-        };
+        self.extension = crate::geometry::sanitize_extension(extension);
         self
     }
 
@@ -75,6 +72,33 @@ impl GlassShape {
         }
     }
 
+    /// Whether a rounded rectangle alone would miss an extended corner.
+    ///
+    /// Pass the panel size in logical points, just like the radii. Mirroring
+    /// and layer density do not affect the answer. Empty or nonfinite sizes
+    /// return false. This check does not create a path or a distance field.
+    ///
+    /// ```
+    /// use egui::vec2;
+    /// use miuix::GlassShape;
+    /// assert!(!GlassShape::CAPSULE.requires_continuous_mask(vec2(40., 40.)));
+    /// assert!(GlassShape::CAPSULE.requires_continuous_mask(vec2(120., 40.)));
+    /// ```
+    pub fn requires_continuous_mask(self, size: Vec2) -> bool {
+        self.mask_radii(size, false).1
+    }
+
+    pub(super) fn mask_radii(self, size: Vec2, rtl: bool) -> ([f32; 4], bool) {
+        if !size.is_finite() || size.min_elem() <= 0. {
+            return ([0.; 4], false);
+        }
+        let radii = self.radii(size, rtl);
+        // A capsule can still extend along its longer axis.
+        let half_max = size.max_elem() * 0.5;
+        let continuous = self.extension > 1. && radii.iter().any(|&r| r > 0. && r < half_max);
+        (radii, continuous)
+    }
+
     /// The clockwise path shared by the material, lighting and shadow.
     pub fn contour(self, rect: Rect, rtl: bool) -> Vec<Pos2> {
         squircle_points_with_corners(rect, self.radii(rect.size(), rtl), self.extension)
@@ -89,6 +113,8 @@ pub struct GlassShadow {
     pub radius: f32,
     pub dispersion: f32,
 }
+
+const STEPS: usize = 8;
 
 impl GlassShadow {
     pub const LOW: Self = Self::preset(0.0, 44.0);
@@ -116,6 +142,30 @@ impl GlassShadow {
         self.build_mesh(points, density, alpha, false)
     }
 
+    fn samples(self, reach: f32, alpha: f32) -> [(f32, Color32); STEPS + 1] {
+        let exponent = 1.0 / self.dispersion.max(0.05);
+        std::array::from_fn(|i| {
+            let t = i as f32 / STEPS as f32;
+            let color = match i {
+                0 => self.color.gamma_multiply(alpha),
+                STEPS => Color32::TRANSPARENT,
+                _ => self.color.gamma_multiply(alpha * (1.0 - t).powf(exponent)),
+            };
+            (reach * t, color)
+        })
+    }
+
+    // Only the colors depend on opacity. Recompute from the original
+    // shadow to avoid multiplying the rounded 8-bit stops a second time.
+    pub(super) fn recolor(self, mesh: &mut Mesh, alpha: f32) {
+        let samples = self.samples(0., alpha);
+        for ring in mesh.vertices.chunks_exact_mut(samples.len()) {
+            for (vertex, (_, color)) in ring.iter_mut().zip(samples) {
+                vertex.color = color;
+            }
+        }
+    }
+
     fn build_mesh(self, points: &[Pos2], density: f32, alpha: f32, fill: bool) -> Mesh {
         let mut mesh = Mesh::default();
         if points.len() < 3
@@ -127,17 +177,7 @@ impl GlassShadow {
         }
         let offset = self.offset / 3.0;
         let reach = (self.radius / 3.0).max(1.0 / density);
-        let exponent = 1.0 / self.dispersion.max(0.05);
-        const STEPS: usize = 8;
-        let samples = std::array::from_fn::<_, { STEPS + 1 }, _>(|i| {
-            let t = i as f32 / STEPS as f32;
-            let color = match i {
-                0 => self.color.gamma_multiply(alpha),
-                STEPS => Color32::TRANSPARENT,
-                _ => self.color.gamma_multiply(alpha * (1.0 - t).powf(exponent)),
-            };
-            (reach * t, color)
-        });
+        let samples = self.samples(reach, alpha);
         // The offset silhouette is solid inside. Rounded joins outside sharp
         // vertices keep the distance field continuous around square corners.
         let count = points.len();
@@ -202,10 +242,9 @@ pub fn glass_shadow(
     if !ui.is_rect_visible(bounds) {
         return;
     }
-    let points = shape.contour(rect, crate::controls::reading_rtl(ui));
-    let mesh = shadow.mesh(&points, ui.pixels_per_point(), alpha.min(1.0));
-    if !mesh.vertices.is_empty() {
-        ui.painter().add(mesh);
+    let brushes = Brushes::get(ui, rect, shape, crate::controls::reading_rtl(ui));
+    if let Some(mesh) = brushes.shadow(shadow, alpha.min(1.)) {
+        ui.painter().add(egui::Shape::Mesh(mesh));
     }
 }
 
@@ -248,20 +287,9 @@ impl GlassShape {
         if stroke.is_none() && rim.is_none() {
             return;
         }
-        let path = self.contour(rect, crate::controls::reading_rtl(ui));
-        if path.len() < 3 {
-            return;
-        }
-        let mesh = super::lighting(
-            &path,
-            rect,
-            ui.pixels_per_point(),
-            alpha.min(1.),
-            stroke,
-            rim,
-        );
-        if !mesh.vertices.is_empty() {
-            ui.painter().add(mesh);
+        let brushes = Brushes::get(ui, rect, self, crate::controls::reading_rtl(ui));
+        if let Some(mesh) = brushes.edge(alpha.min(1.), stroke, rim, EdgeBlendMode::Plus) {
+            ui.painter().add(egui::Shape::Mesh(mesh));
         }
     }
 }

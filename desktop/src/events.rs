@@ -565,7 +565,7 @@ impl Input {
         }
     }
 
-    fn touch(
+    pub(crate) fn touch(
         &mut self,
         device_id: TouchDeviceId,
         id: TouchId,

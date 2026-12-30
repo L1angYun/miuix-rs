@@ -116,7 +116,7 @@ impl Palette {
         outline: rgb(0x404040),
         divider: rgb(0x393939),
         disabled: rgb(0x3f3f3f),
-        disabled_text: rgb(0x797979),
+        disabled_text: rgb(0x707170),
         disabled_primary: rgb(0x253e64),
         disabled_on_primary: rgb(0x677993),
         disabled_on_primary_button: rgb(0x677893),
@@ -190,21 +190,58 @@ impl Palette {
         }
     }
 
-    /// When no custom palette has been installed, follow egui's local visuals.
-    pub fn of(ui: &Ui) -> Self {
+    pub(crate) fn installed(ui: &Ui) -> Option<Self> {
         if let Some(local) = Scheme::local(ui) {
-            return Self::from(local.colors);
+            return Some(Self::from(local.colors));
         }
         let dark = ui.visuals().dark_mode;
         ui.data(|d| d.get_temp::<Self>(Id::new("miuix.palette")))
             .filter(|p| p.dark == dark)
-            .unwrap_or(if dark { Self::DARK } else { Self::LIGHT })
+    }
+
+    pub(crate) fn host_default(ui: &Ui) -> Self {
+        if ui.visuals().dark_mode {
+            Self::DARK
+        } else {
+            Self::LIGHT
+        }
+    }
+
+    /// When no custom palette has been installed, follow egui's local visuals.
+    pub fn of(ui: &Ui) -> Self {
+        Self::installed(ui).unwrap_or_else(|| Self::host_default(ui))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn palette_disabled_labels_match_the_field_ink_in_both_appearances() {
+        use crate::{BasicComponentColors, TextFieldPreferenceColors};
+
+        let ctx = Context::default();
+        for fixed in [Palette::LIGHT, Palette::DARK] {
+            let mut colors = Colors::fixed(fixed.dark);
+            assert_eq!(fixed.disabled_text, colors.disabled_on_secondary_variant);
+            for ink in [colors.disabled_on_secondary_variant, Color32::GREEN] {
+                colors.disabled_on_secondary_variant = ink;
+                let palette = Palette::from(colors);
+                assert_eq!(palette.disabled_on_secondary, colors.disabled_on_secondary);
+                let _ = ctx.run(Default::default(), |ctx| {
+                    palette.apply(ctx);
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        assert_eq!(BasicComponentColors::title(ui).resolve(false), ink);
+                        assert_eq!(BasicComponentColors::summary(ui).resolve(false), ink);
+                        let field = TextFieldPreferenceColors::of(ui);
+                        assert_eq!(field.text_color(false), ink);
+                        assert_eq!(field.placeholder_color(false), ink);
+                    });
+                });
+            }
+        }
+    }
 
     #[test]
     fn custom_accent_is_scoped_to_the_context() {

@@ -926,13 +926,23 @@ impl Widget for NumberPicker<'_> {
             state.sync = ValueSync::new(committed);
         }
         if !empty {
-            response.widget_info(|| {
+            let info = || {
                 WidgetInfo::slider(
                     active,
                     f64::from(committed),
                     format!("{}, {lo} - {hi}", self.text(committed)),
                 )
-            });
+            };
+            if active
+                && focused_value_changed(&response, committed)
+                && !response.changed()
+                && !response.clicked()
+                && !response.gained_focus()
+            {
+                response.output_event(egui::output::OutputEvent::ValueChanged(info()));
+            } else {
+                response.widget_info(info);
+            }
         }
 
         let wheel_pending = state.input_points != 0. && now - state.last_wheel <= WHEEL_TIMEOUT;
@@ -1012,6 +1022,27 @@ impl Widget for NumberPicker<'_> {
 
         response
     }
+}
+
+// A parent can replace a mutable value or accept a controlled request
+// between passes. Neither external write sets Response::changed().
+// Track only the focused wheel's coerced model, never its moving preview.
+fn focused_value_changed(response: &Response, value: i32) -> bool {
+    if !response.has_focus() {
+        return false;
+    }
+    struct Selection(egui::Id, i32);
+    let viewport = response.ctx.viewport_id();
+    response.ctx.memory_mut(|memory| {
+        let values = memory
+            .caches
+            .cache::<egui::cache::FramePublisher<egui::ViewportId, Selection>>();
+        let changed = values
+            .get(&viewport)
+            .is_some_and(|last| last.0 == response.id && last.1 != value);
+        values.set(viewport, Selection(response.id, value));
+        changed
+    })
 }
 
 #[cfg(test)]

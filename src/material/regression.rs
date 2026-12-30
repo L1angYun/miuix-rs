@@ -820,9 +820,53 @@ fn click_long_touch_and_nested_button_do_not_compete() {
 }
 
 #[test]
+fn a_passive_glass_card_cannot_gain_a_click_action_from_feedback() {
+    let effect = crate::PressFeedback::sink(0.9).spring(1., 400.);
+    for card in [
+        GlassCard::new()
+            .clickable(false)
+            .press_feedback_with(effect),
+        GlassCard::new()
+            .press_feedback_with(effect)
+            .clickable(false),
+    ] {
+        let ctx = Context::default();
+        let draw = |time, events| {
+            let mut result = None;
+            frame(&ctx, time, events, |ui| {
+                result = Some(card.show(ui, |ui| ui.set_min_height(72.)).response);
+            });
+            result.unwrap()
+        };
+        let hit = draw(0., vec![]);
+        assert!(!hit.sense.senses_click() && !hit.sense.is_focusable());
+        hit.request_focus();
+        let enter = Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        assert!(!draw(0.01, vec![enter]).clicked());
+        let p = hit.rect.center();
+        draw(0.1, vec![Event::PointerMoved(p), button(p, true)]);
+        assert!(!draw(0.15, vec![button(p, false)]).clicked());
+    }
+}
+
+#[test]
 fn glass_card_mouse_and_touch_holds_are_once_and_short_keyboard_actions_are_independent() {
     for (card, short, hold) in [
         (GlassCard::new().clickable(true), true, true),
+        (
+            GlassCard::new()
+                .clickable(false)
+                .long_press(true)
+                .press_feedback(PressFeedbackType::Tilt),
+            false,
+            true,
+        ),
         (
             GlassCard::new()
                 .long_press(true)
@@ -914,11 +958,11 @@ fn feedback_and_indication_are_separate_and_keep_the_hit_rect() {
     let ctx = Context::default();
     ctx.style_mut(|s| s.animation_time = 0.);
     Palette::LIGHT.apply(&ctx);
-    let sample = |feedback, show, held| {
+    let sample = |feedback, show, held, clickable| {
         let mut hit = Rect::NOTHING;
         let commands = frame(&ctx, 0., vec![], |ui| {
             hit = GlassCard::new()
-                .clickable(true)
+                .clickable(clickable)
                 .press_feedback(feedback)
                 .show_indication(show)
                 .hold_down(held)
@@ -935,14 +979,17 @@ fn feedback_and_indication_are_separate_and_keep_the_hit_rect() {
             .visual_bounding_rect();
         (hit, bounds, fills(&commands))
     };
-    let (hit, bounds, plain) = sample(PressFeedbackType::None, false, true);
+    let (hit, bounds, plain) = sample(PressFeedbackType::None, false, true, true);
     assert_eq!(hit, bounds);
     assert_eq!(plain.len(), 1);
-    let (pressed, smaller, held) = sample(PressFeedbackType::Sink, true, true);
+    let (pressed, smaller, held) = sample(PressFeedbackType::Sink, true, true, true);
     assert_eq!(hit, pressed);
     assert!(smaller.width() < bounds.width() && smaller.height() < bounds.height());
     assert_eq!(held, vec![plain[0], Color32::from_black_alpha(20)]);
-    let (released, restored, colors) = sample(PressFeedbackType::Sink, true, false);
+    let (passive, held_bounds, untinted) = sample(PressFeedbackType::Sink, true, true, false);
+    assert_eq!((passive, held_bounds), (hit, smaller));
+    assert_eq!(untinted, plain);
+    let (released, restored, colors) = sample(PressFeedbackType::Sink, true, false, true);
     assert_eq!((released, restored, colors), (hit, bounds, plain));
 }
 

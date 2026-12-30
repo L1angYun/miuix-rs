@@ -61,6 +61,27 @@ impl MenuPlacement {
         Self::new(anchor, response.ctx.screen_rect())
     }
 
+    // Both Compose list layouts use parent.positionInWindow() + parent.size.
+    // Scrolling clips the hit target, not the measured size of the parent.
+    // Custom providers retain the documented egui interaction rectangle.
+    pub(crate) fn for_popup(
+        response: &Response,
+        provider: Option<&PopupPositionProvider<'_>>,
+    ) -> Self {
+        if provider.is_some() {
+            return Self::from_response(response);
+        }
+        let rect = response.rect;
+        let origin = response
+            .ctx
+            .layer_transform_to_global(response.layer_id)
+            .map_or(rect.min, |transform| transform * rect.min);
+        Self::new(
+            Rect::from_min_size(origin, rect.size()),
+            response.ctx.screen_rect(),
+        )
+    }
+
     pub fn anchor(self) -> Rect {
         self.anchor
     }

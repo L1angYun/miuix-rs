@@ -22,7 +22,8 @@ pub const MIN_EXTENSION: f32 = 1.;
 /// Upper corner-span limit before the available edge length is applied.
 pub const MAX_EXTENSION: f32 = 2.;
 
-fn sanitize_extension(extension: f32) -> f32 {
+/// Clamp a corner extension to 1–2, replacing NaN with [DEFAULT_EXTENSION].
+pub fn sanitize_extension(extension: f32) -> f32 {
     if extension.is_nan() {
         DEFAULT_EXTENSION
     } else {
@@ -112,12 +113,9 @@ pub fn append_squircle_points(
     extension: f32,
 ) -> std::ops::Range<usize> {
     let first = out.len();
-    if !rect.is_finite() || !rect.is_positive() || !rect.size().is_finite() {
+    let Some((half, radii)) = resolve_radii(rect.size(), radii) else {
         return first..first;
-    }
-    let half = rect.size() * 0.5;
-    let limit = half.min_elem();
-    let radii = radii.map(|r| r.max(0.).min(limit));
+    };
     if radii == [0.; 4] {
         out.extend([
             rect.left_top(),
@@ -130,6 +128,98 @@ pub fn append_squircle_points(
         trim_rounded_vertices(out, first);
     }
     first..out.len()
+}
+
+fn resolve_radii(size: Vec2, radii: [f32; 4]) -> Option<(Vec2, [f32; 4])> {
+    if !size.is_finite() || size.min_elem() <= 0. {
+        return None;
+    }
+    let half = size * 0.5;
+    let limit = half.min_elem();
+    Some((half, radii.map(|r| if r > 0. { r.min(limit) } else { 0. })))
+}
+
+/// One resolved physical corner, in the same units as the supplied dimensions.
+/// A square join has zero radius, span and smoothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SquircleCorner {
+    /// Circular radius after limiting it to half the shorter side.
+    pub radius: f32,
+    /// Distance from the vertex to the tangent along each adjacent edge.
+    pub span: Vec2,
+    /// Add these values to 2 to obtain the horizontal and vertical exponents.
+    pub smoothing: Vec2,
+}
+
+/// Resolve the corners used by a custom layout or material without building a path.
+///
+/// Supply radii clockwise from the physical top left. Nonpositive and NaN radii
+/// form square joins. Positive infinity selects half the shorter side. Each axis
+/// can constrain the extension independently. Returns `None` for nonfinite or
+/// nonpositive dimensions. If every radius resolves to zero, the valid result
+/// contains four square joins. Use [append_squircle_points] for the sampled outline.
+///
+/// ```
+/// use egui::vec2;
+/// use miuix::geometry::squircle_corners;
+/// let [left, right, ..] = squircle_corners(vec2(80., 32.), [16., 0., 4., 8.], 1.5).unwrap();
+/// assert_eq!(left.span, vec2(24., 16.));
+/// assert_eq!(left.smoothing.y, 0.);
+/// assert_eq!(right.radius, 0.);
+/// ```
+pub fn squircle_corners(
+    size: Vec2,
+    radii: [f32; 4],
+    extension: f32,
+) -> Option<[SquircleCorner; 4]> {
+    let (half, radii) = resolve_radii(size, radii)?;
+    if radii == [0.; 4] {
+        return Some([SquircleCorner::default(); 4]);
+    }
+    let extension = sanitize_extension(extension);
+    static DEFAULT_SMOOTHING: std::sync::LazyLock<f32> =
+        std::sync::LazyLock::new(|| smoothing_for_scale(DEFAULT_EXTENSION));
+    let smoothing = if extension == DEFAULT_EXTENSION {
+        *DEFAULT_SMOOTHING
+    } else {
+        smoothing_for_scale(extension)
+    };
+    let resolve = |radius| {
+        if radius == 0. {
+            return SquircleCorner::default();
+        }
+        let span = corner_span(radius, half, extension);
+        let desired = radius * extension;
+        // An unconstrained axis keeps the exact requested exponent. Dividing
+        // its rounded span back by the radius can lose an ulp of extension.
+        let fit = |length| {
+            if length == desired {
+                smoothing
+            } else {
+                smoothing_for_scale(length / radius)
+            }
+        };
+        let x = fit(span.x);
+        let y = if span.y == span.x { x } else { fit(span.y) };
+        SquircleCorner {
+            radius,
+            span,
+            smoothing: Vec2::new(x, y),
+        }
+    };
+    let first = resolve(radii[0]);
+    Some(radii.map(|r| if r == radii[0] { first } else { resolve(r) }))
+}
+
+// Each term of the implicit contour contributes 1/2 at the circular 45° inset.
+fn smoothing_for_scale(scale: f32) -> f32 {
+    use std::f32::consts::{FRAC_1_SQRT_2, LN_2};
+    if scale > 1. {
+        let inset = (1. - FRAC_1_SQRT_2) / scale;
+        (-LN_2 / (-inset).ln_1p() - 2.).max(0.)
+    } else {
+        0.
+    }
 }
 
 // On a capsule two tangents coincide. On a deeply scrolled UI, f32 rounding
@@ -176,6 +266,105 @@ mod tests {
     use super::*;
     use egui::{pos2, vec2};
     use std::f64::consts::FRAC_1_SQRT_2;
+
+    #[test]
+    fn corner_metrics_match_path_tangents_and_handle_invalid_dimensions() {
+        for size in [
+            Vec2::ZERO,
+            vec2(0., 10.),
+            vec2(5., -1.),
+            vec2(f32::NAN, 10.),
+            vec2(10., f32::INFINITY),
+        ] {
+            assert!(squircle_corners(size, [4.; 4], 1.5).is_none());
+        }
+        assert_eq!(sanitize_extension(f32::NAN), DEFAULT_EXTENSION);
+        assert_eq!(sanitize_extension(f32::NEG_INFINITY), MIN_EXTENSION);
+        assert_eq!(sanitize_extension(f32::INFINITY), MAX_EXTENSION);
+        let size = vec2(160., 64.);
+        let radii = [f32::NAN, 8., f32::INFINITY, -3.];
+        assert_eq!(
+            squircle_corners(size, radii, f32::NAN),
+            squircle_corners(size, radii, DEFAULT_EXTENSION)
+        );
+        let corners = squircle_corners(size, radii, 1.5).unwrap();
+        let [tl, tr, br, bl] = corners;
+        assert_eq!(tl, SquircleCorner::default());
+        assert_eq!(bl, tl);
+        assert_eq!(tr.span, Vec2::splat(12.));
+        assert_eq!(br.radius, 32.);
+        assert_eq!(br.span, vec2(48., 32.));
+        assert_eq!(br.smoothing, vec2(tr.smoothing.x, 0.));
+        let rect = Rect::from_min_size(pos2(-3.25, 12.5), size);
+        let path = squircle_points_with_corners(rect, radii, 1.5);
+        assert!(path.contains(&pos2(rect.right() - tr.span.x, rect.top())));
+        assert!(path.contains(&pos2(rect.right(), rect.bottom() - br.span.y)));
+        assert!(path.contains(&pos2(rect.right() - br.span.x, rect.bottom())));
+        let round = squircle_corners(size, [8.; 4], 1.).unwrap();
+        assert!(round.iter().all(|c| c.smoothing == Vec2::ZERO));
+        assert_eq!(squircle_corners(size, [0.; 4], 2.), Some([tl; 4]));
+        // Halving the smallest positive dimension underflows to zero.
+        let tiny = vec2(f32::from_bits(1), 2.);
+        assert_eq!(squircle_corners(tiny, [1.; 4], 2.), Some([tl; 4]));
+        let mut out = vec![Pos2::ZERO];
+        let overflow = Rect::from_min_max(pos2(-f32::MAX, 0.), pos2(f32::MAX, 1.));
+        assert_eq!(append_squircle_points(&mut out, overflow, radii, 1.5), 1..1);
+        assert_eq!(out, [Pos2::ZERO]);
+    }
+
+    #[test]
+    fn near_capsule_keeps_its_constrained_axis_across_layer_scales() {
+        // Near-capsule dimensions from SquirclePathConvexityTest.kt. At 1.5x,
+        // scaling the height first would shift the fitted span by one ulp.
+        let shape = crate::GlassShape::corners(20., 8., 12., 0.);
+        for size in [vec2(300., 40.02), vec2(40.02, 300.)] {
+            let corners = squircle_corners(size, [8., 20., 0., 12.], DEFAULT_EXTENSION).unwrap();
+            let [_, large, square, _] = corners;
+            assert_eq!(square, SquircleCorner::default());
+            assert!(large.smoothing.min_elem() > 0.);
+            assert_eq!(large.smoothing.x > large.smoothing.y, size.x > size.y);
+            for density in [0.375, 1.25, 1.5, 3.] {
+                let rows = shape
+                    .silhouette(size, true, density)
+                    .unwrap()
+                    .shader_uniforms();
+                assert_eq!(rows[1], corners.map(|c| c.radius * density));
+                for (corner, row) in corners.into_iter().zip(&rows[2..]) {
+                    let span = corner.span * density;
+                    assert_eq!(
+                        *row,
+                        [span.x, span.y, corner.smoothing.x, corner.smoothing.y]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn glass_and_geometry_share_unconstrained_smoothing_and_constrained_axes() {
+        // Float32 rounds (13.25 * 1.3) / 13.25 down by one ulp.
+        let size = vec2(160., 64.);
+        let radii = [13.25, 8., 32., 12.];
+        let corners = squircle_corners(size, radii, 1.3).unwrap();
+        assert_ne!(corners[0].span.x / corners[0].radius, 1.3);
+        assert_eq!(corners[0].smoothing, corners[1].smoothing);
+        assert_eq!(corners[2].smoothing.y, 0.);
+        let shape = crate::GlassShape::corners(13.25, 8., 32., 12.).extension(1.3);
+        let uniforms = shape.silhouette(size, false, 1.).unwrap().shader_uniforms();
+        for (corner, row) in corners.into_iter().zip(&uniforms[2..]) {
+            let SquircleCorner {
+                radius,
+                span,
+                smoothing,
+            } = corner;
+            assert_eq!(*row, [span.x, span.y, smoothing.x, smoothing.y]);
+            let diagonal = radius * (1. - std::f32::consts::FRAC_1_SQRT_2);
+            for (length, excess) in [(span.x, smoothing.x), (span.y, smoothing.y)] {
+                let term = (1. - diagonal / length).powf(2. + excess);
+                assert!((term - 0.5).abs() < 1e-6);
+            }
+        }
+    }
 
     #[test]
     fn extended_tangent_and_circular_diagonal_are_preserved() {
@@ -237,8 +426,10 @@ mod tests {
 
     #[test]
     fn mixed_corners_keep_their_winding_as_the_cache_turns_over() {
+        let rect = Rect::from_min_size(pos2(25.25, 68_000.5), vec2(160., 64.));
+        let initial = || squircle_points_with_corners(rect, [24., 8., 32., 4.], 1.5);
+        let before = initial();
         for i in 1..=32 {
-            let rect = Rect::from_min_size(pos2(25.25, 68_000.5), vec2(160., 64.));
             let radii = [i as f32, 32., (32 - i) as f32, 0.01];
             let path = squircle_points_with_corners(rect, radii, 2.);
             assert!(path.len() >= 4);
@@ -249,6 +440,7 @@ mod tests {
                 assert!(a.x * b.y > a.y * b.x, "{radii:?} at {i}");
             }
         }
+        assert_eq!(initial(), before);
     }
 
     #[test]

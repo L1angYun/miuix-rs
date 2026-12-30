@@ -13,9 +13,11 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.input.pointer.PointerButton
 import androidx.compose.ui.input.pointer.PointerEventType as Event
+import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalViewConfiguration
+import androidx.compose.ui.scene.ComposeScenePointer
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
@@ -287,8 +289,70 @@ internal fun onSceneThread(block: () -> Unit) {
     }
 }
 
+// Independent Home diagnostic. The wheel action's name selects the same body
+// anchor and filenames, but this path never calls Probe.run or sends Scroll.
+@OptIn(androidx.compose.ui.InternalComposeUiApi::class)
+private fun Probe.touch(type: Event, pos: Offset) {
+    val pressed = type != Event.Release
+    val contact = ComposeScenePointer(
+        id = PointerId(1L), position = pos, pressed = pressed,
+        type = PointerType.Touch, pressure = if (pressed) 1f else 0f,
+    )
+    scene.sendPointerEvent(eventType = type, pointers = listOf(contact), timeMillis = clock.millis)
+    trace.appendLine("event\t$frame\t${clock.millis}\t$type\t${pos.x}\t${pos.y}\t0.0\t0.0")
+}
+
+private fun captureFlings(folder: File, theme: String, mode: String, tail: Int, cases: List<String>) {
+    require(theme in listOf("light", "dark") && mode in listOf("glass", "original", "docked"))
+    require(tail in 30..1200 && folder.list()?.isEmpty() == true) { "Use an empty output and 30..1200 tail frames" }
+    onSceneThread { checkTimer(folder) }
+    require(cases.size in 1..32)
+    folder.resolve("cases.tsv").bufferedWriter().use { index ->
+        for (case in cases) {
+            val fields = case.split(",")
+            require(fields.size == 4)
+            val name = fields.first()
+            require(name.matches(Regex("[a-z0-9]{1,24}")))
+            val (steps, pause, distance) = fields.drop(1).map { it.toInt() }
+            require(steps in 2..120 && pause in 0..60 && distance in 1..300)
+            val dest = folder.resolve("$name/compose").apply { check(mkdirs()) }
+            onSceneThread {
+                dest.resolve("timeline.tsv").bufferedWriter().use { timeline ->
+                    timeline.appendLine("scene\tframe\tpage\tposition\tbodyTopPx")
+                    val probe = Probe(dest, 720, 1563, 1.75f, theme, mode, "scroll", timeline, null)
+                    try {
+                        with(probe) {
+                            val start = Offset(width * .5f, height * .45f)
+                            until(3, "idle")
+                            render { touch(Event.Press, start) }
+                            for (step in 1..steps) {
+                                render(if (step == steps) "lastmove" else null) {
+                                    touch(Event.Move, start - Offset(0f, distance.toFloat() * step / steps))
+                                }
+                            }
+                            repeat(pause) { render() }
+                            val up = frame
+                            render("release") { touch(Event.Release, start - Offset(0f, distance.toFloat())) }
+                            until(up + tail, "end")
+                            dest.resolve("trace.tsv").writeText(trace.toString())
+                        }
+                    } finally {
+                        probe.scene.close()
+                    }
+                }
+            }
+            index.appendLine("$name\t$theme\t$mode\t$steps\t$pause\t$tail\t$distance")
+        }
+    }
+}
+
 fun main(args: Array<String>) {
     val folder = File(args[0]).apply { mkdirs() }
+    if (args.getOrNull(1) == "touch-fling") {
+        require(args.size > 5)
+        captureFlings(folder, args[2], args[3], args[4].toInt(), args.drop(5))
+        return
+    }
     if (args.getOrNull(1) == "controls") {
         require(args.size == 2)
         captureControls(folder)

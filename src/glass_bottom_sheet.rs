@@ -45,10 +45,8 @@ pub struct GlassBottomSheet<'a> {
 
 struct Decoration {
     surface: GlassBottomSheetSurface,
-    overlay: bool,
     progressive: Option<TextureId>,
     capture: Option<fn(&Ui, TextureId) -> egui::PaintCallback>,
-    offset: Option<f32>,
     sample_scrim: bool,
 }
 
@@ -61,10 +59,8 @@ impl<'a> GlassBottomSheet<'a> {
                 .dim_color(GlassBottomSheetDefaults::SCRIM_COLOR),
             paint: Decoration {
                 surface: GlassBottomSheetSurface::new(),
-                overlay: false,
                 progressive: None,
                 capture: None,
-                offset: None,
                 sample_scrim: false,
             },
         }
@@ -140,7 +136,7 @@ impl<'a> GlassBottomSheet<'a> {
 
     /// Enable the floating header. The first body item is padded automatically.
     pub fn progressive_blur(mut self, enabled: bool) -> Self {
-        self.paint.overlay = enabled;
+        self.sheet = self.sheet.overlay_header(enabled);
         self
     }
 
@@ -166,7 +162,7 @@ impl<'a> GlassBottomSheet<'a> {
 
     /// Override the internal scroll reading, e.g. for the current pager tab.
     pub fn scroll_offset(mut self, offset: f32) -> Self {
-        self.paint.offset = offset.is_finite().then_some(offset);
+        self.sheet = self.sheet.scroll_offset(offset);
         self
     }
 
@@ -293,14 +289,6 @@ impl SheetDecoration for Decoration {
             surface.scrim = Color32::TRANSPARENT;
         }
         self.surface.decorate(ui, surface);
-    }
-
-    fn overlay_header(&self) -> bool {
-        self.overlay
-    }
-
-    fn header_scrolled(&self, ui: &Ui, scroll_y: f32) -> bool {
-        self.offset.unwrap_or(scroll_y) * ui.pixels_per_point() > 0.5
     }
 
     fn header(&self, ui: &Ui, header: Rect, radius: f32, mask: f32, slots: [ShapeIdx; 3]) {

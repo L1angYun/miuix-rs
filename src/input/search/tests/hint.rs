@@ -66,6 +66,65 @@ fn hint_has_its_own_ink_and_the_query_uses_local_content_color() {
 }
 
 #[test]
+fn collapsed_hint_returns_in_the_clear_or_last_backspace_pass() {
+    for animate in [false, true] {
+        for (click_clear, custom) in [(true, false), (false, false), (false, true)] {
+            let ctx = Context::default();
+            ctx.style_mut(|s| s.animation_time = if animate { 0.2 } else { 0. });
+            let mut query = String::from("x");
+            let mut draw = |time, events| {
+                frame(&ctx, time, events, |ui| {
+                    let bar = SearchBar::new(&mut query)
+                        .expanded(false)
+                        .width(260.)
+                        .hint("Find");
+                    if custom {
+                        bar.trailing_icon(Symbol::Close).show(ui)
+                    } else {
+                        bar.show(ui)
+                    }
+                })
+            };
+            let (initial, out) = draw(0., vec![]);
+            assert_eq!(ink(&out, "Find"), None);
+            let target = initial.clear.map(|r| r.rect.center());
+            let events = if click_clear {
+                click(target.unwrap())
+            } else {
+                initial.response.request_focus();
+                key(Key::Backspace)
+            };
+            let (empty, out) = draw(0.1, events);
+            assert!(empty.response.changed());
+            assert_eq!(empty.response.has_focus(), !click_clear);
+            assert_eq!(out.platform_output.ime.is_some(), !click_clear);
+            assert!(ink(&out, "Find").is_some());
+            assert_eq!(ink(&out, "x"), None);
+            if let Some(pos) = target {
+                let painted = out.shapes.iter().any(|s| {
+                    matches!(&s.shape,
+                    Shape::Mesh(m) if m.calc_bounds().contains(pos))
+                });
+                assert_eq!(painted, animate);
+            }
+            if click_clear {
+                assert!(
+                    out.platform_output
+                        .events
+                        .iter()
+                        .any(|event| matches!(event,
+                    egui::output::OutputEvent::Clicked(info) if info.enabled
+                        && info.label.as_deref() == Some("Search Cleanup")))
+                );
+            }
+            let (idle, out) = draw(0.2, vec![]);
+            assert!(idle.clear.is_none() && ink(&out, "Find").is_some());
+            assert!(query.is_empty());
+        }
+    }
+}
+
+#[test]
 fn wrapped_disabled_hint_has_one_measured_galley_and_no_focus() {
     let ctx = Context::default();
     let mut query = String::new();

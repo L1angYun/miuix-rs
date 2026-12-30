@@ -238,6 +238,38 @@ fn preedit_and_candidate_enter_preserve_the_external_selection_until_commit() {
 }
 
 #[test]
+fn numeric_hint_identifies_an_untitled_row_without_affecting_scalar_offsets() {
+    for (title, expected) in [("", "١٢٣"), ("前缀", "前缀")] {
+        let ctx = Context::default();
+        let mut value = String::new();
+        let mut state = TextEditState::default();
+        let mut draw = |events| {
+            let ([row], out) = frame(&ctx, events, |ui| {
+                [ui.add(
+                    TextFieldPreference::new(title, &mut value)
+                        .state(&mut state)
+                        .keyboard_type(PreferenceKeyboardType::Number)
+                        .placeholder("١٢٣"),
+                )]
+            });
+            (row, out, state.cursor.char_range())
+        };
+        draw(vec![]).0.request_focus();
+        let (row, out, range) = draw(vec![Event::Paste("٣𝟠".into())]);
+        assert!(row.changed());
+        assert_eq!(range.unwrap().single().unwrap().index, 2);
+        assert!(out.platform_output.events.iter().any(|event| {
+            let info = event.widget_info();
+            info.hint_text.as_deref() == Some(expected)
+                && info.current_text_value.as_deref() == Some("٣𝟠")
+        }));
+        let (_, _, range) = draw(key(Key::ArrowLeft, Modifiers::SHIFT));
+        assert_eq!(range.unwrap().as_sorted_char_range(), 1..2);
+        assert_eq!(value, "٣𝟠");
+    }
+}
+
+#[test]
 fn rejected_paste_keeps_the_selection_and_an_accepted_edit_is_transformed_once() {
     let ctx = Context::default();
     let mut value = "24".to_owned();

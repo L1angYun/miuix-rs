@@ -36,10 +36,15 @@ pub(super) fn target(output: &FullOutput, label: &str, occurrence: usize) -> Opt
 pub(crate) fn capture(folder: &Path) -> Result<()> {
     std::fs::create_dir_all(folder)?;
     let mut gpu = pollster::block_on(Gpu::new(None))?;
-    replay(|file, size, ctx, output| gpu.snapshot(&folder.join(file), size, ctx, output))
+    let generation = gpu.generation.clone();
+    replay(
+        |ctx| generation.install(ctx),
+        |file, size, ctx, output| gpu.snapshot(&folder.join(file), size, ctx, output),
+    )
 }
 
 fn replay(
+    setup: impl Fn(&egui::Context),
     mut save: impl FnMut(String, [u32; 2], &egui::Context, FullOutput) -> Result<()>,
 ) -> Result<()> {
     for (theme, dark) in [("light", false), ("dark", true)] {
@@ -51,6 +56,7 @@ fn replay(
             ("aosp", "Push another Navigation page", 0),
         ] {
             let ctx = egui::Context::default();
+            setup(&ctx);
             let mut gallery = Gallery::new(&ctx, dark);
             let mut demo = Demo::new(0, dark, false);
             if name == "aosp" {
@@ -128,5 +134,5 @@ fn replay(
 
 #[test]
 fn desktop_navigation_samples_hit_the_visible_controls_and_return() -> Result<()> {
-    replay(|_, _, _, _| Ok(()))
+    replay(|_| {}, |_, _, _, _| Ok(()))
 }

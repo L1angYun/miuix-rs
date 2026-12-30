@@ -82,6 +82,45 @@ fn mark() -> Vec<Event> {
 }
 
 #[test]
+fn select_all_and_copy_before_a_first_preedit_use_the_original_text() {
+    for glass in [false, true] {
+        let ctx = Context::default();
+        let id = Id::new("mixed");
+        let original = "Aאב😀";
+        let mut text = original.to_owned();
+        let mut run = |events| frame(&ctx, events, |ui| field(ui, id, &mut text, glass));
+        run(vec![]).0.request_focus();
+        let mut events = key(Key::A, Modifiers::COMMAND);
+        events.push(Event::Copy);
+        events.extend(mark());
+        let (response, output) = run(events);
+        assert!(response.has_focus() && !response.changed());
+        assert!(
+            output
+                .platform_output
+                .commands
+                .iter()
+                .any(|cmd| matches!(cmd, OutputCommand::CopyText(value) if value == original))
+        );
+        let (response, marked) = run(vec![Event::Copy]);
+        assert!(!response.changed() && painted(&marked, "ni").is_some());
+        assert!(
+            !marked
+                .platform_output
+                .commands
+                .iter()
+                .any(|cmd| matches!(cmd, OutputCommand::CopyText(_)))
+        );
+        assert!(
+            run(vec![Event::Ime(ImeEvent::Commit("你".into()))])
+                .0
+                .changed()
+        );
+        assert_eq!(text, "你");
+    }
+}
+
+#[test]
 fn switching_on_change_consumes_the_commit_and_its_correction_keys_exactly_once() {
     for glass in [false, true] {
         let ctx = Context::default();
@@ -164,6 +203,40 @@ fn a_remounted_editor_does_not_restore_the_previous_sessions_mark() {
                 .has_focus()
         );
         assert_eq!(value, "A");
+    }
+}
+
+#[test]
+fn a_deferred_candidate_does_not_follow_a_menu_replacement_on_immediate_refocus() {
+    for glass in [false, true] {
+        let ctx = Context::default();
+        let id = Id::new("editing");
+        let mut value = "A".to_owned();
+        frame(&ctx, vec![], |ui| field(ui, id, &mut value, glass))
+            .0
+            .request_focus();
+        let events = vec![
+            Event::Ime(ImeEvent::Commit("你".into())),
+            Event::Ime(ImeEvent::Preedit("hao".into())),
+        ];
+        frame(&ctx, events, |ui| {
+            let editor = field(ui, id, &mut value, glass);
+            if editor.changed() {
+                assert_eq!(value, "A你");
+                ui.button("Replace").request_focus();
+                value = "B字".to_owned();
+                editor.request_focus();
+            }
+            editor
+        });
+        let (reopened, output) = frame(&ctx, vec![], |ui| field(ui, id, &mut value, glass));
+        assert!(reopened.has_focus() && !reopened.changed());
+        assert!(painted(&output, "B字").is_some());
+        assert!(painted(&output, "B字hao").is_none());
+        frame(&ctx, vec![Event::Text("!".into())], |ui| {
+            field(ui, id, &mut value, glass)
+        });
+        assert_eq!(value, "B字!");
     }
 }
 

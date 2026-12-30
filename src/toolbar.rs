@@ -39,6 +39,13 @@ pub(crate) fn shadow(rect: Rect, radius: f32, blur: f32, alpha: u8) -> Shape {
     .into()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SurfaceKind {
+    Plain,
+    Card,
+    Toolbar,
+}
+
 /// A content-sized surface. The default is rectangular, with no border or shadow.
 /// A clickable surface reports activation in the returned `response`.
 #[derive(Clone, Copy, Debug)]
@@ -53,7 +60,7 @@ pub struct Surface {
     padding: Margin,
     clickable: bool,
     indication: bool,
-    feedback: PressFeedbackType,
+    feedback: crate::PressFeedback,
     held: bool,
     enabled: bool,
 }
@@ -76,7 +83,7 @@ impl Surface {
             padding: Margin::ZERO,
             clickable: false,
             indication: true,
-            feedback: PressFeedbackType::None,
+            feedback: crate::PressFeedback::new(PressFeedbackType::None),
             held: false,
             enabled: true,
         }
@@ -136,7 +143,12 @@ impl Surface {
 
     /// Enable press tracking and transform the entire surface, including its
     /// shadow, border and child widgets. Use `clickable(true)` to also show tint.
-    pub fn press_feedback(mut self, feedback: PressFeedbackType) -> Self {
+    pub fn press_feedback(self, feedback: PressFeedbackType) -> Self {
+        self.press_feedback_with(crate::PressFeedback::new(feedback))
+    }
+
+    /// Set a custom scale or tilt and spring. Click behavior follows [Self::press_feedback].
+    pub fn press_feedback_with(mut self, feedback: crate::PressFeedback) -> Self {
         self.feedback = feedback;
         self
     }
@@ -153,20 +165,31 @@ impl Surface {
     }
 
     pub fn show<R>(self, ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> InnerResponse<R> {
-        self.paint(ui, false, content)
+        self.paint(ui, SurfaceKind::Plain, content)
+    }
+
+    pub(crate) fn show_card<R>(
+        self,
+        ui: &mut Ui,
+        content: impl FnOnce(&mut Ui) -> R,
+    ) -> InnerResponse<R> {
+        self.paint(ui, SurfaceKind::Card, content)
     }
 
     fn paint<R>(
         self,
         ui: &mut Ui,
-        toolbar: bool,
+        kind: SurfaceKind,
         content: impl FnOnce(&mut Ui) -> R,
     ) -> InnerResponse<R> {
         let p = Palette::of(ui);
-        let interactive = self.clickable || self.feedback != PressFeedbackType::None;
+        // Card resolves short and long actions itself. Its external hold
+        // may animate the surface without making it a keyboard target.
+        let interactive = self.clickable
+            || (kind != SurfaceKind::Card && self.feedback.kind != PressFeedbackType::None);
         let sense = if interactive {
             Sense::click()
-        } else if toolbar {
+        } else if kind == SurfaceKind::Toolbar {
             // Consume taps on the background without adding an empty tab stop.
             Sense::CLICK
         } else {
@@ -192,6 +215,9 @@ impl Surface {
                 .show(ui, content)
                 .inner
         });
+        if kind == SurfaceKind::Card {
+            crate::controls::cancel_press(ui, &mut out.response);
+        }
         let rect = out.response.rect;
         let corners = self.corners.unwrap_or_else(|| Squircle::of(ui));
         let path = corners.points(rect, self.radius);
@@ -326,7 +352,7 @@ impl FloatingToolbar {
             .inner_margin(margin(self.outside))
             .show(ui, |ui| {
                 let body = |ui: &mut Ui| {
-                    self.surface.paint(ui, true, |ui| {
+                    self.surface.paint(ui, SurfaceKind::Toolbar, |ui| {
                         ui.spacing_mut().item_spacing = Vec2::splat(self.spacing);
                         if self.vertical {
                             ui.vertical(content).inner

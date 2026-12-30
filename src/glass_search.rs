@@ -275,6 +275,10 @@ impl Transition {
         self.ime = None;
         self.escape = SearchEscape::default();
     }
+
+    fn defer_start(&mut self) {
+        self.awaiting_frame = self.start.take().is_some();
+    }
 }
 
 /// Result from a visible search overlay, including its exit animation.
@@ -586,15 +590,15 @@ impl<'a> GlassSearchOverlay<'a> {
         let field_x = if self.rtl { right - width } else { left };
         let height = dp(Self::BAR_HEIGHT);
         let field = Rect::from_min_size(pos2(field_x, top), vec2(width, height));
-        let x = height * 0.5 - 66. * (1. - progress);
+        // size(BarHeight) respects the padded Box's maxWidth. CenterEnd
+        // places that measured child before graphicsLayer scales it.
+        let action = vec2(height.min(right - left), height);
+        let x = action.x * 0.5 - 66. * (1. - progress);
         let center = pos2(
             if self.rtl { left + x } else { right - x },
             field.center().y,
         );
-        (
-            field,
-            Rect::from_center_size(center, Vec2::splat(height * progress)),
-        )
+        (field, Rect::from_center_size(center, action * progress))
     }
 
     fn header(&self, ui: &Ui, screen: Rect, alpha: f32, color: Color32) {
@@ -662,18 +666,24 @@ impl<'a> GlassSearchOverlay<'a> {
         let pad = dp(16.).min(rect.width() * 0.5);
         let gap = dp(8.);
         let inside = rect.width() - 2. * pad;
-        let lens = dp(28.).min(inside);
-        let button = dp(24.).min((inside - lens - gap).max(0.));
-        let icon = |side: f32, right: bool| {
+        // Row constrains each fixed child's width independently of its
+        // height. The icon painter fits the image inside that slot.
+        let lens = vec2(dp(28.).min(inside), dp(28.));
+        let button = vec2(dp(24.).min((inside - lens.x - gap).max(0.)), dp(24.));
+        let icon = |size: Vec2, right: bool| {
             let x = if right {
-                rect.right() - pad - side * 0.5
+                rect.right() - pad - size.x
             } else {
-                rect.left() + pad + side * 0.5
+                rect.left() + pad
             };
-            Rect::from_center_size(pos2(x, rect.center().y), Vec2::splat(side))
+            // Row centers a measured child on the physical layout grid.
+            // The header's animated translation remains fractional.
+            let spare = ((rect.height() - size.y) * density).round();
+            let top = rect.top() + (spare * 0.5).round() / density;
+            Rect::from_min_size(pos2(x, top), size)
         };
-        let start = pad + (lens + gap).min(inside);
-        let end = pad + if clear { button + gap } else { 0. };
+        let start = pad + (lens.x + gap).min(inside);
+        let end = pad + if clear { button.x + gap } else { 0. };
         let width = (rect.width() - start - end).max(0.);
         let x = if self.rtl {
             rect.right() - start - width
@@ -697,7 +707,8 @@ impl<'a> GlassSearchOverlay<'a> {
         let hint = p.on_surface_container_high;
         let was_empty = query.is_empty();
         let reserve_clear = !was_empty || (active && may_insert(ui));
-        let (lens, text, target) = self.editor_parts(rect, reserve_clear, ui.pixels_per_point());
+        let density = ui.pixels_per_point();
+        let (lens, text, target) = self.editor_parts(rect, reserve_clear, density);
         let pad = ui.interact(
             rect,
             id.with("pad"),
@@ -803,13 +814,12 @@ impl<'a> GlassSearchOverlay<'a> {
             state.ime_hidden = false;
         }
         let clear = (!query.is_empty() && target.is_positive()).then(|| {
-            let clear = SearchClearButton::new().show_at(
-                ui,
-                self.id.with("clear"),
-                target,
-                target.center(),
-                1.,
-            );
+            // SearchClearButton centers the 20 dp child, then draws from
+            // its top left with a scale based on the smaller dimension.
+            let height = (20. * density).round() / density;
+            let center = target.center() - vec2(0., (height - target.width()).max(0.) * 0.5);
+            let clear =
+                SearchClearButton::new().show_at(ui, self.id.with("clear"), target, center, 1.);
             if active && clear.clicked() {
                 field.output_event(egui::output::OutputEvent::ValueChanged(
                     WidgetInfo::text_edit(field.enabled(), query.as_str(), "", self.label),
@@ -886,9 +896,8 @@ impl<'a> GlassSearchOverlay<'a> {
         let edit_id = self.id.with("query");
         if previous.is_none() || state.expanded != *expanded {
             state.switch(*expanded, now, animate);
-            if self.defer_entry && *expanded && state.start.is_some() {
-                state.awaiting_frame = true;
-                state.start = None;
+            if self.defer_entry && *expanded {
+                state.defer_start();
             }
             query.clear();
             reset_query(ctx, edit_id);
@@ -1023,6 +1032,14 @@ impl<'a> GlassSearchOverlay<'a> {
                 // The translated target is live during the 100 ms alpha
                 // delay. Only build its material and icon once visible.
                 let cancel = button(&mut action, cancel_rect, self.id.with("cancel"), "Cancel");
+                // Compose Desktop blurs the query on a Cancel press, even if
+                // the pointer subsequently leaves the button. Only a completed
+                // click dismisses the overlay and clears the query.
+                if active && cancel.is_pointer_button_down_on() && field.has_focus() {
+                    field.surrender_focus();
+                    header.output_mut(|o| o.ime = None);
+                    header.ctx().request_repaint();
+                }
                 if paint_cancel {
                     self.paint_cancel(&mut action, &cancel, sample, glass, &p);
                 }
@@ -1035,15 +1052,17 @@ impl<'a> GlassSearchOverlay<'a> {
                     progress: sample.progress,
                 }
             });
-        if *expanded
-            && (escape
-                || back
-                || modal.response.should_close()
-                || (active && modal.inner.cancel.clicked()))
-        {
+        let cancelled = active && modal.inner.cancel.clicked();
+        if *expanded && (escape || back || modal.response.should_close() || cancelled) {
             *expanded = false;
             query.clear();
             state.switch(false, now, animate);
+            // The Cancel action changes the hoisted state after the page and
+            // overlay have sampled this frame. Compose starts both animations
+            // at the next frame clock tick. Drop any remaining focus here.
+            if cancelled {
+                state.defer_start();
+            }
             self.release_focus(ctx);
             reset_query(ctx, edit_id);
             ctx.request_repaint();
@@ -1080,7 +1099,9 @@ impl<'a> GlassSearchOverlay<'a> {
         // Compose scales the 28 dp Icon's layer. Keep one fitted raster for
         // the entire transition instead of uploading a new size every frame.
         let first = (sample.progress < 1.).then(|| egui::layers::ShapeIdx(hint::next(ui)));
-        let icon = Rect::from_center_size(rect.center(), Vec2::splat(28.));
+        let density = ui.pixels_per_point();
+        let measured = (rect.size() * (density / sample.progress)).round() / density;
+        let icon = Rect::from_center_size(rect.center(), measured.min(Vec2::splat(28.)));
         self.close_icon.paint_in_box(
             ui.painter(),
             icon,
@@ -1092,11 +1113,13 @@ impl<'a> GlassSearchOverlay<'a> {
             crate::press_feedback::sink(ui, first, rect.center(), sample.progress);
         }
         if cancel.is_pointer_button_down_on() || cancel.has_focus() {
-            ui.painter().circle_filled(
-                rect.center(),
-                rect.width() * 0.5,
-                colors.on_surface.gamma_multiply(0.08),
-            );
+            let fill = colors.on_surface.gamma_multiply(0.08);
+            let radius = rect.width() * 0.5;
+            if measured.x < measured.y {
+                crate::geometry::fill_squircle(ui.painter(), rect, radius, fill);
+            } else {
+                ui.painter().circle_filled(rect.center(), radius, fill);
+            }
         }
         if let (Some(slot), Some(filter)) = (slot, filter) {
             filter(

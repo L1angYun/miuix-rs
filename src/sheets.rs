@@ -9,7 +9,7 @@
 use crate::{
     Colors, TextStyles,
     dialog::host::{Host, OverlayArea},
-    geometry::{fill_squircle, squircle_shape},
+    geometry::{DEFAULT_EXTENSION, fill_squircle, squircle_points_with_corners},
     nav::GestureVelocity,
 };
 use egui::emath::GuiRounding as _;
@@ -21,9 +21,11 @@ use std::hash::Hash;
 
 mod header;
 mod motion;
+mod overlay;
 use header::HeaderMotion;
 pub(crate) use header::{header_material, material_info};
 use motion::{Exit, Spring};
+pub use overlay::BottomSheetLayerScope;
 
 /// The standard sheet travels the viewport height. The launcher variant
 /// travels just its own measured height and has a firmer rebound.
@@ -39,7 +41,7 @@ pub enum SheetMotion {
 pub struct BottomSheetResponse<R> {
     /// The body result while the sheet is on screen, including during its exit.
     pub inner: Option<R>,
-    /// The surface bounds before clipping to the viewport.
+    /// Header and body bounds before viewport clipping, excluding any overscroll fill.
     pub rect: Option<Rect>,
     /// A drag requests dismissal when the panel clears the viewport. Clicks,
     /// Escape and `ui.close()` change the caller's flag immediately.
@@ -54,11 +56,11 @@ pub struct BottomSheetResponse<R> {
 pub struct BottomSheetSurfaceScope {
     /// Bounds of this part in screen coordinates, before viewport clipping.
     pub rect: Rect,
-    /// Top-corner radius in points. The bottom corners are square.
+    /// Top radius in points, fitted in split mode. Bottom corners are square.
     pub corner_radius: f32,
     /// Actual window tint, transparent when dimming is disabled.
     pub scrim_color: Color32,
-    /// The extra strip exposed below an upward pull. Its radius is zero.
+    /// True only for the extra strip in [BottomSheet::surface_with_overscroll].
     pub is_overscroll: bool,
 }
 
@@ -67,8 +69,8 @@ type Action<'a> = Box<dyn FnOnce(&mut Ui) + 'a>;
 /// Custom sheets share the overlay host, measured size and gesture state.
 pub(crate) struct SheetPaint {
     pub slot: egui::layers::ShapeIdx,
+    /// One continuous surface including any upward stretch.
     pub rect: Rect,
-    pub bottom: f32,
     pub radius: f32,
     pub scrim: Color32,
 }
@@ -76,8 +78,6 @@ pub(crate) struct SheetPaint {
 pub(crate) trait SheetDecoration {
     fn panel(&self, ui: &mut Ui, surface: SheetPaint);
     fn header_backdrop(&self) -> Option<egui::TextureId>;
-    fn overlay_header(&self) -> bool;
-    fn header_scrolled(&self, ui: &Ui, scroll_y: f32) -> bool;
     fn header(
         &self,
         ui: &Ui,
@@ -139,7 +139,7 @@ pub struct BottomSheet<'a> {
     end: Option<Action<'a>>,
     below: Option<Action<'a>>,
     background: Option<Color32>,
-    surface: Option<Box<dyn FnMut(BottomSheetSurfaceScope) -> Shape + 'a>>,
+    surface: Option<CustomSurface<'a>>,
     handle: Option<Color32>,
     dim: Option<Color32>,
     dim_enabled: bool,
@@ -153,6 +153,9 @@ pub struct BottomSheet<'a> {
     back: f32,
     insets: Vec2,
     ime_padding: bool,
+    overlay_header: bool,
+    scroll_offset: Option<f32>,
+    layers: Option<Box<overlay::Layers<'a>>>,
 }
 
 /// Name used for the in-viewport surface in the Compose API.
@@ -188,6 +191,9 @@ impl<'a> BottomSheet<'a> {
             back: 0.,
             insets: Vec2::ZERO,
             ime_padding: true,
+            overlay_header: false,
+            scroll_offset: None,
+            layers: None,
         }
     }
 
@@ -214,8 +220,8 @@ impl<'a> BottomSheet<'a> {
     /// Supply the client frame of a [Self::window] presentation. This
     /// overrides an inherited [crate::WindowComponentFrame]. Explicit
     /// [Self::window_bounds] may further restrict the visible area.
-    /// Rounded clipping applies to the scrim and same-layer egui meshes.
-    /// Custom GPU callbacks remain responsible for their own curved edges.
+    /// Rounded corners clip the scrim, same-layer meshes, sheet drags and wheel input.
+    /// Custom GPU callbacks and child hit tests still own their curved edges.
     pub fn window_frame(mut self, frame: crate::WindowComponentFrame) -> Self {
         self.window_frame = Some(frame);
         self
@@ -325,11 +331,29 @@ impl<'a> BottomSheet<'a> {
     }
 
     /// Replace the background with a shape behind the header and body.
-    /// Return a shape in screen coordinates. An upward pull can request a
-    /// second shape for the exposed strip. Omit edge strokes on that strip.
-    /// Each shape is clipped to its own `scope.rect`.
+    /// Like Compose, paint one continuous rectangle per visible pass, even
+    /// during an upward pull. The shape is clipped to `scope.rect` in screen
+    /// coordinates. For a separate strip, see [Self::surface_with_overscroll].
     pub fn surface(mut self, paint: impl FnMut(BottomSheetSurfaceScope) -> Shape + 'a) -> Self {
-        self.surface = Some(Box::new(paint));
+        self.surface = Some(CustomSurface {
+            paint: Box::new(paint),
+            split_overscroll: false,
+        });
+        self
+    }
+
+    /// Like [Self::surface], but keep the body at its natural height and
+    /// paint the exposed strip separately during an upward pull. Each shape
+    /// is clipped to its own rectangle. Skip edge strokes on the strip,
+    /// where `is_overscroll` is true and `corner_radius` is zero.
+    pub fn surface_with_overscroll(
+        mut self,
+        paint: impl FnMut(BottomSheetSurfaceScope) -> Shape + 'a,
+    ) -> Self {
+        self.surface = Some(CustomSurface {
+            paint: Box::new(paint),
+            split_overscroll: true,
+        });
         self
     }
 
@@ -513,8 +537,17 @@ impl<'a> BottomSheet<'a> {
             viewport
         };
         state.resize_entry(travel);
+        // WindowComponentHost clips input and paint to the same contour.
+        // Additional rectangular bounds must not move its corner centers.
+        let path = client_frame
+            .filter(|f| f.top_corner_radius > 0. || f.bottom_corner_radius > 0.)
+            .map(|f| f.outline(window));
+        let mask = path
+            .as_deref()
+            .map(crate::material::clip::PreparedClip::new);
         let handle_id = self.id.with("handle");
         let body_id = self.id.with("body");
+        let mut corner_tap = false;
         let frame = ctx.cumulative_frame_nr();
         if state.frame != frame {
             state.frame = frame;
@@ -522,6 +555,11 @@ impl<'a> BottomSheet<'a> {
             let blocked = ctx.memory(|m| m.top_modal_layer().is_some_and(|top| top != layer))
                 || Popup::is_any_open(ctx)
                 || (state.drag.is_some() && self.host.sheet_covered(ctx, layer));
+            if let Some(clip) = mask.as_ref().filter(|_| *open && !blocked) {
+                corner_tap = state.frame_input(ctx, handle_id, body_id, clip);
+            } else {
+                state.corner_press = false;
+            }
             if blocked && let Some(drag) = state.drag.take() {
                 if drag.body {
                     state.body_offset = Some(state.scroll_y);
@@ -548,6 +586,7 @@ impl<'a> BottomSheet<'a> {
                 state.begin(Phase::BackCancel);
             } else if *open
                 && !blocked
+                && !state.corner_press
                 && state.gesture(ctx, handle_id, body_id, self.dismissible, self.nested)
             {
                 state.begin(Phase::Fling);
@@ -595,14 +634,6 @@ impl<'a> BottomSheet<'a> {
         let mut header_resized = false;
         // Only a framed viewport modal keeps a wider input barrier than
         // its visible scrim. Local overlays anchor and hit-test in the pane.
-        // Only a rounded native frame needs a convex clip. Form the contour
-        // before applying any additional rectangular bounds from the caller.
-        let path = client_frame
-            .filter(|f| f.top_corner_radius > 0. || f.bottom_corner_radius > 0.)
-            .map(|f| f.outline(window));
-        let mask = path
-            .as_deref()
-            .map(crate::material::clip::PreparedClip::new);
         let framed = pane.is_none() && (screen != window || mask.is_some());
         let backdrop = if framed { Color32::TRANSPARENT } else { dim };
         // A nested pane may unregister on Back during the content callback.
@@ -656,12 +687,17 @@ impl<'a> BottomSheet<'a> {
                     ui.disable();
                 }
                 let p = Colors::of(ui);
-                let overlay = decoration.filter(|d| d.overlay_header());
+                let overlay = self.overlay_header;
                 ui.set_width(width);
                 ui.set_max_height(max_h);
                 let shape = ui.is_visible().then(|| ui.painter().add(Shape::Noop));
-                let tail_slot = (shape.is_some() && self.surface.is_some() && offset < 0.)
+                let split = self.surface.as_ref().is_some_and(|s| s.split_overscroll);
+                let tail_slot = (shape.is_some() && split && offset < 0.)
                     .then(|| ui.painter().add(Shape::Noop));
+                let mut layers = self.layers.take().filter(|_| overlay && shape.is_some());
+                if let Some(layers) = &mut layers {
+                    layers.after_background(ui);
+                }
                 let x = self.inside.x.min((width - 1.) * 0.5);
                 let bottom = self.inside.y.min((max_h - 24.).max(0.));
                 let bounds = ui.available_rect_before_wrap().shrink2(vec2(x, 0.));
@@ -687,7 +723,7 @@ impl<'a> BottomSheet<'a> {
                         builder
                     }
                 };
-                if overlay.is_none() {
+                if !overlay {
                     if decoration.is_some() && has_slots {
                         // Scope the resting material to all three header slots.
                         // The body must remain a sibling with its normal ink.
@@ -697,17 +733,16 @@ impl<'a> BottomSheet<'a> {
                     } else {
                         self.header(&mut column, handle_id, p, &mut state.header, false);
                     }
-                    if decoration.is_some() {
-                        state.header.reset_overlay();
-                        // Toggling progressive blur can reuse this measurement.
-                        state.header_h = column.min_rect().height().min(max_h);
-                    }
+                    state.header.reset_overlay();
+                    // Switching to an overlay can reuse this measurement.
+                    state.header_h = column.min_rect().height().min(max_h);
                 }
                 let available = column.available_rect_before_wrap();
                 let height = (available.height() - bottom).max(1.);
                 if self.nested && (self.dismissible || state.y > 0.) {
                     // Register first so the body's own controls have priority.
-                    column.interact(available, body_id, Sense::drag());
+                    // Gesture targets without keyboard actions must not take Tab.
+                    column.interact(available, body_id, Sense::DRAG);
                 }
                 let area = ScrollArea::vertical()
                     .scroll_bar_visibility(self.scroll_bar_visibility)
@@ -725,19 +760,24 @@ impl<'a> BottomSheet<'a> {
                     if let Some(id) = state.scroll_drag() {
                         column.interact(available, id, Sense::drag());
                     }
-                    area = area.vertical_scroll_offset(offset).scroll_source(
-                        egui::scroll_area::ScrollSource {
-                            drag: false,
-                            ..egui::scroll_area::ScrollSource::ALL
-                        },
-                    );
+                    area = area.vertical_scroll_offset(offset);
                 }
+                let area = area.scroll_source(egui::scroll_area::ScrollSource {
+                    drag: state.body_offset.is_none(),
+                    mouse_wheel: mask.as_ref().is_none_or(|clip| {
+                        ctx.input(|i| {
+                            i.smooth_scroll_delta == Vec2::ZERO
+                                || i.pointer.hover_pos().is_none_or(|p| clip.contains(p))
+                        })
+                    }),
+                    ..egui::scroll_area::ScrollSource::ALL
+                });
                 let scroll = area.show_viewport(&mut column, |ui, viewport| {
-                    if overlay.is_some() {
+                    if overlay {
                         // The header inset scrolls away with the first item.
                         ui.add_space(state.header_h);
                     }
-                    if let Some(page) = self.body_scroll_id {
+                    let result = if let Some(page) = self.body_scroll_id {
                         let info = egui::UiStackInfo::default()
                             .with_tag_value("miuix.sheet.viewport", viewport);
                         ui.scope_builder(
@@ -747,23 +787,41 @@ impl<'a> BottomSheet<'a> {
                         .inner
                     } else {
                         content(ui)
-                    }
+                    };
+                    let covered_top = if overlay { state.header_h } else { 0. };
+                    crate::dialog::reveal_new_focus(ui, covered_top);
+                    result
                 });
                 state.scroll_y = scroll.state.offset.y;
                 state.scroll_area = Some(scroll.id);
                 let overflow = (scroll.content_size.y - scroll.inner_rect.height()).max(0.);
                 let mut full_height = column.min_rect().height() + bottom + overflow;
-                if let Some(overlay) = overlay {
+                let scroll_offset = self.scroll_offset.unwrap_or(state.scroll_y);
+                if overlay {
                     // Paint over the body and shield it from clicks through the header.
                     // Keep callbacks and meshes with different textures out of
                     // the same Shape::Vec for egui's parallel tessellator.
-                    let scrolled = overlay.header_scrolled(ui, state.scroll_y);
-                    let (mask, alpha) = state.header.overlay(ui, scrolled);
+                    if let Some(layers) = &mut layers {
+                        layers.before_header(ui);
+                    }
+                    let (mask, alpha) = if decoration.is_some() {
+                        state
+                            .header
+                            .overlay(ui, scroll_offset * ui.pixels_per_point() > 0.5)
+                    } else {
+                        (0., 0.)
+                    };
                     let slots = (mask > 0.001 && ui.is_visible())
                         .then(|| std::array::from_fn(|_| ui.painter().add(Shape::Noop)));
                     let mut header =
-                        column.new_child(header_builder(alpha).sense(Sense::click_and_drag()));
-                    self.header(&mut header, handle_id, p, &mut state.header, true);
+                        column.new_child(header_builder(alpha).sense(Sense::CLICK | Sense::DRAG));
+                    self.header(
+                        &mut header,
+                        handle_id,
+                        p,
+                        &mut state.header,
+                        decoration.is_some(),
+                    );
                     let measured = header.min_rect().height().min(max_h);
                     if (measured - state.header_h).abs() > 0.1 {
                         // The body just used the old inset. Include the actual
@@ -774,9 +832,9 @@ impl<'a> BottomSheet<'a> {
                     }
                     full_height = full_height.max(measured);
                     ui.set_height(full_height.min(max_h));
-                    let band = Rect::from_min_size(ui.min_rect().min, vec2(width, measured));
-                    if let Some(slots) = slots {
-                        overlay.header(ui, band, self.radius, mask, slots);
+                    if let (Some(panel), Some(slots)) = (decoration, slots) {
+                        let band = Rect::from_min_size(ui.min_rect().min, vec2(width, measured));
+                        panel.header(ui, band, self.radius, mask, slots);
                     }
                 }
                 state.content_height = full_height.max(1.);
@@ -786,7 +844,6 @@ impl<'a> BottomSheet<'a> {
                     return scroll.inner;
                 };
                 let mut surface = ui.min_rect();
-                let radius = self.radius.min(width * 0.5).min(h);
                 let bottom = screen.bottom() - keyboard;
                 let tail = (offset < 0. && surface.bottom() < bottom).then(|| {
                     // Compose adds the overscroll extension to the sheet's
@@ -794,6 +851,11 @@ impl<'a> BottomSheet<'a> {
                     // the scrim or inflate the cached natural measurement.
                     let tail = Rect::from_x_y_ranges(surface.x_range(), surface.bottom()..=bottom);
                     ui.interact(tail, self.id.with("overscroll"), Sense::click_and_drag());
+                    // Both Compose layouts use the extended size for the
+                    // background and foreground. Keep the body at its own height.
+                    if !split {
+                        surface.max.y = bottom;
+                    }
                     tail
                 });
                 if let Some(decoration) = decoration {
@@ -802,18 +864,22 @@ impl<'a> BottomSheet<'a> {
                         SheetPaint {
                             slot: shape,
                             rect: surface,
-                            bottom,
-                            radius,
+                            radius: self.radius,
                             scrim: dim,
                         },
                     );
-                } else if let Some(paint) = &mut self.surface {
+                } else if let Some(custom) = &mut self.surface {
+                    let paint = &mut custom.paint;
                     if ui.is_rect_visible(surface) {
                         ui.painter_at(surface).set(
                             shape,
                             paint(BottomSheetSurfaceScope {
                                 rect: surface,
-                                corner_radius: radius,
+                                corner_radius: if split {
+                                    self.radius.min(width * 0.5).min(h)
+                                } else {
+                                    self.radius
+                                },
                                 scrim_color: dim,
                                 is_overscroll: false,
                             }),
@@ -832,11 +898,27 @@ impl<'a> BottomSheet<'a> {
                             }),
                         );
                     }
-                } else if surface.top() < ui.clip_rect().bottom() {
-                    // Extend the bottom corners past the viewport, including overscroll.
-                    surface.max.y = bottom.max(surface.bottom()) + radius * 2.;
+                } else if ui.is_rect_visible(surface) {
                     let bg = self.background.unwrap_or_else(|| sheet_background(p));
-                    ui.painter().set(shape, squircle_shape(surface, radius, bg));
+                    let path = squircle_points_with_corners(
+                        surface,
+                        [self.radius, self.radius, 0., 0.],
+                        DEFAULT_EXTENSION,
+                    );
+                    if path.len() >= 3 {
+                        ui.painter()
+                            .set(shape, Shape::convex_polygon(path, bg, egui::Stroke::NONE));
+                    }
+                }
+                if let Some(layers) = layers {
+                    let body = ui.min_rect();
+                    let panel = BottomSheetSurfaceScope {
+                        rect: tail.map_or(body, |strip| body.union(strip)),
+                        corner_radius: self.radius,
+                        scrim_color: dim,
+                        is_overscroll: false,
+                    };
+                    layers.paint(ui, panel, body, state.header_h, scroll_offset);
                 }
                 if let Some(mask) = &mask {
                     mask.children(ui, shape, screen);
@@ -880,7 +962,7 @@ impl<'a> BottomSheet<'a> {
                 });
         // A sibling pane may own Back. A nested overlay covering this
         // pointer, however, invalidates a press on the parent scrim.
-        let dismiss_tap = outside
+        let dismiss_tap = (outside || corner_tap)
             && !covered_click
             && unobstructed
             && (top || (pane.is_some() && !self.host.sheet_covered(ctx, layer)));
@@ -1010,7 +1092,7 @@ impl<'a> BottomSheet<'a> {
         };
         let (_, strip) = ui.allocate_space(vec2(ui.available_width(), dp(24.)));
         let handle = ui
-            .interact(strip, id, Sense::drag())
+            .interact(strip, id, Sense::DRAG)
             .on_hover_cursor(CursorIcon::PointingHand);
         let held = handle.is_pointer_button_down_on();
         let t = motion.press(ui, held);
@@ -1120,6 +1202,11 @@ impl<'a> BottomSheet<'a> {
     }
 }
 
+struct CustomSurface<'a> {
+    paint: Box<dyn FnMut(BottomSheetSurfaceScope) -> Shape + 'a>,
+    split_overscroll: bool,
+}
+
 fn restore_focus(ctx: &Context, layer: LayerId, target: Id) {
     if ctx.memory(|m| m.top_modal_layer()) != Some(layer) || Popup::is_any_open(ctx) {
         return;
@@ -1200,6 +1287,7 @@ struct State {
     body_offset: Option<f32>,
     scroll_area: Option<Id>,
     drag: Option<Drag>,
+    corner_press: bool,
     exit: Exit,
     dim_start: f32,
     dim: f32,
@@ -1234,6 +1322,7 @@ impl State {
             body_offset: None,
             scroll_area: None,
             drag: None,
+            corner_press: false,
             exit: Exit::default(),
             dim_start: 0.,
             dim: 0.,
@@ -1356,6 +1445,42 @@ impl State {
             || (self.phase != Phase::Back
                 && self.drag.is_none_or(|d| d.pending)
                 && (self.y != 0. || self.velocity != 0.))
+    }
+
+    // A drag-only egui target can take the press before the modal backdrop.
+    // Reject only a new grab outside the frame, never a drag leaving it.
+    fn frame_input(
+        &mut self,
+        ctx: &Context,
+        handle: Id,
+        body: Id,
+        clip: &crate::material::clip::PreparedClip,
+    ) -> bool {
+        if let Some(id) = ctx.drag_started_id()
+            && (id == handle || id == body || Some(id) == self.scroll_drag())
+            && ctx.dragged_id() == Some(id)
+            && ctx.input(|i| i.pointer.press_origin().is_some_and(|p| !clip.contains(p)))
+        {
+            ctx.stop_dragging();
+            self.drag = None;
+            if Some(id) == self.scroll_drag() {
+                // stop_dragging emits drag_stopped. Suppress its list fling.
+                self.body_offset = Some(self.scroll_y);
+            }
+            self.corner_press = ctx.input(|i| i.pointer.primary_pressed());
+        }
+        if !self.corner_press {
+            return false;
+        }
+        let tapped = ctx.input(|i| {
+            let p = &i.pointer;
+            let valid = !crate::controls::pointer_cancelled(i) && i.multi_touch().is_none();
+            self.corner_press = valid && p.primary_down() && p.has_pointer();
+            valid
+                && p.button_clicked(egui::PointerButton::Primary)
+                && p.interact_pos().is_some_and(|p| !clip.contains(p))
+        });
+        tapped && ctx.interaction_snapshot(|s| s.clicked.is_none())
     }
 
     fn gesture(&mut self, ctx: &Context, handle: Id, body: Id, allow: bool, nested: bool) -> bool {
@@ -1670,6 +1795,9 @@ mod pane_tests;
 
 #[cfg(test)]
 mod measurement_tests;
+
+#[cfg(test)]
+mod overlay_tests;
 
 #[cfg(test)]
 mod tests {

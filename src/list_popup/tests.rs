@@ -645,6 +645,118 @@ fn reduced_motion_reveals_the_scroll_target_on_the_next_layout() {
 }
 
 #[test]
+fn native_popup_recomputes_the_client_without_insetting_its_barrier() {
+    let ctx = Context::default();
+    ctx.style_mut(|style| style.animation_time = 0.);
+    let mut open = true;
+    for (height, top) in [(600., 40.), (380., 120.), (380., 80.)] {
+        let window = Rect::from_min_size(pos2(10., 20.), vec2(440., height));
+        let frame = crate::WindowComponentFrame {
+            insets: crate::SafeInsets {
+                left: 60.,
+                right: 60.,
+                top,
+                bottom: 40.,
+            },
+            ..Default::default()
+        };
+        let client = frame.bounds(window);
+        let mut panel = Rect::NOTHING;
+        for _ in 0..3 {
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(window),
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        frame.scope(ui, |ui| {
+                            let anchor = ui.interact(
+                                Rect::from_center_size(client.center(), vec2(60., 38.)),
+                                Id::new("native client"),
+                                Sense::click(),
+                            );
+                            let popup = ListPopup::new_in(ui, &anchor);
+                            assert_eq!(popup.content_bounds(), window);
+                            let popup = popup.window(true).open(&mut open).max_height(800.);
+                            assert_eq!(popup.host().bounds, window);
+                            assert_eq!(popup.content_bounds(), client);
+                            panel = popup
+                                .show(|ui| {
+                                    assert_eq!(crate::WindowComponentFrame::of(ui), Some(frame));
+                                    ui.add_space(900.);
+                                })
+                                .unwrap()
+                                .response
+                                .rect;
+                        });
+                    });
+                },
+            );
+        }
+        assert!(client.contains_rect(panel));
+        assert_eq!(panel.height(), client.height() - 16.);
+        assert!(crate::take_window_popup(&ctx));
+    }
+}
+
+#[test]
+fn controlled_window_menu_rejects_a_row_hit_behind_the_rounded_frame() {
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let window = Rect::from_min_size(Pos2::ZERO, vec2(440., 600.));
+    let frame = crate::WindowComponentFrame {
+        top_corner_radius: 140.,
+        ..Default::default()
+    };
+    let render = |events| {
+        let mut dismissed = false;
+        let mut row = None;
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(window),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    frame.scope(ui, |ui| {
+                        let anchor = ui.interact(
+                            Rect::from_center_size(window.center(), vec2(50., 32.)),
+                            Id::new("corner anchor"),
+                            Sense::click(),
+                        );
+                        row = ListPopup::new_in(ui, &anchor)
+                            .window(true)
+                            .visible(true)
+                            .margins(Vec2::ZERO)
+                            .position_provider(&|p| p.bounds.min)
+                            .on_dismiss_request(|| dismissed = true)
+                            .show(|ui| ui.allocate_response(vec2(200., 80.), Sense::click()))
+                            .map(|r| r.inner);
+                    });
+                });
+            },
+        );
+        (dismissed, row.unwrap())
+    };
+    let pos = pos2(6., 6.);
+    for _ in 0..3 {
+        render(vec![]);
+    }
+    assert!(render(vec![]).1.interact_rect.contains(pos));
+    let button = |pressed| Event::PointerButton {
+        pos,
+        pressed,
+        button: PointerButton::Primary,
+        modifiers: Modifiers::NONE,
+    };
+    let (dismissed, row) = render(vec![Event::PointerMoved(pos), button(true), button(false)]);
+    assert!(dismissed);
+    assert!(!row.clicked());
+}
+
+#[test]
 fn sampling_eight_rows_does_not_override_the_host_margin_contract() {
     for (host_height, explicit, window, expected_height, inset) in [
         (180., false, false, 164., 8.),
@@ -709,6 +821,59 @@ fn sampling_eight_rows_does_not_override_the_host_margin_contract() {
             last.top() > panel.bottom(),
             "the tail must remain in the scroll content"
         );
+    }
+}
+
+#[test]
+fn scrolling_the_trigger_past_a_viewport_edge_moves_the_list_and_its_hit_map() {
+    let viewport = Rect::from_min_max(pos2(260., 100.), pos2(480., 200.));
+    let size = vec2(200., 56.);
+    for window in [false, true] {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let frame = |offset| {
+            let mut sampled = None;
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(640., 520.))),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let mut pane = ui.new_child(egui::UiBuilder::new().max_rect(viewport));
+                    let trigger = ScrollArea::vertical()
+                        .vertical_scroll_offset(offset)
+                        .auto_shrink([false, false])
+                        .show(&mut pane, |ui| {
+                            ui.shrink_clip_rect(viewport);
+                            let origin = ui.max_rect().min + vec2(40., 80.);
+                            ui.set_min_height(400.);
+                            ui.interact(
+                                Rect::from_min_size(origin, vec2(80., 60.)),
+                                Id::new("scrolling trigger"),
+                                Sense::click(),
+                            )
+                        })
+                        .inner;
+                    let panel = ListPopup::new(&trigger)
+                        .visible(true)
+                        .window(window)
+                        .align(ListPopupAlign::End)
+                        .measured_size(size)
+                        .show(|ui| ui.allocate_response(size, Sense::click()))
+                        .unwrap();
+                    sampled = Some((trigger, panel.response.rect, panel.inner.interact_rect));
+                });
+            });
+            sampled.unwrap()
+        };
+        frame(0.);
+        for offset in [0., 20., 40., 100., 160.] {
+            let (trigger, panel, row) = frame(offset);
+            assert_eq!(trigger.rect.bottom(), 240. - offset);
+            assert_eq!(trigger.interact_rect, trigger.rect.intersect(viewport));
+            assert_eq!(panel.right_top(), pos2(380., 248. - offset));
+            assert!(row.contains(panel.center()));
+        }
     }
 }
 

@@ -13,7 +13,7 @@ use crate::{
 use egui::{Context, Event, FullOutput, PointerButton, Theme, pos2};
 use std::path::Path;
 mod replay;
-pub(crate) use replay::{replay, replay_controls};
+pub(crate) use replay::{replay, replay_controls, replay_touch};
 
 struct Scene {
     ctx: Context,
@@ -184,6 +184,7 @@ pub(crate) fn capture(folder: &Path, visibility: bool) -> Result<()> {
     for (theme, dark) in [("light", false), ("dark", true)] {
         for kind in ["glass", "original", "docked"] {
             let mut scene = Scene::new(dark, kind)?;
+            gpu.generation.install(&scene.ctx);
             let save = |scene: &mut Scene, stage: &str| {
                 gpu.snapshot(
                     &folder.join(format!("{theme}-{kind}-{stage}.png")),

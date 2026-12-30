@@ -22,6 +22,9 @@ pub(crate) mod clip;
 mod overlay;
 #[cfg(test)]
 mod regression;
+mod shader_cache;
+
+pub use shader_cache::RuntimeShaderCache;
 
 use crate::{
     Colors, EdgeStroke, GlassColorLayer, GlassShadow, GlassShape, Palette, PressFeedbackType,
@@ -31,10 +34,51 @@ use egui::{
     Response, Sense, Shape, Stroke, TextureId, Ui, UiBuilder, Vec2, Widget, WidgetInfo, WidgetType,
 };
 
+/// Composable WGSL for custom material renderers. The fragment declares
+/// no entry points or bindings. Include it once, after any WGSL directives.
+/// The host chooses the bind groups, vertex format and rendering backend.
+///
+/// Coordinates are in layer pixels relative to the component's top left.
+/// Use [crate::GlassSilhouette::shader_uniforms] for the six `vec4f` rows
+/// of `profile`. These are the supported WGSL functions:
+///
+/// * `miuix_glass_sdf(local, profile)` returns signed distance, negative
+///   inside. `miuix_glass_gradient(local, profile)` returns the outward
+///   unit vector or zero where the normal is undefined.
+/// * `miuix_silhouette_sdf(local, size, radii, smoothing)` uses the original
+///   rounded box to supercircle blend. Supply positive size, clockwise radii
+///   from top left in pixels, and a blend factor in 0–1.
+/// * `miuix_edge_curve(depth, power)` and `miuix_edge_slope(depth, power)`
+///   take normalized depth and positive power.
+/// * `miuix_glass_rim(local, profile, edge, light, intensities, surface)`
+///   returns premultiplied RGBA for additive blending. Supply `edge` as
+///   (width in layer pixels, power, opacity), `light` as (direction.xyz,
+///   angular range in radians), primary and opposite intensities, and
+///   straight sRGB surface color. Use zero opacity for unshaded glass.
+///
+/// All calculations use `f32`. Reserve the `miuix_` prefix for this
+/// fragment. Other helper names and the source text may change.
+///
+/// ```
+/// use miuix::{GlassShape, MATERIAL_WGSL, egui::vec2};
+/// let field = GlassShape::CAPSULE.silhouette(vec2(120., 48.), false, 1.5).unwrap();
+/// let rows = field.shader_uniforms();
+/// assert_eq!(std::mem::size_of_val(&rows), 96);
+/// // Upload rows to the host's uniform buffer. This target starts at (0, 0).
+/// let shader = [MATERIAL_WGSL, r#"
+/// @group(0) @binding(0) var<uniform> profile: array<vec4f, 6>;
+/// @fragment
+/// fn mask(@builtin(position) p: vec4f) -> @location(0) vec4f {
+///     return vec4f(saturate(0.5 - miuix_glass_sdf(p.xy, profile)));
+/// }
+/// "#].concat();
+/// ```
+pub const MATERIAL_WGSL: &str = include_str!("material/material.wgsl");
+
 #[derive(Clone, Copy, Debug, Default)]
 struct Interaction {
-    clickable: bool,
-    feedback: PressFeedbackType,
+    clickable: Option<bool>,
+    feedback: crate::PressFeedback,
     indication: bool,
     held: bool,
 }
@@ -245,7 +289,13 @@ impl GlassSurface {
         // Reserve the background before measuring the children. Its texture
         // must precede all child paints in the host's backdrop capture.
         let bg = ui.painter().add(Shape::Noop);
-        let sense = if interaction.clickable || interaction.feedback != PressFeedbackType::None {
+        let clickable = interaction.clickable == Some(true);
+        // A passive glass card can still respond to an explicit hold.
+        // Feedback alone grants click sense only if left unspecified.
+        let sense = if interaction
+            .clickable
+            .unwrap_or(interaction.feedback.kind != PressFeedbackType::None)
+        {
             Sense::click()
         } else {
             Sense::hover()
@@ -277,7 +327,10 @@ impl GlassSurface {
                 })
                 .inner
         });
-        if interaction.clickable && result.response.enabled() {
+        if kind == Kind::Card {
+            crate::controls::cancel_press(ui, &mut result.response);
+        }
+        if clickable && result.response.enabled() {
             result.response = result.response.on_hover_cursor(CursorIcon::PointingHand);
         }
         let rect = result.response.rect;
@@ -296,7 +349,7 @@ impl GlassSurface {
                 ..surface
             };
             let mut face = base.painted(ui.painter(), p, rect, kind, 0.0, &path);
-            if interaction.clickable && interaction.indication {
+            if clickable && interaction.indication {
                 let tint =
                     crate::actions::Indication::overlay(ui, &result.response, interaction.held, p);
                 if tint != Color32::TRANSPARENT {
@@ -729,7 +782,7 @@ impl GlassCard {
     /// also report `response.long_touched()` for a primary mouse or touch hold
     /// unless disabled with [Self::long_press].
     pub fn clickable(mut self, enabled: bool) -> Self {
-        self.interaction.clickable = enabled;
+        self.interaction.clickable = Some(enabled);
         self
     }
 
@@ -742,8 +795,14 @@ impl GlassCard {
     }
 
     /// Sink or tilt on press. For compatibility, an effect enables short
-    /// clicks unless only a long press was requested. The hit target keeps its size.
-    pub fn press_feedback(mut self, feedback: PressFeedbackType) -> Self {
+    /// clicks unless disabled with `clickable(false)` or only a long press was
+    /// requested. The hit target keeps its size.
+    pub fn press_feedback(self, feedback: PressFeedbackType) -> Self {
+        self.press_feedback_with(crate::PressFeedback::new(feedback))
+    }
+
+    /// Set a custom scale or tilt and spring. Click behavior follows [Self::press_feedback].
+    pub fn press_feedback_with(mut self, feedback: crate::PressFeedback) -> Self {
         self.interaction.feedback = feedback;
         self
     }
@@ -764,11 +823,15 @@ impl GlassCard {
         self.surface
             .fill
             .get_or_insert_with(|| Self::default_color(ui));
-        let hold_only = self.long_press == Some(true) && !self.interaction.clickable;
-        let recognize = self.long_press.unwrap_or(
-            self.interaction.clickable || self.interaction.feedback != PressFeedbackType::None,
-        );
-        self.interaction.clickable |= hold_only;
+        let hold_only = self.long_press == Some(true) && self.interaction.clickable != Some(true);
+        if hold_only {
+            self.interaction.clickable = Some(true);
+        }
+        let recognize = self.long_press.unwrap_or_else(|| {
+            self.interaction
+                .clickable
+                .unwrap_or(self.interaction.feedback.kind != PressFeedbackType::None)
+        });
         let mut result = self
             .surface
             .container(ui, Kind::Card, self.interaction, content);

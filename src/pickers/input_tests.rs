@@ -21,6 +21,7 @@ struct Scene {
     drag_only: bool,
     remeasure: bool,
     clipped: bool,
+    width: f32,
     pitch: f32,
     range: RangeInclusive<i32>,
 }
@@ -42,6 +43,7 @@ impl Scene {
             drag_only: false,
             remeasure: false,
             clipped: false,
+            width: 160.,
             pitch: 40.,
             range: 0..=10,
         };
@@ -74,7 +76,7 @@ impl Scene {
                     let response = ui.add_enabled(
                         self.enabled,
                         picker
-                            .width(160.)
+                            .width(self.width)
                             .wrap_around(self.wrap)
                             .item_height(self.pitch),
                     );
@@ -624,6 +626,35 @@ fn changing_the_bound_value_during_a_drag_or_fling_discards_the_old_preview() {
         s.assert_rest(3, if released { &[6, 10] } else { &[6] });
         assert_eq!(s.ticks, 1);
     }
+}
+
+#[test]
+fn an_external_override_during_a_focused_fling_announces_the_new_bound_value_once() {
+    let mut s = Scene::new(5);
+    s.range = i32::MIN..=i32::MAX;
+    s.width = 320.; // Leave room for the sign and all ten digits.
+    s.wrap = true;
+    s.value = i32::MAX - 1;
+    s.idle(1);
+    s.flick(-16.);
+    let target = s.value;
+    assert!(target < 0, "fling should cross the upper bound");
+    assert_ne!(s.y(i32::MAX - 1), 0.);
+    let ticks = s.ticks;
+    let replacement = i32::MIN + 32;
+    s.value = replacement;
+    s.frame(vec![]);
+    assert!(s.y(replacement).abs() < 0.01);
+    let info = s.info.as_ref().expect("replacement on focused wheel");
+    assert_eq!(info.value, Some(f64::from(replacement)));
+    assert_eq!(
+        info.label,
+        Some(format!("{replacement}, {} - {}", i32::MIN, i32::MAX))
+    );
+    assert_eq!(s.changes, [target]);
+    assert_eq!(s.ticks, ticks);
+    s.frame(vec![]);
+    assert!(s.info.is_none());
 }
 
 #[test]

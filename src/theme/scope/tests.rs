@@ -4,6 +4,107 @@ use super::*;
 use crate::{text::content_color, theme::TextStyles};
 use egui::{CentralPanel, RawInput, Theme};
 
+fn check_ink(ui: &mut Ui, expected: Color32) {
+    assert_eq!(content_color(ui), expected);
+    let label = crate::Text::new("Label").layout(ui, egui::Vec2::INFINITY);
+    assert_eq!(label.galley.job.sections[0].format.color, expected);
+    let mut tint = None;
+    ui.add(crate::Icon::from_painter(None, |_, _, color| tint = color));
+    assert_eq!(tint, Some(expected));
+}
+
+#[test]
+fn bare_host_keeps_readable_ink_until_a_surface_paints_a_background() {
+    for host in [Palette::DARK, Palette::LIGHT] {
+        let ctx = Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            ctx.set_visuals(if host.dark {
+                egui::Visuals::dark()
+            } else {
+                egui::Visuals::light()
+            });
+            CentralPanel::default().show(ctx, |ui| {
+                assert_eq!(Palette::installed(ui), None);
+                check_ink(ui, host.on_background);
+                for child in [Colors::fixed(false), Colors::fixed(true)] {
+                    child.scope(ui, |ui| {
+                        assert_eq!(Colors::installed(ui), Some(child));
+                        check_ink(ui, host.on_background);
+                        crate::Surface::new().show(ui, |ui| check_ink(ui, child.on_surface));
+                        check_ink(ui, host.on_background);
+                    });
+                }
+                check_ink(ui, host.on_background);
+            });
+        });
+    }
+}
+
+#[test]
+fn only_an_installed_palette_supplies_the_global_surface_override() {
+    let host = Palette::DARK;
+    assert_ne!(host.on_background, host.on_surface);
+    for installed in [false, true] {
+        let ctx = Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            if installed {
+                host.apply(ctx);
+            } else {
+                let mut visuals = egui::Visuals::dark();
+                visuals.override_text_color = Some(host.on_surface);
+                ctx.set_visuals(visuals);
+            }
+            CentralPanel::default().show(ctx, |ui| {
+                assert_eq!(ui.visuals().override_text_color, Some(host.on_surface));
+                assert_eq!(Palette::installed(ui), installed.then_some(host));
+                let expected = if installed {
+                    host.on_background
+                } else {
+                    host.on_surface
+                };
+                check_ink(ui, expected);
+                Colors::fixed(false).scope(ui, |ui| check_ink(ui, expected));
+                check_ink(ui, expected);
+            });
+        });
+    }
+}
+
+#[test]
+fn color_only_scope_inherits_explicit_ink_and_controller_content() {
+    use crate::{GlassSurface, Surface, with_content_color};
+
+    let ctx = Context::default();
+    ctx.set_visuals(egui::Visuals::dark());
+    let _ = ctx.run(Default::default(), |ctx| {
+        CentralPanel::default().show(ctx, |ui| {
+            with_content_color(ui, Color32::RED, |ui| {
+                Colors::fixed(false).scope(ui, |ui| check_ink(ui, Color32::RED));
+            });
+            ui.scope(|ui| {
+                ui.visuals_mut().override_text_color = Some(Color32::RED);
+                Colors::fixed(true).scope(ui, |ui| check_ink(ui, Color32::RED));
+            });
+            let mut colors = Colors::fixed(true);
+            colors.on_background = Color32::GREEN;
+            colors.on_surface = Color32::BLUE;
+            colors.on_surface_container = Color32::YELLOW;
+            ThemeController {
+                mode: ColorSchemeMode::Dark,
+                dark: colors,
+                ..Default::default()
+            }
+            .scope(ui, |ui| {
+                check_ink(ui, colors.on_background);
+                Surface::new().show(ui, |ui| check_ink(ui, colors.on_surface));
+                GlassSurface::new().show(ui, |ui| check_ink(ui, colors.on_surface_container));
+                Colors::fixed(false).scope(ui, |ui| check_ink(ui, colors.on_background));
+            });
+            check_ink(ui, Palette::DARK.on_background);
+        });
+    });
+}
+
 #[test]
 fn nested_controller_and_color_only_scopes_restore_ink_materials_and_roles() {
     let ctx = Context::default();

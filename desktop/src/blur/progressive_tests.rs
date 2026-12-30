@@ -327,6 +327,49 @@ fn only_transparent_handoff_outputs_can_be_scissored() {
 }
 
 #[test]
+fn vertical_passes_reuse_only_finished_recordings() {
+    for ([w, h], drawn, saved) in [([720, 144], 232_560, 20_880), ([678, 490], 703_440, 59_895)] {
+        let mut p = Params::default();
+        p[2] = 15.75;
+        p[4..8].copy_from_slice(&[0., 0., 1., 1.]);
+        p[8..12].copy_from_slice(&[0., 0., 1. / h as f32, 1.]);
+        p[13..15].fill(1.);
+        let mut plan = Plan::new(p, [w, h], 1.75);
+        let mut pixels = w * h;
+        let mut reused = 0;
+        for (i, stage) in plan.stages.iter().enumerate() {
+            let area = stage.size[0] * stage.size[1];
+            pixels += area;
+            if plan.reusable_recording(i).is_some() {
+                reused += area;
+            }
+        }
+        assert_eq!((pixels, reused), (drawn, saved));
+        let [main, bridge, fine] = plan.layers;
+        let primary = plan.reusable_recording(main).unwrap();
+        let copy = plan.reusable_recording(bridge).unwrap();
+        assert_ne!(primary, 0); // level zero still feeds the 2x bridge
+        assert_eq!(plan.stages[copy].input, Some(0));
+        assert!(plan.reusable_recording(fine).is_none());
+        // A new consumer must prevent reuse even with unchanged dimensions.
+        plan.layers[2] = primary;
+        assert!(plan.reusable_recording(main).is_none());
+        plan.add(Some(copy), [w, h], p);
+        assert!(plan.reusable_recording(bridge).is_none());
+    }
+
+    // A 1x desktop header only has the half-size primary recording.
+    let mut p = Params::default();
+    p[2] = 9.;
+    p[4..8].copy_from_slice(&[0., 0., 1., 1.]);
+    p[8..12].copy_from_slice(&[0., 0., 1. / 82., 1.]);
+    p[13..15].fill(1.);
+    let plan = Plan::new(p, [1018, 82], 1.);
+    assert_eq!(plan.reusable_recording(plan.layers[0]), Some(0));
+    assert_eq!(plan.stages[0].size, [509, 41]);
+}
+
+#[test]
 fn top_bar_skips_transparent_rows_without_shrinking_the_kernel_inputs() {
     let mut p = Params::default();
     p[2] = 15.75;
@@ -689,6 +732,19 @@ fn impulse_and_gradient_follow_level_changes_without_stale_uniforms() -> crate::
             let uploads = match &layer.passes {
                 LayerFilters::Progressive(p) => {
                     assert!(targets.scratch.is_none());
+                    let mut live = 0;
+                    for (i, image) in p.images.iter().enumerate() {
+                        if let Some(input) = image.input {
+                            assert_ne!(p.images[input].output, image.output);
+                        }
+                        let owner = p.images[..i].iter().position(|v| v.output == image.output);
+                        assert_eq!(owner, image.reused);
+                        if owner.is_none() {
+                            live += super::super::work::pixels(image.size);
+                        }
+                    }
+                    assert!(p.images.iter().any(|im| im.reused.is_some()));
+                    assert_eq!(p.image_pixels(), live);
                     p.images.iter().map(|i| i.pass.uploads).sum::<usize>()
                         + p.resolve.as_ref().unwrap().1.uploads
                 }

@@ -387,6 +387,7 @@ impl View {
         }
         let mut gpu = pollster::block_on(Gpu::new(Some(window.clone())))?;
         gpu.attach_dialog(dialog.window.clone())?;
+        gpu.generation.install(&ctx);
         let input = if let Some(demo) = &mut ui.demo {
             demo.native_launch();
             Input::for_window(window.theme().ok())
@@ -496,6 +497,14 @@ impl View {
                 return;
             }
             WindowEvent::Moved(position) => {
+                // WM_WINDOWPOSCHANGED supplies an outer origin. A button or
+                // wheel event need not carry a new client-relative mouse move.
+                // Recover against the input HWND on demand, keeping the last
+                // coordinates for any release still under capture.
+                #[cfg(windows)]
+                if !dialog || active {
+                    self.input.invalidate_cursor();
+                }
                 // Moving a client-sized popup changes only its native
                 // origin. Coalesce those notifications in render_due without
                 // bringing forward an animation timer or replaying input.
@@ -585,6 +594,11 @@ impl View {
     }
 
     fn draw(&mut self, mut raw: egui::RawInput, probe: bool) -> Result<egui::FullOutput> {
+        if self.frames == 0
+            && let Some(demo) = &self.ui.demo
+        {
+            demo.prime_font_coverage(&self.ctx, raw.system_theme);
+        }
         if self.dialog_active() || self.smoke {
             // Draw the same client area, but leave drag, resize and caption
             // actions to the owner after the popup has fully disappeared.
@@ -735,7 +749,7 @@ impl View {
             target.set_cursor_icon(native_cursor(cursor))?;
             self.cursor = cursor;
         }
-        self.gpu.present(frame, self.size, &self.ctx, out);
+        self.gpu.present(frame, self.size, &self.ctx, out)?;
         if let Some(counts) = counts {
             counts.submits[slot] += 1;
         }

@@ -62,12 +62,16 @@ pub fn with_content_color<R>(
     })
 }
 
-/// Read the inherited color used by Miuix text and icons. Outside an
-/// explicit content scope or local egui override, this follows the active
-/// palette's `on_background` color.
+/// Read the inherited color used by Miuix text and icons. Widgets placed
+/// directly in an unthemed egui host follow its light or dark appearance.
 pub fn content_color(ui: &Ui) -> Color32 {
-    let palette = Palette::of(ui);
-    let Some(ink) = ui.visuals().override_text_color else {
+    let color = ui.visuals().override_text_color;
+    let Some(palette) = Palette::installed(ui) else {
+        // Without an installed palette, even an override matching the
+        // default on_surface was chosen by the host, not Palette::apply.
+        return color.unwrap_or_else(|| Palette::host_default(ui).on_background);
+    };
+    let Some(ink) = color else {
         return palette.on_background;
     };
     if ink == palette.on_surface

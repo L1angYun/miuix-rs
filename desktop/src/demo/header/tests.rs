@@ -2,18 +2,22 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::*;
 
-#[test]
-fn scaled_settings_subtitle_limits_height_without_shortening_title_travel() {
+fn scaled_settings_type(ctx: &Context) {
     use miuix::typography::{TextStyle, TextStyles};
 
-    let ctx = Context::default();
     TextStyles {
         title1: TextStyle::new(64.),
         title3: TextStyle::new(40.),
         body2: TextStyle::new(28.),
         ..Default::default()
     }
-    .apply(&ctx);
+    .apply(ctx);
+}
+
+#[test]
+fn scaled_settings_subtitle_limits_height_without_shortening_title_travel() {
+    let ctx = Context::default();
+    scaled_settings_type(&ctx);
     let _ = ctx.run(Default::default(), |ctx| {
         CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
             ui.set_width(360.);
@@ -48,9 +52,55 @@ fn scaled_settings_subtitle_limits_height_without_shortening_title_travel() {
                 assert_eq!(layout.height(0.), expanded);
                 assert_eq!(layout.height(travel), pinned.fixed);
                 assert_eq!(pinned.travel, 0.);
+                let plateau = (layout.height_change + travel) * 0.5;
+                for offset in [0., layout.height_change, plateau, travel, travel + 7.] {
+                    let first_row = layout.list_padding(offset) - offset;
+                    let body = (offset - travel).max(0.);
+                    assert!((first_row - (layout.height(offset) - body)).abs() < 0.02);
+                }
             }
         });
     });
+}
+
+#[test]
+fn settings_first_row_follows_the_compact_subtitle_through_collapse_and_resize() {
+    for glass in [false, true] {
+        let mut page = Page::new(4, glass);
+        scaled_settings_type(&page.ctx);
+        page.ctx.style_mut(|s| s.animation_time = 0.);
+        page.head.wide = true;
+        page.frame(0.02, vec![]);
+        let pinned = page.origin;
+        page.head.wide = false;
+        page.frame(0.02, vec![]);
+        let shrink = page.origin - pinned;
+        assert!(shrink > 0.);
+
+        // Leave the title partly collapsed and let the idle snap consume
+        // the remaining travel. The body itself has not scrolled yet.
+        for _ in 0..(shrink / 6.) as usize {
+            page.scroll(-6.);
+        }
+        page.frame(0.25, vec![]);
+        page.frame(0.35, vec![]);
+        assert!((page.origin - pinned).abs() < 0.1);
+
+        page.scroll(-6.);
+        assert!((page.origin - (pinned - 6.)).abs() < 0.1);
+        let width = page.host.width();
+        page.host.max.x = page.host.left() + 90.;
+        page.frame(0.02, vec![]);
+        let wrapped = page.origin;
+        assert!(wrapped > pinned);
+        page.head.wide = true;
+        page.frame(0.02, vec![]);
+        assert!((page.origin - wrapped).abs() < 0.1);
+        page.head.wide = false;
+        page.host.max.x = page.host.left() + width;
+        page.frame(0.02, vec![]);
+        assert!((page.origin - (pinned - 6.)).abs() < 0.1);
+    }
 }
 
 #[test]

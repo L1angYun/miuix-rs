@@ -38,6 +38,29 @@ fn near(a: f32, b: f32) {
 }
 
 #[test]
+fn navigation_fills_the_safe_width_and_only_rounds_a_requested_margin() {
+    for ppp in [1., 1.75] {
+        let ctx = Context::default();
+        pass(&ctx, ppp, 0., vec![], |ui| {
+            for margin in [None, Some(24.), Some(10.5)] {
+                let mut selected = 0;
+                let mut bar =
+                    GlassNavigationBar::new(&mut selected, &["", ""]).horizontal_insets(12., 4.);
+                if let Some(value) = margin {
+                    bar = bar.horizontal_margin(value);
+                }
+                let response = ui.add(bar);
+                let face =
+                    item(&ctx, &response, 2, 0, false).union(item(&ctx, &response, 2, 1, false));
+                let margin_px = (margin.unwrap_or(0.) * ppp).round();
+                near(face.left() * ppp, 12. * ppp + margin_px);
+                near(face.right() * ppp, 396. * ppp - margin_px);
+            }
+        });
+    }
+}
+
+#[test]
 fn horizontal_cutouts_surround_the_hosts_margin_and_relocate_both_hit_and_icon() {
     for rtl in [false, true] {
         for cap in [280., 220.] {
@@ -52,6 +75,7 @@ fn horizontal_cutouts_surround_the_hosts_margin_and_relocate_both_hit_and_icon()
                     let mut selected = 0;
                     let icon = Cell::new(Rect::NOTHING);
                     let bar = GlassNavigationBar::new(&mut selected, &["", ""])
+                        .horizontal_margin(24.)
                         .horizontal_insets(60., 12.)
                         .capsule_max_width(cap)
                         .icon_painter(|_, index, rect, _, _| {
@@ -99,6 +123,7 @@ fn an_oppositely_packed_slot_preserves_logical_edges_icons_and_pointer_selection
                 ui.scope_builder(slot, |ui| {
                     let icon = Cell::new(Rect::NOTHING);
                     let bar = GlassNavigationBar::new(&mut selected, &["", ""])
+                        .horizontal_margin(24.)
                         .horizontal_insets(60., 12.)
                         .capsule_max_width(280.)
                         .icon_painter(|_, index, rect, _, _| {
@@ -147,6 +172,7 @@ fn fractional_safe_edges_and_capped_bar_center_in_integer_pixels_relative_to_sta
             ui.with_layout(layout, |ui| {
                 let mut selected = 0;
                 let bar = GlassNavigationBar::new(&mut selected, &["A"])
+                    .horizontal_margin(24.)
                     .horizontal_insets(31.1, 7.2)
                     .capsule_max_width(200.);
                 let response = ui.add(bar);
@@ -273,7 +299,8 @@ fn caption_union_rounds_to_physical_pixels_and_honors_reduced_motion() {
 
 #[test]
 fn caller_managed_insets_leave_the_custom_margin_and_exact_desktop_endpoint() {
-    for ppp in [1., 1.75, 2.75] {
+    // Modifier.padding(10.dp) rounds each physical edge, including half pixels.
+    for (ppp, margin_px) in [(1., 10.), (1.75, 18.), (2.75, 28.)] {
         let ctx = Context::default();
         pass(&ctx, ppp, 0., vec![], |ui| {
             let mut selected = 0;
@@ -292,8 +319,8 @@ fn caller_managed_insets_leave_the_custom_margin_and_exact_desktop_endpoint() {
             let shown = ui.add(external);
             let a = item(&ctx, &shown, 2, 0, false);
             let b = item(&ctx, &shown, 2, 1, false);
-            near(a.left(), 10.);
-            near(b.right(), 390.);
+            near(a.left() * ppp, margin_px);
+            near((400. - b.right()) * ppp, margin_px);
             near(b.bottom(), shown.rect.bottom());
         });
     }
@@ -335,6 +362,37 @@ fn click_in_cutout_or_bottom_gap_cannot_select_a_destination() {
 }
 
 #[test]
+fn narrow_glass_icons_fit_between_the_two_rounded_padding_edges() {
+    for rtl in [false, true] {
+        for (ppp, size_px) in [(1., 10.), (1.75, 17.)] {
+            let ctx = crate::typography::test_metrics_context(true);
+            pass(&ctx, ppp, 0., vec![], |ui| {
+                let layout = if rtl {
+                    Layout::right_to_left(Align::Min)
+                } else {
+                    Layout::left_to_right(Align::Min)
+                };
+                ui.with_layout(layout, |ui| {
+                    let mut selected = 0;
+                    let count = Cell::new(0);
+                    let bar = GlassNavigationBar::new(&mut selected, &["Very long label", "B"])
+                        .font_scale(1.6)
+                        .capsule_max_width(56.)
+                        .icon_painter(|_, _, rect, _, _| {
+                            near(rect.width() * ppp, size_px);
+                            near(rect.height() * ppp, size_px);
+                            count.set(count.get() + 1);
+                        });
+                    let height = bar.height(ui);
+                    near(ui.add(bar).rect.height(), height);
+                    assert_eq!(count.get(), 2);
+                });
+            });
+        }
+    }
+}
+
+#[test]
 fn narrower_safe_area_remeasures_wrapped_captions_before_allocation() {
     let ctx = Context::default();
     pass(&ctx, 1., 0., vec![], |ui| {
@@ -342,11 +400,13 @@ fn narrower_safe_area_remeasures_wrapped_captions_before_allocation() {
         let mut selected = 0;
         near(
             GlassNavigationBar::new(&mut selected, &labels)
+                .horizontal_margin(24.)
                 .icons(&["a", "b"])
                 .height(ui),
             75.,
         );
         let constrained = GlassNavigationBar::new(&mut selected, &labels)
+            .horizontal_margin(24.)
             .icons(&["a", "b"])
             .horizontal_insets(116., 90.);
         let height = constrained.height(ui);

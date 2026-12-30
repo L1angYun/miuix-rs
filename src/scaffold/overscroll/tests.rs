@@ -86,6 +86,147 @@ fn wheel(delta: Vec2) -> Event {
 }
 
 #[test]
+fn default_overscroll_state_is_visible_during_list_layout_and_rebound() {
+    fn check<const H: bool>() {
+        let mut scene = Scene::new();
+        let mut draw = |events| {
+            scene.draw(events, |ui| {
+                let shared = OverscrollState::of(ui);
+                assert_eq!(shared, OverscrollState::default());
+                let out = OverscrollArea::<H>::default().show(ui, |list| {
+                    list.set_min_size(if H {
+                        vec2(500., 200.)
+                    } else {
+                        vec2(300., 720.)
+                    });
+                    assert_eq!(OverscrollState::of(list), shared);
+                    OverscrollState::of(list).is_active(list)
+                });
+                let active = shared.is_active(ui);
+                assert_eq!(active, out.scroll.inner);
+                assert_eq!(
+                    active,
+                    out.overscroll_offset.abs() * ui.pixels_per_point() > 1.
+                );
+                (active, out.rebounding)
+            })
+        };
+        let start = point::<H>(100.);
+        let end = point::<H>(162.);
+        assert_eq!(draw(vec![]), (false, false));
+        draw(vec![Event::PointerMoved(start), button(start, true)]);
+        assert_eq!(draw(vec![Event::PointerMoved(end)]), (true, false));
+        for _ in 0..5 {
+            draw(vec![]);
+        }
+        assert_eq!(draw(vec![button(end, false)]), (true, true));
+        for _ in 0..80 {
+            draw(vec![]);
+        }
+        assert_eq!(draw(vec![]), (false, false));
+    }
+    check::<false>();
+    check::<true>();
+}
+
+#[test]
+fn refresh_publishes_bottom_stretch_but_excludes_header_travel() {
+    for down in [false, true] {
+        let mut scene = Scene::new();
+        let mut draw = |events| {
+            scene.draw(events, |ui| {
+                let mut refreshing = false;
+                let out = crate::PullToRefresh::new(&mut refreshing)
+                    .scroll_bar(None)
+                    .show_with_state(ui, |list, state| {
+                        list.set_min_height(600.);
+                        let active = OverscrollState::of(list).is_active(list);
+                        assert_eq!(active, state.overscroll_offset().abs() > 1.);
+                        active
+                    });
+                assert_eq!(out.scroll.inner, OverscrollState::of(ui).is_active(ui));
+                (out.scroll.inner, out.state.phase)
+            })
+        };
+        let start = pos2(100., 120.);
+        draw(vec![]);
+        draw(vec![Event::PointerMoved(start), button(start, true)]);
+        let end = start + vec2(0., if down { 40. } else { -40. });
+        let sample = draw(vec![Event::PointerMoved(end)]);
+        if down {
+            assert_eq!(sample, (false, RefreshState::Pulling));
+        } else {
+            assert_eq!(sample, (true, RefreshState::Idle));
+        }
+    }
+}
+
+#[test]
+fn nested_canvas_publishes_to_the_nearest_state_only() {
+    let outer = OverscrollState::new("outer");
+    let canvas = OverscrollState::new("map");
+    let mut scene = Scene::new();
+    let mut offset = Vec2::ZERO;
+    let mut draw = |events| {
+        scene.draw(events, |ui| {
+            outer.scope(ui, |ui| {
+                let list = OverscrollArea::vertical().show(ui, |list| {
+                    list.set_min_height(1000.);
+                    assert_eq!(OverscrollState::of(list), outer);
+                    canvas.scope(list, |child| {
+                        let drag = child.allocate_response(vec2(260., 200.), Sense::drag());
+                        let pan =
+                            OverscrollEffect::apply(child, &drag, Vec2::splat(900.), &mut offset);
+                        let state = OverscrollState::of(child);
+                        assert_eq!(state, canvas);
+                        assert_eq!(state.is_active(child), pan.in_progress);
+                    });
+                    assert_eq!(OverscrollState::of(list), outer);
+                });
+                assert_eq!(list.overscroll_offset, 0.);
+            });
+            assert_eq!(OverscrollState::of(ui), OverscrollState::default());
+            assert!(!outer.is_active(ui) && !OverscrollState::of(ui).is_active(ui));
+            canvas.is_active(ui)
+        })
+    };
+    let start = pos2(100., 120.);
+    assert!(!draw(vec![]));
+    assert!(!draw(vec![Event::PointerMoved(start), button(start, true)]));
+    assert!(draw(vec![Event::PointerMoved(start + vec2(28., 42.))]));
+    assert!(!scene.draw(vec![], |ui| canvas.is_active(ui)));
+}
+
+#[test]
+fn scoped_activity_respects_pixel_threshold_idle_siblings_and_discarded_passes() {
+    let pane = OverscrollState::new("pane");
+    let mut scene = Scene::new();
+    let mut passes = 0;
+    scene.draw(vec![], |ui| {
+        assert!(!pane.is_active(ui));
+        pane.scope(ui, |ui| {
+            let px = 1. / ui.pixels_per_point();
+            assert!(!OverscrollState::report(ui, vec2(px, -px)));
+            assert!(!pane.is_active(ui));
+            if passes == 0 {
+                assert!(OverscrollState::report(ui, vec2(0., -1.1 * px)));
+                assert!(!OverscrollState::report(ui, Vec2::ZERO));
+                assert!(pane.is_active(ui));
+            }
+        });
+        let child = ui.new_child(pane.attach(UiBuilder::new()));
+        assert_eq!(OverscrollState::of(&child).is_active(&child), passes == 0);
+        assert!(!OverscrollState::of(ui).is_active(ui));
+        if passes == 0 {
+            ui.ctx()
+                .request_discard("detach the first pass's active child");
+        }
+        passes += 1;
+    });
+    assert_eq!(passes, 2);
+}
+
+#[test]
 fn disabling_layer_clipping_preserves_only_cross_axis_decoration() {
     fn check<const H: bool>() {
         let mut s = Scene::new();
@@ -488,6 +629,259 @@ fn resizing_updates_damping_and_switching_axis_drops_a_running_rebound() {
 }
 
 #[test]
+fn free_pan_tracks_diagonal_reversals_once_per_frame() {
+    let mut scene = Scene::new();
+    let mut offset = vec2(20., 40.);
+    let mut draw = |events| {
+        let mut samples = Vec::new();
+        let result = scene.draw(events, |ui| {
+            let drag = ui.allocate_response(ui.available_size(), Sense::drag());
+            let effect = OverscrollEffect::apply(ui, &drag, vec2(600., 800.), &mut offset);
+            samples.push((offset, effect.overscroll_offset));
+            if samples.len() == 1 {
+                ui.ctx().request_discard("retry canvas layout");
+            }
+            (offset, effect)
+        });
+        assert_eq!(samples.len(), 2);
+        assert_eq!(samples[0], samples[1]);
+        result
+    };
+    let start = pos2(100., 100.);
+    let _ = draw(vec![]);
+    let _ = draw(vec![Event::PointerMoved(start), button(start, true)]);
+    let (pos, both) = draw(vec![Event::PointerMoved(pos2(200., 200.))]);
+    assert_eq!(pos, Vec2::ZERO);
+    let x = damping(80., 400.);
+    let y = damping(60., 600.);
+    assert_eq!(both.overscroll_offset, vec2(x, y));
+    assert_eq!(
+        both.translation,
+        vec2(x.round_ties_even(), y.round_ties_even())
+    );
+    let view = Rect::from_min_size(Pos2::ZERO, vec2(400., 600.));
+    assert_eq!(
+        both.clip_rect(view),
+        Rect::from_min_max(view.min + both.translation, view.max)
+    );
+    assert!(both.in_progress);
+    let (pos, vertical) = draw(vec![Event::PointerMoved(pos2(90., 160.))]);
+    assert_eq!(pos, vec2(30., 0.));
+    assert_eq!(vertical.overscroll_offset, vec2(0., damping(20., 600.)));
+    let (pos, inside) = draw(vec![Event::PointerMoved(pos2(100., 130.))]);
+    assert_eq!(pos, vec2(20., 10.));
+    assert!(!inside.in_progress);
+}
+
+#[test]
+fn grabbing_one_pan_axis_leaves_the_other_spring_running() {
+    let mut scene = Scene::new();
+    let mut offset = Vec2::ZERO;
+    let mut draw = |events| {
+        scene.draw(events, |ui| {
+            let drag = ui.allocate_response(ui.available_size(), Sense::drag());
+            OverscrollEffect::apply(ui, &drag, vec2(800., 960.), &mut offset)
+        })
+    };
+    let start = pos2(100., 100.);
+    let end = pos2(170., 180.);
+    let _ = draw(vec![]);
+    let _ = draw(vec![Event::PointerMoved(start), button(start, true)]);
+    let _ = draw(vec![Event::PointerMoved(end)]);
+    for _ in 0..8 {
+        let _ = draw(vec![]);
+    }
+    let released = draw(vec![button(end, false)]);
+    assert_eq!(released.rebounding, [true, true]);
+    let _ = draw(vec![button(end, true)]);
+    let held = draw(vec![Event::PointerMoved(end - vec2(12., 0.))]);
+    assert_eq!(held.rebounding, [false, true]);
+    assert!(held.overscroll_offset.y < released.overscroll_offset.y);
+    for _ in 0..80 {
+        let _ = draw(vec![]);
+    }
+    let settled = draw(vec![]);
+    assert_eq!(
+        settled.overscroll_offset,
+        vec2(held.overscroll_offset.x, 0.)
+    );
+    assert_eq!(settled.rebounding, [false, false]);
+    assert!(!draw(vec![Event::WindowFocused(false)]).in_progress);
+}
+
+#[test]
+fn pan_consumes_wheel_distance_per_axis_without_stretch() {
+    let mut scene = Scene::new();
+    let mut offset = vec2(0., 2.);
+    let mut draw = |events| {
+        scene.draw(events, |ui| {
+            let drag = ui.allocate_response(ui.available_size(), Sense::drag());
+            let pan = OverscrollEffect::apply(ui, &drag, vec2(401., 620.), &mut offset);
+            assert_eq!(pan.overscroll_offset, Vec2::ZERO);
+            (offset, ui.input(|i| i.smooth_scroll_delta))
+        })
+    };
+    let _ = draw(vec![]);
+    let result = draw(vec![
+        Event::PointerMoved(pos2(50., 50.)),
+        wheel(vec2(-3., 5.)),
+    ]);
+    assert_eq!(result, (vec2(1., 0.), vec2(-2., 3.)));
+}
+
+#[test]
+fn pan_touch_spends_one_slop_along_the_drag_vector() {
+    use egui::TouchPhase::{Move, Start};
+    for (first, expected) in [(vec2(6., 8.), vec2(3., 4.)), (vec2(10., 0.), vec2(5., 0.))] {
+        let mut scene = Scene::new();
+        scene
+            .ctx
+            .options_mut(|o| o.input_options.max_click_dist = 5.);
+        let mut offset = Vec2::ZERO;
+        let mut draw = |events| {
+            scene.draw(events, |ui| {
+                let drag = ui.allocate_response(ui.available_size(), Sense::drag());
+                let _ = OverscrollEffect::apply(ui, &drag, Vec2::splat(1000.), &mut offset);
+                offset
+            })
+        };
+        let touch = |pos, phase| Event::Touch {
+            device_id: egui::TouchDeviceId(1),
+            id: egui::TouchId(1),
+            phase,
+            pos,
+            force: None,
+        };
+        let at = pos2(100., 100.);
+        let moved = at - first;
+        let turned = moved - vec2(0., 1.);
+        draw(vec![]);
+        draw(vec![
+            touch(at, Start),
+            Event::PointerMoved(at),
+            button(at, true),
+        ]);
+        assert_eq!(
+            draw(vec![touch(moved, Move), Event::PointerMoved(moved)]),
+            expected
+        );
+        assert_eq!(
+            draw(vec![touch(turned, Move), Event::PointerMoved(turned)]),
+            expected + vec2(0., 1.)
+        );
+    }
+}
+
+#[test]
+fn a_pan_inside_a_list_owns_its_drag_but_forwards_leftover_wheel_distance() {
+    let mut scene = Scene::new();
+    let mut offset = Vec2::ZERO;
+    let mut draw = |events| {
+        scene.draw(events, |ui| {
+            let list = OverscrollArea::vertical().show(ui, |ui| {
+                let drag = ui.allocate_response(vec2(320., 200.), Sense::drag());
+                ui.set_min_height(1000.);
+                OverscrollEffect::apply(ui, &drag, drag.rect.size() + vec2(1., 2.), &mut offset)
+            });
+            assert_eq!(list.overscroll_offset, 0.);
+            (
+                offset,
+                list.scroll.state.offset.y,
+                ui.input(|i| i.smooth_scroll_delta),
+                list.scroll.inner.overscroll_offset,
+            )
+        })
+    };
+    let at = pos2(120., 100.);
+    draw(vec![]);
+    assert_eq!(
+        draw(vec![Event::PointerMoved(at), wheel(vec2(-3., -5.))]),
+        (vec2(1., 2.), 3., vec2(-2., 0.), Vec2::ZERO)
+    );
+    draw(vec![button(at, true)]);
+    let (pos, parent, _, stretch) = draw(vec![Event::PointerMoved(at + vec2(20., 40.))]);
+    assert_eq!((pos, parent), (Vec2::ZERO, 3.));
+    assert_eq!(stretch, vec2(damping(19., 400.), damping(38., 600.)));
+}
+
+#[test]
+fn a_wheel_cancels_only_the_corresponding_pan_fling_before_it_coasts() {
+    let mut scene = Scene::new();
+    let mut offset = Vec2::splat(100.);
+    let mut draw = |events| {
+        scene.draw(events, |ui| {
+            let drag = ui.allocate_response(ui.available_size(), Sense::drag());
+            let pan = OverscrollEffect::apply(ui, &drag, Vec2::splat(1600.), &mut offset);
+            assert_eq!(pan.overscroll_offset, Vec2::ZERO);
+            offset
+        })
+    };
+    let start = pos2(200., 250.);
+    let end = start - vec2(20., 30.);
+    draw(vec![]);
+    draw(vec![Event::PointerMoved(start), button(start, true)]);
+    let released = draw(vec![Event::PointerMoved(end), button(end, false)]);
+    assert_eq!(released, vec2(120., 130.));
+    let wheel_frame = draw(vec![wheel(vec2(0., 4.))]);
+    assert!(wheel_frame.x > released.x);
+    assert_eq!(wheel_frame.y, released.y - 4.);
+    let next = draw(vec![]);
+    assert!(next.x > wheel_frame.x);
+    assert_eq!(next.y, wheel_frame.y);
+}
+
+#[test]
+fn a_pan_fling_at_both_edges_has_no_vertical_list_haptic() {
+    let mut scene = Scene::new();
+    let ctx = scene.ctx.clone();
+    let mut offset = Vec2::ZERO;
+    let mut draw = |events| {
+        scene.draw(events, |ui| {
+            let drag = ui.allocate_response(ui.available_size(), Sense::drag());
+            OverscrollEffect::apply(ui, &drag, drag.rect.size() + Vec2::splat(45.), &mut offset)
+        })
+    };
+    let at = pos2(120., 100.);
+    let end = at - Vec2::splat(40.);
+    let _ = draw(vec![]);
+    let _ = draw(vec![Event::PointerMoved(at), button(at, true)]);
+    let _ = draw(vec![Event::PointerMoved(end), button(end, false)]);
+    let mut saw_both = false;
+    for _ in 0..80 {
+        let pan = draw(vec![]);
+        saw_both |= pan.overscroll_offset.x < 0. && pan.overscroll_offset.y < 0.;
+        assert!(take_haptic_events(&ctx).is_empty());
+    }
+    assert!(saw_both);
+    assert_eq!(draw(vec![]).rebounding, [false, false]);
+    assert_eq!(offset, Vec2::splat(45.));
+}
+
+#[test]
+fn a_busy_refresh_ancestor_locks_both_canvas_axes() {
+    let mut scene = Scene::new();
+    let mut offset = Vec2::splat(100.);
+    let mut draw = |events| {
+        scene.draw(events, |ui| {
+            let mut refreshing = true;
+            let list = crate::PullToRefresh::new(&mut refreshing).show(ui, |ui| {
+                let drag = ui.allocate_response(vec2(320., 200.), Sense::drag());
+                OverscrollEffect::apply(ui, &drag, Vec2::splat(1600.), &mut offset)
+            });
+            assert_eq!(list.state.phase, RefreshState::Refreshing);
+            assert_eq!(offset, Vec2::splat(100.));
+            assert_eq!(list.scroll.inner.overscroll_offset, Vec2::ZERO);
+            assert_eq!(ui.input(|i| i.smooth_scroll_delta), Vec2::ZERO);
+        });
+    };
+    let at = pos2(120., 100.);
+    draw(vec![]);
+    draw(vec![Event::PointerMoved(at), wheel(vec2(-3., -5.))]);
+    draw(vec![button(at, true)]);
+    draw(vec![Event::PointerMoved(at + vec2(20., 40.))]);
+}
+
+#[test]
 fn wheels_scroll_the_content_without_ever_stretching_it() {
     fn check<const H: bool>() {
         let mut s = Scene::new();
@@ -511,4 +905,97 @@ fn wheels_scroll_the_content_without_ever_stretching_it() {
     }
     check::<true>();
     check::<false>();
+}
+
+mod title_handoff {
+    use super::*;
+    use egui::TouchPhase::{self, End, Move, Start};
+
+    // At 1 px/point return (logical travel, painted travel, clipped bottom).
+    fn trace() -> impl FnMut(&[(TouchPhase, f32)]) -> (f32, f32, f32) {
+        let mut scene = Scene::new();
+        let mut offset = 0.;
+        let mut draw = move |batch: &[(TouchPhase, f32)]| {
+            let mut events = Vec::new();
+            for &(phase, y) in batch {
+                let pos = pos2(100., y);
+                events.push(Event::Touch {
+                    device_id: egui::TouchDeviceId(1),
+                    id: egui::TouchId(1),
+                    phase,
+                    pos,
+                    force: None,
+                });
+                if phase == End {
+                    events.extend([button(pos, false), Event::PointerGone]);
+                } else {
+                    events.push(Event::PointerMoved(pos));
+                    if phase == Start {
+                        events.push(button(pos, true));
+                    }
+                }
+            }
+            let out = scene.draw(events, |ui| {
+                OverscrollArea::vertical()
+                    .scroll_offset(offset)
+                    .touch_slop(18.)
+                    .collapsing_header(74.)
+                    .show(ui, |list| {
+                        list.set_min_height(1600.);
+                        (-list.min_rect().top(), list.clip_rect().bottom())
+                    })
+                    .scroll
+            });
+            offset = out.state.offset.y;
+            (offset, out.inner.0, out.inner_rect.bottom() - out.inner.1)
+        };
+        draw(&[]);
+        draw(&[(Start, 300.)]);
+        draw
+    }
+
+    #[test]
+    fn batch_spends_one_packet_on_the_title_then_scrolls_the_body() {
+        let mut draw = trace();
+        let (logical, painted, _) = draw(&[(Move, 210.)]);
+        assert_eq!((logical, painted), (72., 0.));
+        let (logical, painted, _) = draw(&[(Move, 201.), (Move, 192.)]);
+        assert_eq!((logical, painted), (83., 81.));
+        assert_eq!(draw(&[]).1, 83.);
+        // A 15-point reversal unwinds 9 from the body and 6 from the title.
+        let (logical, painted, _) = draw(&[(Move, 207.)]);
+        assert_eq!((logical, painted), (68., 74.));
+        assert_eq!(draw(&[]).1, 68.);
+        let (logical, painted, _) = draw(&[(Move, 197.), (Move, 191.), (End, 191.)]);
+        assert_eq!((logical, painted), (80., 74.));
+    }
+
+    #[test]
+    fn reopening_the_title_does_not_clip_the_bottom_of_a_long_list() {
+        let mut draw = trace();
+        draw(&[(Move, 210.)]);
+        assert_eq!(draw(&[]).2, 0.);
+        let (logical, painted, clipped) = draw(&[(Move, 260.)]);
+        assert_eq!((logical, painted), (22., 72.));
+        assert_eq!(clipped, 0.);
+    }
+
+    #[test]
+    fn an_explicit_return_move_before_up_still_counts_for_velocity() {
+        for same_frame in [false, true] {
+            let mut draw = trace();
+            draw(&[(Move, 276.)]);
+            draw(&[(Move, 252.)]);
+            let mut reverse = vec![(Move, 236.), (Move, 252.)];
+            if same_frame {
+                reverse.push((End, 252.));
+            }
+            assert_eq!(draw(&reverse).0, 30.);
+            if !same_frame {
+                assert_eq!(draw(&[(End, 252.)]).0, 30.);
+            }
+            let next = draw(&[]).0;
+            assert!(next <= 30., "same_frame={same_frame}, next={next}");
+        }
+    }
 }

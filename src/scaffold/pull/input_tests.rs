@@ -370,3 +370,23 @@ fn a_fling_into_the_bottom_emits_once_and_rebound_frames_are_silent() {
         }
     }
 }
+
+#[test]
+fn catching_a_touch_fling_and_lifting_without_motion_keeps_it_stopped() {
+    use egui::TouchPhase::{End, Move, Start};
+    let ctx = Context::default();
+    frame_at(&ctx, vec![], Some(0.));
+    frame_at(&ctx, touch_input(at(320.), Start), Some(0.01));
+    frame_at(&ctx, touch_input(at(300.), Move), Some(0.03));
+    let up = frame_at(&ctx, touch_input(at(280.), End), Some(0.05));
+    assert!(up.velocity < 0. && up.spline.is_some());
+    let moving = frame_at(&ctx, vec![], Some(0.066));
+    assert!(moving.offset > up.offset);
+    let held = frame_at(&ctx, touch_input(at(240.), Start), Some(0.082));
+    assert_eq!(held.offset, moving.offset);
+    assert_eq!(held.velocity, 0.);
+    let lifted = frame_at(&ctx, touch_input(at(240.), End), Some(0.098));
+    assert_eq!(lifted.velocity, 0.);
+    assert_eq!(frame_at(&ctx, vec![], Some(0.3)).offset, held.offset);
+    assert!(take_haptic_events(&ctx).is_empty());
+}

@@ -96,6 +96,7 @@ pub(crate) enum Host {
     Root,
     Nearest,
     Pane(Rect),
+    Window(Rect),
 }
 
 impl Host {
@@ -112,6 +113,15 @@ impl Host {
         match self {
             Self::Pane(rect) => Some(rect),
             _ => None,
+        }
+    }
+
+    // A native window keeps a viewport-wide input barrier even when the
+    // visible dialog and dim layer are inset by the caption and borders.
+    pub(super) fn client(self) -> Option<Rect> {
+        match self {
+            Self::Window(rect) => Some(rect),
+            _ => self.pane(),
         }
     }
 
@@ -144,13 +154,13 @@ impl Host {
 
     pub(crate) fn sheet_opener(self, ctx: &Context, layer: LayerId) -> Option<Id> {
         let id = ctx.memory(|memory| memory.focused())?;
-        if self.pane().is_some() {
-            let response = ctx.read_response(id)?;
-            if response.layer_id == layer || !self.includes(ctx, &response) {
-                return None;
-            }
-            ctx.memory_mut(|memory| memory.surrender_focus(id));
+        let response = ctx.read_response(id)?;
+        if response.layer_id == layer || !self.includes(ctx, &response) {
+            return None;
         }
+        // The viewport modal barrier starts on the next pass. A synchronous
+        // close can also restore the opener on this very pass before a reopen.
+        ctx.memory_mut(|memory| memory.surrender_focus(id));
         Some(id)
     }
 
@@ -250,6 +260,8 @@ impl Dialog<'_> {
     /// scaffold's bars and body, leaving its siblings interactive. Without
     /// a scaffold this falls back to the viewport. Keep the owner UI stable
     /// while open and during exit, including across pane resizes.
+    /// [Self::window] uses the owner's [crate::WindowComponentFrame] for
+    /// placement and rectangular clipping, retaining taps in the padding.
     pub fn show_in_ui<R>(
         mut self,
         ui: &Ui,
@@ -259,23 +271,60 @@ impl Dialog<'_> {
         let ctx = ui.ctx();
         // Detached modal UIs cannot see the owner's layout or direction tag.
         self.rtl = crate::controls::reading_rtl(ui);
-        if !self.window
+        let window = ctx.screen_rect();
+        let frame = self
+            .window
+            .then(|| crate::WindowComponentFrame::of(ui))
+            .flatten();
+        if let Some(frame) = frame {
+            self.host = Host::Window(frame.bounds(window));
+        } else if !self.window
             && let Some(pane) = self.host.resolve(ui, &mut self.id)
         {
+            self.host = Host::Pane(pane);
+        }
+        if let Some(pane) = self.host.client() {
             if !pane.is_positive() {
+                if self.window {
+                    self.id = crate::list_popup::viewport_key(ctx, self.id);
+                }
                 return self.hidden_pane(ctx, *open);
             }
-            self.host = Host::Pane(pane);
             // Insets describe obstruction at the window edges. A caption
             // or keyboard outside the pane has already been accounted for.
-            let window = ctx.screen_rect();
             let start = pane.min - window.min;
             let end = window.max - pane.max;
             self.horizontal_insets =
                 (self.horizontal_insets - vec2(start.x, end.x)).max(Vec2::ZERO);
             self.vertical_insets = (self.vertical_insets - vec2(start.y, end.y)).max(Vec2::ZERO);
         }
-        self.show_open(ctx, open, content)
+        let dismissible = self.dismissible;
+        self.show_open(ctx, open, |ui| match frame {
+            Some(frame) => {
+                let corner = ctx.input(|i| {
+                    i.pointer.button_clicked(egui::PointerButton::Primary)
+                        && i.pointer
+                            .interact_pos()
+                            .is_some_and(|p| frame.clipped_corner(window, p))
+                }) && ctx
+                    .interaction_snapshot(|hits| hits.clicked)
+                    .and_then(|id| ctx.read_response(id))
+                    .is_some_and(|hit| hit.layer_id == ui.layer_id());
+                let dismiss =
+                    corner && dismissible && !ctx.input(crate::controls::pointer_cancelled);
+                // Keep the same layout and enabled appearance. Suppress only
+                // this layer's clipped tap, leaving higher popups untouched.
+                let inner = {
+                    let _guard = corner.then(|| crate::list_popup::isolate_input(ctx));
+                    frame.scope(ui, content).inner
+                };
+                if dismiss {
+                    ui.close();
+                }
+                inner
+            }
+            None => content(ui),
+        })
     }
 
     fn hidden_pane<R>(self, ctx: &Context, open: bool) -> DialogResponse<R> {
@@ -289,7 +338,7 @@ impl Dialog<'_> {
                 layer,
                 pass: ctx.cumulative_pass_nr(),
                 open: false,
-                local: true,
+                local: self.host.pane().is_some(),
             }
             .register(ctx);
             if open {

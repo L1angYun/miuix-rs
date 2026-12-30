@@ -20,7 +20,10 @@ use egui::{
     Stroke, TextBuffer, TextEdit, TextureId, Ui, UiBuilder, Vec2, Widget, cache::FramePublisher,
     pos2, scroll_area::ScrollBarVisibility, text::CCursorRange, text_edit::TextEditState, vec2,
 };
-use std::sync::Arc;
+use std::{
+    hash::{BuildHasher, RandomState},
+    sync::Arc,
+};
 
 mod formatted;
 
@@ -676,7 +679,37 @@ fn paint_title(
 // or the caller's state could otherwise restore a password with Undo.
 struct PasswordSession {
     editor: TextEditState,
-    empty: bool,
+    value: PasswordValueKey,
+}
+
+// The native undoer already owns the history. Its public getter clones all
+// snapshots, so use a short-lived cache key to detect model replacements
+// without retaining another plaintext copy. This is only for cache identity.
+#[derive(Clone)]
+struct PasswordValueKey {
+    bytes: usize,
+    tags: [(RandomState, u64); 2],
+}
+
+impl PasswordValueKey {
+    fn new(value: &str) -> Self {
+        Self {
+            bytes: value.len(),
+            tags: std::array::from_fn(|_| {
+                let state = RandomState::new();
+                let tag = state.hash_one(value);
+                (state, tag)
+            }),
+        }
+    }
+
+    fn matches(&self, value: &str) -> bool {
+        self.bytes == value.len()
+            && self
+                .tags
+                .iter()
+                .all(|(state, tag)| state.hash_one(value) == *tag)
+    }
 }
 
 type PasswordSessions = FramePublisher<Id, PasswordSession>;
@@ -685,29 +718,30 @@ fn open_password_session(
     ui: &Ui,
     id: Id,
     external: Option<&TextEditState>,
-    empty: bool,
-) -> TextEditState {
+    value: &str,
+) -> (TextEditState, Option<PasswordValueKey>) {
     let public = external
         .cloned()
         .or_else(|| TextEdit::load_state(ui.ctx(), id))
         .unwrap_or_default();
-    let mut editor = ui
+    // A native blur and refocus can arrive together, leaving both the
+    // viewport and the same editor focused by the time we handle events.
+    let blurred = ui.input(|i| !i.focused || i.events.contains(&egui::Event::WindowFocused(false)));
+    let (mut editor, previous) = ui
         .memory_mut(|m| {
-            if !m.has_focus(id) {
+            if blurred || !m.has_focus(id) {
                 return None;
             }
             m.caches
                 .cache::<PasswordSessions>()
                 .get(&id)
-                // A programmatic clear ends the old history. A user deletion
-                // was already published as empty, so it can still be undone.
-                .filter(|session| session.empty == empty)
-                .map(|session| session.editor.clone())
+                .filter(|session| session.value.matches(value))
+                .map(|session| (session.editor.clone(), Some(session.value.clone())))
         })
         .unwrap_or_default();
     editor.cursor = public.cursor;
     TextEdit::store_state(ui.ctx(), id, editor);
-    public
+    (public, previous)
 }
 
 impl Widget for GlassTextField<'_> {
@@ -848,7 +882,7 @@ impl Widget for GlassTextField<'_> {
                 ui,
                 id,
                 self.state.as_deref(),
-                self.text.is_empty(),
+                self.text,
             ))
         } else {
             if let Some(state) = self.state.as_deref() {
@@ -1173,6 +1207,10 @@ impl Widget for GlassTextField<'_> {
                         .color(label),
                 );
             }
+        } else if has_label {
+            // The floating label is painted separately. Keep its text on the
+            // editor's accessibility events, including in password mode.
+            edit = edit.hint_text(hint::semantics(&child, self.label));
         }
         if custom_height.is_some() || min_lines > 1 || box_height > height {
             // Keep a bounded editor's scroll viewport independent of its label.
@@ -1253,15 +1291,10 @@ impl Widget for GlassTextField<'_> {
             hint::hide(&child, decoration);
         }
         let mut state = preview.map_or(out.state, |preview| preview.state);
-        if let Some(mut public) = public_state {
+        let mut private = None;
+        if let Some((mut public, previous)) = public_state {
             public.cursor = state.cursor;
-            if can_edit && out.response.has_focus() {
-                let session = PasswordSession {
-                    editor: state,
-                    empty: self.text.is_empty(),
-                };
-                ui.memory_mut(|m| m.caches.cache::<PasswordSessions>().set(id, session));
-            }
+            private = Some((state, previous));
             state = public;
         }
         if composing || self.password {
@@ -1338,6 +1371,18 @@ impl Widget for GlassTextField<'_> {
                 ui.output_mut(|o| o.ime = None);
                 ui.ctx().request_repaint();
             }
+        }
+        // Done and custom keyboard actions can release focus. Only publish
+        // history after those actions, even if the same id reopens next frame.
+        if let Some((editor, previous)) = private
+            && can_edit
+            && response.has_focus()
+        {
+            let value = previous
+                .filter(|_| !response.changed())
+                .unwrap_or_else(|| PasswordValueKey::new(self.text));
+            let session = PasswordSession { editor, value };
+            ui.memory_mut(|m| m.caches.cache::<PasswordSessions>().set(id, session));
         }
         if let Some(callback) = self.on_layout {
             let galley_pos = out.galley_pos + translation;

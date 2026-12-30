@@ -4,7 +4,6 @@
 
 use super::super::GlassShape;
 use egui::{Vec2, vec2};
-use std::f32::consts::{FRAC_1_SQRT_2, LN_2};
 
 #[derive(Clone, Copy, Debug)]
 struct Corner {
@@ -14,24 +13,6 @@ struct Corner {
 }
 
 impl Corner {
-    fn new(radius: f32, half: Vec2, extension: f32) -> Self {
-        // Each axis may independently run out of room at a capsule tip.
-        let span = crate::geometry::corner_span(radius, half, extension);
-        let exponent = |length: f32| {
-            if radius <= 0.0 || length <= radius {
-                return 0.0;
-            }
-            let scale = length / radius;
-            let diagonal = (1.0 - FRAC_1_SQRT_2) / scale;
-            (-0.5 * LN_2 / (-diagonal).ln_1p() - 1.0).max(0.0)
-        };
-        Self {
-            radius,
-            span,
-            half_excess: vec2(exponent(span.x), exponent(span.y)),
-        }
-    }
-
     fn distance(self, edge: Vec2) -> f32 {
         let mut outline = -edge.min_elem();
         if edge.x >= self.span.x || edge.y >= self.span.y {
@@ -99,13 +80,18 @@ impl GlassShape {
 
 impl GlassSilhouette {
     pub(super) fn new(shape: GlassShape, size: Vec2, rtl: bool, density: f32) -> Self {
-        let radii = shape.radii(size, rtl);
-        let smooth =
-            shape.extension > 1.0 && radii.iter().any(|&r| r > 0.0 && r < size.max_elem() * 0.5);
-        let size = size * density;
+        let (radii, smooth) = shape.mask_radii(size, rtl);
+        // GlassOverlays.setGlassCorner scales lengths after fitting both axes.
+        // Layer downsampling must not change a near-capsule's exponents.
+        let resolved =
+            crate::geometry::squircle_corners(size, radii, shape.extension).unwrap_or_default();
         Self {
-            size,
-            corners: radii.map(|r| Corner::new(r * density, size * 0.5, shape.extension)),
+            size: size * density,
+            corners: resolved.map(|corner| Corner {
+                radius: corner.radius * density,
+                span: corner.span * density,
+                half_excess: corner.smoothing * 0.5,
+            }),
             smooth,
         }
     }

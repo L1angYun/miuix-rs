@@ -359,7 +359,7 @@ impl<'a> DropdownMenu<'a> {
         let title = self.row.title;
         let row = ui
             .add_enabled_ui(has_items, |ui| {
-                self.row.show(ui, |ui| {
+                self.row.show_with_custom_role(ui, |ui| {
                     crate::preferences::end_actions::dropdown(ui, &value)
                 })
             })
@@ -367,6 +367,9 @@ impl<'a> DropdownMenu<'a> {
         let mut response = row.response;
         // Preference already checked the pointer press before drawing feedback.
         filter_confirmation(ui, &mut response);
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, response.enabled(), title)
+        });
         let id = Popup::default_response_id(&response);
         let ctx = ui.ctx();
         let options = Options {
@@ -380,11 +383,12 @@ impl<'a> DropdownMenu<'a> {
         if let Some(cancel) = self.dialog {
             let owner: &Ui = ui;
             let dialog_id = id.with("dialog");
+            let session = crate::list_popup::viewport_key(ctx, dialog_id);
             const GAP: f32 = 12.;
             const MIN_BUTTON: f32 = 50.;
-            let (was_open, mut button_height) = ctx
-                .data(|d| d.get_temp::<(bool, f32)>(dialog_id))
-                .unwrap_or((false, MIN_BUTTON));
+            let (was_open, mut button_height, mut pending, mut scroll) = ctx
+                .data(|d| d.get_temp::<(bool, f32, bool, Option<Id>)>(session))
+                .unwrap_or((false, MIN_BUTTON, false, None));
             let footer = GAP + button_height;
             let min_list = self.height.min(48.);
             if let Some(previous) = previous {
@@ -392,7 +396,7 @@ impl<'a> DropdownMenu<'a> {
             }
             let mut live = has_items && response.enabled() && (was_open != response.clicked());
             if live && !was_open {
-                ctx.data_mut(|d| d.insert_temp(dialog_id.with("initial-focus"), true));
+                pending = true;
             }
             let result = Dialog::new(self.dialog_title.unwrap_or(title))
                 .id(dialog_id)
@@ -405,11 +409,7 @@ impl<'a> DropdownMenu<'a> {
                 .show_in_ui(owner, &mut live, |ui| {
                     let rows = options.rows();
                     ui.spacing_mut().item_spacing.y = 0.;
-                    if !ui.is_sizing_pass()
-                        && ui
-                            .data_mut(|d| d.remove_temp::<bool>(dialog_id.with("initial-focus")))
-                            .is_some()
-                    {
+                    if !ui.is_sizing_pass() && std::mem::take(&mut pending) {
                         focus_start(ctx, id, &rows);
                     }
                     // OverlayDropdownDialog and WindowDropdownDialog reserve the
@@ -428,6 +428,7 @@ impl<'a> DropdownMenu<'a> {
                         .show(ui, |ui| {
                             draw_options(owner, ui, id, &mut RowList::dialog(&rows), options.colors)
                         });
+                    scroll = Some(list.id);
                     crate::list_popup::paint_thumb(
                         ui,
                         &list,
@@ -465,7 +466,16 @@ impl<'a> DropdownMenu<'a> {
             if result.dismiss_requested {
                 response.request_focus();
             }
-            ctx.data_mut(|d| d.insert_temp(dialog_id, (live, button_height)));
+            // The launcher and its nested scroll area can disappear together
+            // with a viewport, without a final dismiss or exit callback.
+            if live || was_open || scroll.is_some() {
+                crate::list_popup::store_popup_state(
+                    ctx,
+                    session,
+                    (live, button_height, pending, scroll),
+                    [scroll, None],
+                );
+            }
             expanded = live;
         } else {
             // OverlayDropdownPopup is a child of BasicComponent's end-action
@@ -473,7 +483,7 @@ impl<'a> DropdownMenu<'a> {
             // relative to the measured value and arrow, even with a footer.
             let mut anchor = response.clone();
             if row.inner.is_positive() {
-                anchor.interact_rect = row.inner;
+                anchor.rect = row.inner;
             }
             (expanded, activated) = show_options(
                 ui,
@@ -856,7 +866,7 @@ fn show_options(
         *previous = open;
     }
     let mut activated = None;
-    let pending = id.with("miuix.focus");
+    let pending = crate::list_popup::viewport_key(ctx, id.with("miuix.focus"));
     let controlled = popup.visibility.controlled();
     let clicked = !controlled && response.clicked();
     let requested = popup.visibility.requested().unwrap_or(open);
@@ -872,10 +882,10 @@ fn show_options(
         }
         popup = popup.visible(false);
     } else if !open {
-        ctx.data_mut(|d| d.insert_temp(pending, true));
+        crate::list_popup::store_popup_state(ctx, pending, true, [None; 2]);
     }
-    let mut list =
-        (!rows.is_empty()).then(|| RowList::popup(ui, &rows, host.bounds.width().max(0.)));
+    let mut list = (!rows.is_empty())
+        .then(|| RowList::popup(ui, &rows, popup.content_bounds().width().max(0.)));
     if let Some(list) = &list {
         popup = popup.measured_size(list.size);
     }
@@ -1060,6 +1070,81 @@ mod tests {
             assert_eq!(feedback[0].source, id.with((0usize, 2usize)));
             assert_eq!(index, 2);
         }
+    }
+
+    #[test]
+    fn identical_spinner_dialogs_only_expand_in_the_triggering_viewport() {
+        let ctx = Context::default();
+        ctx.set_embed_viewports(false);
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let root = egui::ViewportId::ROOT;
+        let child = egui::ViewportId::from_hash_of("second window");
+        let render = |viewport_id, events| {
+            let mut raw = RawInput {
+                viewport_id,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(440., 600.))),
+                events,
+                ..Default::default()
+            };
+            raw.viewports.entry(child).or_default().parent = Some(root);
+            let mut result = None;
+            let mut index = 0;
+            let _ = ctx.run(raw, |ctx| {
+                // The test drives child frames separately. Keep their hit map
+                // alive across every parent pass, including sizing passes.
+                if viewport_id == root {
+                    ctx.show_viewport_deferred(child, Default::default(), |_, _| {});
+                }
+                // Two custom window roots can use the same logical widget ids.
+                let mut ui = Ui::new(ctx.clone(), Id::new("settings"), egui::UiBuilder::new());
+                result = Some(
+                    SpinnerPreference::new("Mode", &mut index, &["A", "B"])
+                        .window(true)
+                        .dialog("Done")
+                        .show(&mut ui),
+                );
+            });
+            let menu = result.unwrap();
+            assert_eq!(
+                crate::take_window_popup_for(&ctx, viewport_id),
+                menu.expanded
+            );
+            menu
+        };
+        let anchor = render(root, vec![]).response;
+        let pos = anchor.rect.center();
+        let button = |pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        assert!(
+            render(
+                root,
+                vec![Event::PointerMoved(pos), button(true), button(false)]
+            )
+            .expanded
+        );
+        let second = render(child, vec![]);
+        assert_eq!(second.response.id, anchor.id);
+        assert!(!second.expanded);
+        let child_passes = ctx.cumulative_pass_nr_for(child);
+        assert!(child_passes > 0);
+        assert!(render(root, vec![]).expanded);
+        assert_eq!(ctx.cumulative_pass_nr_for(child), child_passes);
+        assert!(
+            render(
+                child,
+                vec![Event::PointerMoved(pos), button(true), button(false)]
+            )
+            .expanded
+        );
+        // Remove the whole child before it gets a close pass. Reusing its
+        // viewport id must not resurrect the old dialog.
+        let _ = ctx.run(RawInput::default(), |_| {});
+        assert_eq!(ctx.cumulative_pass_nr_for(child), 0);
+        assert!(!render(child, vec![]).expanded);
     }
 
     #[test]

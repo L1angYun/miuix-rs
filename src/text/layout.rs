@@ -152,11 +152,33 @@ impl Text<'_> {
         offset.x += self.align.to_factor() * width;
         let baseline = |index: usize| {
             let row = &galley.rows[index];
-            offset.y + row.pos.y + row.glyphs.first().map_or(row.size.y * 0.8, |g| g.pos.y)
+            let first = row.glyphs.first();
+            // A fallback glyph can be vertically centered within the line.
+            // Report the same baseline as a regular glyph on that line, even
+            // if it starts or ends the paragraph without any glyphs at all.
+            if first.is_none_or(|g| {
+                g.font_impl_ascent != g.font_ascent || g.font_impl_height != g.font_height
+            }) && self.family.is_none()
+                && self
+                    .runs
+                    .iter()
+                    .all(|r| r.format.is_none() && !matches!(r.action, Action::Inline(..)))
+                && let Some(section) = galley.job.sections.first()
+                && let Some(y) = style.platform_baseline(ui, &section.format.font_id)
+            {
+                return row.pos.y + y;
+            }
+            offset.y + row.pos.y + first.map_or(row.size.y * 0.8, |g| g.pos.y)
+        };
+        let first_baseline = baseline(0);
+        let last_baseline = if galley.rows.len() == 1 {
+            first_baseline
+        } else {
+            baseline(galley.rows.len() - 1)
         };
         TextLayoutResult {
-            first_baseline: baseline(0),
-            last_baseline: baseline(galley.rows.len() - 1),
+            first_baseline,
+            last_baseline,
             size: vec2(width, height.min(bounds.y)),
             font_size: size,
             offset,
@@ -201,7 +223,7 @@ impl Text<'_> {
             }
             let link = matches!(run.action, Action::Link(_));
             let tint = if link { Palette::of(ui).primary } else { color };
-            let mut part = if self.family.is_some() {
+            let part = if self.family.is_some() {
                 let mut format = TextFormat::simple(font.clone(), tint);
                 format.line_height = Some(style.line_height_for(ui));
                 LayoutJob::single_section(run.text.to_string(), format)
@@ -210,13 +232,8 @@ impl Text<'_> {
             };
             let base = job.text.len();
             job.text.push_str(&part.text);
-            for section in &mut part.sections {
-                // egui applies tracking only between glyphs in one section.
-                // MiSans can insert several sections within one word.
-                let start = section.byte_range.start;
-                if start > 0 && !part.text[..start].ends_with('\n') {
-                    section.leading_space += self.spacing;
-                }
+            job.sections.reserve(part.sections.len());
+            for mut section in part.sections {
                 section.byte_range.start += base;
                 section.byte_range.end += base;
                 let format = &mut section.format;
@@ -229,8 +246,32 @@ impl Text<'_> {
                 if self.strikethrough {
                     format.strikethrough = stroke;
                 }
+                // egui tracks pairs within a section. Restore the gap at
+                // both MiSans shaping boundaries and appended text runs.
+                let Range { start, end } = section.byte_range;
+                if self.spacing != 0. && start < end {
+                    if start > 0
+                        && !job.text[..start].ends_with('\n')
+                        && !job.text[start..].starts_with('\n')
+                    {
+                        section.leading_space += self.spacing;
+                    }
+                    // epaint 0.32 retains the previous glyph across a hard
+                    // break within one section. Start a fresh section so the
+                    // first character on the next line has no leading gap.
+                    for (i, _) in job.text[start..end].match_indices('\n') {
+                        let next = start + i + 1;
+                        if next < end {
+                            let mut line = section.clone();
+                            line.byte_range.end = next;
+                            job.sections.push(line);
+                            section.byte_range.start = next;
+                            section.leading_space = 0.;
+                        }
+                    }
+                }
+                job.sections.push(section);
             }
-            job.sections.extend(part.sections);
         }
         job
     }

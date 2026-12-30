@@ -18,7 +18,9 @@
 //! ```
 
 mod geometry;
+pub(crate) mod insets;
 pub use geometry::*;
+pub use insets::{DisplayCutoutSource, WindowInsets};
 #[cfg(test)]
 mod tests;
 use crate::Palette;

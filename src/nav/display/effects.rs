@@ -59,6 +59,13 @@ impl NavDisplayEffects {
         ..Self::DEFAULT
     };
 
+    /// Opt in to the nearest host's screen radius. Resolve each frame to
+    /// follow density changes. Desktop windows without a host report zero.
+    pub fn with_system_corner_radius(mut self, ui: &Ui) -> Self {
+        self.corner_clip_radius = crate::WindowInsets::nav_system_corner_radius(ui);
+        self
+    }
+
     /// Depth gate independent of the radius and the transition's own clip.
     pub fn should_clip_corners_at(self, depth: f32) -> bool {
         self.enable_corner_clip

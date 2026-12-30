@@ -101,7 +101,6 @@ impl GlassBottomSheetSurface {
             SheetPaint {
                 slot,
                 rect,
-                bottom: rect.bottom(),
                 radius: self.radius,
                 scrim: Color32::TRANSPARENT,
             },
@@ -117,7 +116,6 @@ impl GlassBottomSheetSurface {
             SheetPaint {
                 slot,
                 rect,
-                bottom: rect.bottom(),
                 radius: self.radius,
                 scrim: Color32::TRANSPARENT,
             },
@@ -129,17 +127,10 @@ impl GlassBottomSheetSurface {
         let SheetPaint {
             slot,
             rect,
-            bottom,
             radius,
             scrim,
         } = surface;
-        if !rect.is_positive() {
-            return;
-        }
-        // Use a single backdrop capture for the panel and any upward overscroll.
-        let mut extended = rect;
-        extended.max.y = extended.bottom().max(bottom);
-        if !ui.is_rect_visible(extended) || !extended.intersect(ui.clip_rect()).is_positive() {
+        if !ui.is_rect_visible(rect) || !rect.intersect(ui.clip_rect()).is_positive() {
             return;
         }
         let p = Colors::of(ui);
@@ -159,11 +150,11 @@ impl GlassBottomSheetSurface {
                 .fill(fallback())
                 .backdrop_texture(id)
                 .material(dim.into_iter().chain(self.layers.into_iter().flatten()))
-                .decorate(ui, extended, slot, GlassTarget::Body);
+                .decorate(ui, rect, slot, GlassTarget::Body);
         } else {
             // A prepared texture or solid fallback needs just one shape.
             // Move the contour into the fill instead of cloning it for a layer.
-            let path = shape.contour(extended, false);
+            let path = shape.contour(rect, false);
             if path.len() < 3 {
                 return;
             }
@@ -179,12 +170,11 @@ impl GlassBottomSheetSurface {
             .unwrap_or_else(|| Some(EdgeStroke::middle(p.dark)));
         if let Some(stroke) = stroke
             && stroke.width > 0.
-            && ui.is_rect_visible(rect)
         {
-            // Move the lower stroke below the panel's clip. The extra material
-            // below the natural height must not gain a second pair of side edges.
+            // One uninterrupted pair of side edges. Compose moves the lower
+            // edge one physical pixel past the stroke and bevel, then clips it.
             let mut edge = rect;
-            edge.max.y += (stroke.width + stroke.bevel).max(0.) + 1.;
+            edge.max.y += (stroke.width + stroke.bevel).max(0.) + 1. / ui.pixels_per_point();
             // Draw lighting directly, without a transparent copy of the
             // entire panel underneath it.
             let path = shape.contour(edge, false);

@@ -1,6 +1,83 @@
 <!-- SPDX-License-Identifier: GPL-3.0-only -->
 # 可变符号与改名表
 
+在仓库根目录运行 `cargo run --release --locked -p miuix-desktop -- --page=1` 打开图标页。搜索 `font`，先看到 `Font`，再看到 `FontSizeWeight`。点击搜索结果定位到网格，点击图标预览字重，右键点击图标复制名称。示例按符号名搜索，文档站点的别名只用于文档搜索。
+
+## 在 egui 中使用
+
+[`Symbol::ALL`](../src/symbols.rs) 按名称列出[全部 920 个符号](../src/symbols/outlines.rs)。用 `name()`、`category()` 和 `default_color()` 读取名称、分类和可选的原生颜色。已知名称时直接用 `Symbol::Font`。下面的程序只依赖 [miuix](../README.md#组件库)，离屏绘制一帧。
+
+```rust
+use miuix::{Icon, IconButton, Palette, Symbol, egui, symbols::SymbolWeights};
+
+fn main() {
+    let symbol = Symbol::ALL
+        .iter()
+        .copied()
+        .find(|s| s.name().eq_ignore_ascii_case("font"))
+        .expect("Font");
+    let ctx = egui::Context::default();
+    let _ = ctx.run(Default::default(), |ctx| {
+        Palette::LIGHT.apply(ctx);
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.add(
+                Icon::new(symbol)
+                    .size(28.0)
+                    .weight(SymbolWeights::MEDIUM)
+                    .content_description(symbol.name()),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add(IconButton::symbol(Symbol::Back, "Back"));
+            });
+        });
+    });
+}
+```
+
+[`Icon::new`](../src/icon.rs) 默认继承内容色，按常规字重的宽高比布局。`symbol.widget()` 默认使用 24 点方框和原生颜色，没有原生颜色时用黑色。两者都支持连续字重 150–700，默认 `REGULAR` 为 330，示例的 `MEDIUM` 为 430。预览中的五个快捷值为 250、305、330、430、500，滑块可选到两端。
+
+从右向左阅读时，`IconButton::symbol` 和 `GlassIconButton::new` 会[镜像返回符号](../src/symbols.rs) `Back` 与 `ChevronBackward`。直接使用 `Icon`、`symbol.widget()` 或 `symbol.paint_weighted(...)` 保留目录中的朝向。
+
+## 导出 SVG 与跨帧复用画笔
+
+下面把搜索图标的 SVG 写到标准输出，再用同一支画笔离屏绘制两帧。导出本身无需 egui 上下文。
+
+```rust
+use miuix::{Symbol, egui, symbols::painter::VariableSymbolPainter};
+use std::cell::Cell;
+
+fn main() {
+    let image = Symbol::Search
+        .to_image_vector(330.25)
+        .with_default_size(48.0);
+    println!("{}", image.to_svg());
+
+    let weight = Cell::new(image.weight);
+    let mut brush = VariableSymbolPainter::new(Symbol::Search);
+    brush.set_weight_with(|| weight.get());
+    brush.set_tint(egui::Color32::BLUE);
+    let ctx = egui::Context::default();
+    for value in [330.25, 500.0] {
+        weight.set(value);
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.add(brush.icon().tint(None).content_description("Search"));
+            });
+        });
+    }
+}
+```
+
+[`ImageVector`](../src/symbols/vector.rs) 固定导出时的字重和宽高比。`with_default_size` 设置高度，`to_svg()` 返回单色 SVG 字符串。自行处理 `nodes` 时，保留各轮廓的方向和二次曲线，在同一路径中按非零绕数填充。逐个填充会盖住放大镜的孔。显示名 `Search@330` 省略了小数，缓存时还要区分实际的 `weight`。
+
+[`VariableSymbolPainter`](../src/symbols/painter.rs) 按常规字重计算布局宽度，绘制时才读取字重。回调借用的值须比画笔存活更久。播放动画时，宿主负责更新字重并请求重绘。`icon()` 默认继承内容色，示例用 `tint(None)` 保留画笔的蓝色。`icon().weight(...)` 只覆盖本次绘制。
+
+## B22 新增
+
+[上游 2cbbe81](https://github.com/compose-miuix-ui/miuix/tree/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-icons-symbol) 增加 `Font`，原 919 个条目的轮廓记录没有变化。重新导入这批源码得到的二进制与目录均和仓库文件逐字节相同。
+
+## B21 改名
+
 [上游 45e8c6b](https://github.com/compose-miuix-ui/miuix/commit/45e8c6bcea4263327036d525492ff8d17d427ece) 调整了符号名。[Rust 的 `Symbol`](../src/symbols.rs) 和[图标目录](../src/symbols/outlines.rs)在 B21 使用同一套 919 个名字。图形按字重插值。图标页的英文搜索忽略大小写，Rust 枚举名区分大小写。
 
 升级时，先按旧名查表，再一次性替换。连做两次全局替换会让互换的两个名字指向同一图形。以 [B20](https://github.com/L1angYun/miuix-rs/tree/a6af743a5feded9fcb3a436b7480db78167fea50) 为起点，720 个名字和图形保持不变，199 个原图形换了名字，`Recent` 已移除。对照每个保留符号时，已逐段核对轮廓、字重增量、前进宽度、分类和默认颜色。
@@ -223,13 +300,9 @@
 | `WaterLeakSensorCategory` | `WaterLeakSensor` |
 | `WorldClock` | `ClockFill` |
 
-## B22 新增
-
-[上游 2cbbe81](https://github.com/compose-miuix-ui/miuix/tree/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-icons-symbol) 增加 `Font`，Rust 以 `Symbol::Font` 访问。现有 920 个名称，原 919 个条目的轮廓记录没有变化。重新导入这批源码得到的二进制与目录均和仓库文件逐字节相同。图标示例与上游示例均按符号名检索，文档站点的别名只用于文档搜索。
-
 ## 本地核对
 
-[上游 c27bc93](https://github.com/compose-miuix-ui/miuix/tree/c27bc93ba7b25a4d4e8d75529585e10c2276db52/miuix-icons-symbol) 沿用这 919 个名字。`Battery40Charging` 和 `Battery50Charging` 的轮廓数据相同，导入时保留两个名字。
+`Battery40Charging` 和 `Battery50Charging` 的轮廓数据相同，导入时保留两个名字。
 
 在仓库根目录运行以下命令。第一条使用 Node.js 在临时目录测试同图异名、无效输入和替换 `outlines.rs` 失败后恢复 `outlines.bin` 的行为。第二条检查仓库内的 920 个符号在 150、330 和 700 三个字重下都能绘出非透明像素。
 

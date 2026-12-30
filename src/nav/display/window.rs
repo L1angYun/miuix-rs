@@ -5,13 +5,14 @@
 
 use super::{NavController, NavDisplay, take_discrete_back};
 use crate::nav::{
-    NavBackEvent, NavEntryLifecycle, NavPredictiveBackSession, NavPredictiveBackStream,
+    NavBackEvent, NavBackSample, NavEntryLifecycle, NavPredictiveBackSession,
+    NavPredictiveBackStream,
 };
 use egui::{Context, Id, InputState, ViewportId};
 use std::sync::Arc;
 
 mod handler;
-pub use handler::{NavBackAction, PredictiveBackHandler};
+pub use handler::{NavBackAction, NavBackUpdate, PredictiveBackHandler};
 
 #[cfg(test)]
 mod tests;
@@ -228,11 +229,19 @@ impl WindowNavigationEventBridge {
         nav: &NavController<K>,
         event: NavBackEvent,
     ) -> Option<NavPredictiveBackSession> {
-        if !display.accepts_system_back()
-            || nav.back_stack.len() <= 1
-            || !event.progress.is_finite()
-            || !event.touch_y.is_finite()
-        {
+        self.begin_sample(display, nav, event.into())
+    }
+
+    /// Begin with a source-window sample, optionally including X. Validate
+    /// before claiming the target driver so a malformed start cannot own it.
+    pub fn begin_sample<K: Clone + PartialEq>(
+        &mut self,
+        display: &mut NavDisplay<K>,
+        nav: &NavController<K>,
+        sample: NavBackSample,
+    ) -> Option<NavPredictiveBackSession> {
+        let sample = sample.normalized()?;
+        if !display.accepts_system_back() || nav.back_stack.len() <= 1 {
             return None;
         }
         let density = self.source.native_density()?;
@@ -241,8 +250,8 @@ impl WindowNavigationEventBridge {
         }
         let session = display.predictive_session()?;
         let mut stream = NavPredictiveBackStream::new(session);
-        let gesture = stream.sample(event, density)?;
-        display.set_prediction(gesture);
+        let gesture = stream.sample(sample, density);
+        display.set_prediction(gesture, stream.gesture);
         let lease = Arc::new(self.source.clone());
         display.window_gesture = Some(Arc::downgrade(&lease));
         self.active = Some((stream, lease));
@@ -257,6 +266,16 @@ impl WindowNavigationEventBridge {
         session: NavPredictiveBackSession,
         display: &mut NavDisplay<K>,
         event: NavBackEvent,
+    ) -> bool {
+        self.progress_sample(session, display, event.into())
+    }
+
+    /// Forward absolute source positions, using the source DPI for motion.
+    pub fn progress_sample<K: Clone + PartialEq>(
+        &mut self,
+        session: NavPredictiveBackSession,
+        display: &mut NavDisplay<K>,
+        sample: NavBackSample,
     ) -> bool {
         let Some((stream, _)) = &mut self.active else {
             return false;
@@ -276,10 +295,11 @@ impl WindowNavigationEventBridge {
             self.target.repaint();
             return false;
         };
-        let Some(gesture) = stream.sample(event, density) else {
+        let Some(sample) = sample.normalized() else {
             return false;
         };
-        if display.set_prediction(gesture) {
+        let gesture = stream.sample(sample, density);
+        if display.set_prediction(gesture, stream.gesture) {
             self.target.repaint();
         }
         true

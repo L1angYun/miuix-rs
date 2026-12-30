@@ -27,7 +27,7 @@ impl NavTransitionSource {
         self.frame_for_surface(
             lifecycle,
             entry,
-            (host, NavExpandOptions::default()),
+            (host, NavExpandOptions::default(), None),
             progress,
             returning,
             live,
@@ -38,25 +38,50 @@ impl NavTransitionSource {
         &self,
         lifecycle: &mut NavLifecycle,
         entry: egui::Id,
-        (host, mut options): (Rect, NavExpandOptions),
+        (host, mut options, local): (Rect, NavExpandOptions, Option<TSTransform>),
         progress: f32,
         returning: bool,
         live: Option<&Self>,
     ) -> Option<NavExpandFrame> {
-        let landing =
-            lifecycle.return_bounds(entry, self.anchor, returning, live.map(|s| s.bounds));
+        // A display caches return placements relative to its own origin. A
+        // moving ancestor must not shift the last known landing site when
+        // the source disappears. The low-level frame API uses window space.
+        let transform = local.unwrap_or_default();
+        let landing = lifecycle.return_bounds_with(entry, self.anchor, returning, || {
+            let s = live?.bounds;
+            Some(
+                NavExpandSourceBounds::new(transform * s.full, transform * s.visible)
+                    .with_live_visibility(s.is_live_visible),
+            )
+        });
         let bounds = if returning {
             landing
         } else {
+            // A bound display can remeasure its live source even on push.
+            // Explicit window frames preserve the caller's pressed origin.
+            let source = if local.is_some() {
+                live.unwrap_or(self)
+            } else {
+                self
+            };
+            let full = transform * source.bounds.full;
             Some(
-                NavExpandSourceBounds::new(self.bounds.full, self.bounds.full)
+                NavExpandSourceBounds::new(full, full)
                     .with_live_visibility(live.is_some_and(|s| s.bounds.is_live_visible)),
             )
-        };
+        }
+        .map(|mut s| {
+            if local.is_some() {
+                s.full = s.full.translate(host.min.to_vec2());
+                s.visible = s.visible.translate(host.min.to_vec2());
+            }
+            s
+        });
         // NavTransitionAnchor.corners follows the live source even when
         // the opening bounds still refer to the originally pressed card.
         // Use the same shape as the outline drawn by NavExpansion.
         if let NavSourceShape::Corners(corners) = live.unwrap_or(self).shape {
+            let corners = corners.map(|r| r * transform.scaling);
             options.source_corners = Some(corners);
             options.source_radius = corners.into_iter().fold(0., f32::max);
         }
@@ -119,6 +144,17 @@ impl NavExpansion<'_> {
         background: Color32,
         content: impl FnOnce(&mut Ui) -> R,
     ) -> Option<R> {
+        self.show_with_scale(layer, ui, background, 1., content)
+    }
+
+    pub(super) fn show_with_scale<K, R>(
+        &self,
+        layer: &NavLayer<'_, K>,
+        ui: &mut Ui,
+        background: Color32,
+        source_scale: f32,
+        content: impl FnOnce(&mut Ui) -> R,
+    ) -> Option<R> {
         let frame = &self.frame;
         let viewport = frame.host;
         let Some(color) = nav_expansion_container_color(Some(background), Some(self.source.color))
@@ -177,10 +213,17 @@ impl NavExpansion<'_> {
                 frame.page_alpha,
             );
         }
-        let outline =
-            self.source
-                .shape
-                .morph_cached(ui.ctx(), frame, self.squircle, ui.pixels_per_point());
+        // Recordings stay in window coordinates for replay. Only the
+        // silhouette's absolute radii need converting to painter points.
+        let adjusted;
+        let shape = match self.source.shape {
+            NavSourceShape::Corners(radii) if source_scale != 1. => {
+                adjusted = NavSourceShape::Corners(radii.map(|r| r * source_scale));
+                &adjusted
+            }
+            _ => &self.source.shape,
+        };
+        let outline = shape.morph_cached(ui.ctx(), frame, self.squircle, ui.pixels_per_point());
         (self.filter)(&painter, start, &outline, frame.container_alpha);
         Some(result)
     }

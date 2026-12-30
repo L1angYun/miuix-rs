@@ -2,6 +2,7 @@
 
 //! Keep the native title strip outside both the page stack and its transforms.
 use crate::{Gallery, Result};
+use egui::emath::TSTransform;
 use egui::{Context, Frame, Id, LayerId, Order, TextureHandle, Ui, UiBuilder};
 use miuix::{MIUIX_CAPTION_BAR_HEIGHT, MiuixCaptionBar, Palette, WindowAction, WindowResizeEdge};
 use tauri_runtime::ResizeDirection;
@@ -127,25 +128,76 @@ fn logo(ctx: &Context) -> TextureHandle {
 }
 
 pub(crate) fn show(ctx: &Context, gallery: &mut Gallery, maximized: bool) -> Option<WindowAction> {
+    show_caption(ctx, gallery, maximized, CaptionSpace::install(ctx))
+}
+
+#[derive(Clone, Copy)]
+struct CaptionSpace {
+    layer: LayerId,
+    to_screen: TSTransform,
+}
+
+impl CaptionSpace {
+    fn install(ctx: &Context) -> Self {
+        // The caption is a sibling of App in the desktop sample. Use the
+        // owner's platform density, even when App has its own density scale.
+        let layer = LayerId::new(Order::Middle, Id::new("miuix-window-caption"));
+        let to_screen = TSTransform::from_scaling(ctx.zoom_factor().recip());
+        ctx.set_transform_layer(layer, to_screen);
+        Self { layer, to_screen }
+    }
+
+    // A WM_SIZE and a button press can arrive before the next layout. The
+    // previous caption widgets are in platform points, anchored at the right.
+    // Translate those hits only. The new layout already uses the new width.
+    fn align_press(self, ctx: &Context, screen: egui::Rect, pos: egui::Pos2) -> bool {
+        if !screen.contains(pos) {
+            return false;
+        }
+        let old_width = ctx.input(|i| {
+            (i.screen_rect.width() * i.pixels_per_point).round()
+                / i.viewport().native_pixels_per_point.unwrap_or(1.)
+        });
+        let shift = screen.width() - old_width * self.to_screen.scaling;
+        // When the window grows, the new left portion is also draggable.
+        // Keep it over the start of the previous title instead of a gap.
+        let dx = shift.min(pos.x - screen.left());
+        if dx == 0. {
+            return false;
+        }
+        let mut hit = self.to_screen;
+        hit.translation.x = dx;
+        ctx.set_transform_layer(self.layer, hit);
+        true
+    }
+}
+
+fn show_caption(
+    ctx: &Context,
+    gallery: &mut Gallery,
+    maximized: bool,
+    space: CaptionSpace,
+) -> Option<WindowAction> {
+    let ppp = ctx.pixels_per_point();
+    let native = ctx.native_pixels_per_point().unwrap_or(1.);
     let strip = egui::TopBottomPanel::top("title-space")
         .frame(Frame::NONE)
-        .exact_height(MIUIX_CAPTION_BAR_HEIGHT)
+        .exact_height((MIUIX_CAPTION_BAR_HEIGHT * native).round() / ppp)
         .show(ctx, |_| {})
         .response
         .rect;
     gallery.show(ctx);
-    let id = Id::new("miuix-window-caption");
+    let strip = space.to_screen.inverse() * strip;
     let mut ui = Ui::new(
         ctx.clone(),
-        id,
-        UiBuilder::new()
-            .layer_id(LayerId::new(Order::Middle, id))
-            .max_rect(strip),
+        space.layer.id,
+        UiBuilder::new().layer_id(space.layer).max_rect(strip),
     );
     ui.set_clip_rect(strip);
     let colors = Palette::of(&ui);
     let logo = logo(ctx);
     MiuixCaptionBar::new()
+        .height(strip.height())
         .maximized(maximized)
         .color(colors.surface)
         .dark(colors.dark)
@@ -159,19 +211,26 @@ pub(crate) fn show(ctx: &Context, gallery: &mut Gallery, maximized: bool) -> Opt
         .and_then(|bar| bar.action)
 }
 
-/// Native operations run once per frame, outside egui's repeatable layout pass.
-pub(super) fn render(
-    window: &tauri::Window,
+fn caption_frame(
     ctx: &Context,
     mut raw: egui::RawInput,
     gallery: &mut Gallery,
-    state: &mut State,
-) -> Result<egui::FullOutput> {
-    let Some(maximized) = state.maximized_if_visible(window)? else {
-        return Ok(ctx.run(raw, |ctx| gallery.show(ctx)));
+    maximized: bool,
+) -> (
+    egui::FullOutput,
+    Option<ResizeDirection>,
+    Option<WindowAction>,
+) {
+    // Hit testing in Context::run uses the previous frame's widget rects.
+    // Commit the new transform before the first press at a changed zoom.
+    let space = CaptionSpace::install(ctx);
+    let border = if maximized {
+        0.
+    } else {
+        5. * space.to_screen.scaling
     };
-    let border = if maximized { 0. } else { 5. };
     let mut resize = None;
+    let mut press = None;
     // The system owns a press on a resize grip. Never also send it to a
     // caption control, navigation gesture or the page immediately beneath it.
     if let Some(screen) = raw.screen_rect {
@@ -182,17 +241,23 @@ pub(super) fn render(
                 pressed: true,
                 ..
             } = event
-                && let Some(dir) = direction(WindowResizeEdge::hit_test(screen, *pos, border))
             {
-                resize = Some(dir);
-                return false;
+                if let Some(dir) = direction(WindowResizeEdge::hit_test(screen, *pos, border)) {
+                    resize = Some(dir);
+                    return false;
+                }
+                press = Some((screen, *pos));
             }
             true
         });
     }
+    let shifted = press.is_some_and(|(screen, pos)| space.align_press(ctx, screen, pos));
     let mut action = None;
     let output = ctx.run(raw, |ctx| {
-        action = show(ctx, gallery, maximized).or(action);
+        if shifted {
+            ctx.set_transform_layer(space.layer, space.to_screen);
+        }
+        action = show_caption(ctx, gallery, maximized, space).or(action);
         let cursor = ctx.input(|i| {
             i.pointer.hover_pos().and_then(|pos| {
                 WindowResizeEdge::hit_test(i.screen_rect(), pos, border).cursor_icon()
@@ -202,6 +267,21 @@ pub(super) fn render(
             ctx.set_cursor_icon(cursor);
         }
     });
+    (output, resize, action)
+}
+
+/// Native operations run once per frame, outside egui's repeatable layout pass.
+pub(super) fn render(
+    window: &tauri::Window,
+    ctx: &Context,
+    raw: egui::RawInput,
+    gallery: &mut Gallery,
+    state: &mut State,
+) -> Result<egui::FullOutput> {
+    let Some(maximized) = state.maximized_if_visible(window)? else {
+        return Ok(ctx.run(raw, |ctx| gallery.show(ctx)));
+    };
+    let (output, resize, action) = caption_frame(ctx, raw, gallery, maximized);
     // Wry handles commands issued on the event thread synchronously. They
     // need not pass through Host::on_event before the next egui pass.
     if resize.is_some() || action.is_some() {
@@ -351,6 +431,161 @@ mod tests {
             assert_eq!(direction(edge), Some(expected));
         }
         assert!(direction(E::None).is_none());
+    }
+
+    struct Owner {
+        ctx: Context,
+        gallery: Gallery,
+        input: crate::Input,
+        width: f32,
+    }
+
+    impl Owner {
+        fn new() -> Self {
+            let ctx = Context::default();
+            Self {
+                gallery: Gallery::new(&ctx, false),
+                ctx,
+                input: crate::Input::default(),
+                width: 600.,
+            }
+        }
+
+        fn frame(
+            &mut self,
+            native: f32,
+            zoom: f32,
+            maximized: bool,
+            pointer: Option<(f32, bool)>,
+        ) -> (Option<ResizeDirection>, Option<WindowAction>) {
+            let size = [
+                (self.width * native).round() as u32,
+                (840. * native).round() as u32,
+            ];
+            let time = self.ctx.cumulative_frame_nr() as f64 / 60.;
+            let mut raw = self.input.take_zoomed(&self.ctx, size, native, time, zoom);
+            if let Some((from_right, pressed)) = pointer {
+                let pos = pos2(self.width - from_right, 16.) / zoom;
+                raw.events.extend([
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]);
+            }
+            let (out, resize, action) = caption_frame(&self.ctx, raw, &mut self.gallery, maximized);
+            let strip =
+                egui::containers::panel::PanelState::load(&self.ctx, Id::new("title-space"))
+                    .unwrap()
+                    .rect;
+            assert_eq!(out.pixels_per_point, native * zoom);
+            assert!((strip.bottom() * out.pixels_per_point - (32. * native).round()).abs() < 0.05);
+            // Check the transformed paint output, not just the panel reservation.
+            let icon = logo(&self.ctx).id();
+            let painted = out
+                .shapes
+                .iter()
+                .find(|s| s.shape.texture_id() == icon)
+                .unwrap();
+            let width = painted.shape.visual_bounding_rect().width() * out.pixels_per_point;
+            assert!((width - 18. * native).abs() < 0.05);
+            let layer = LayerId::new(Order::Middle, Id::new("miuix-window-caption"));
+            assert_eq!(
+                self.ctx
+                    .layer_transform_to_global(layer)
+                    .unwrap_or_default()
+                    .translation,
+                egui::Vec2::ZERO,
+                "input translation must not move painting or the next pass"
+            );
+            (resize, action)
+        }
+    }
+
+    #[test]
+    fn first_press_after_client_width_and_dpi_change_tracks_the_right_edge() {
+        let mut owner = Owner::new();
+        owner.frame(1.25, 0.8, false, None);
+        // x=526 used to be maximize. x=528 used to be close.
+        for (width, dpi, zoom, from_right, expected) in [
+            (550., 1.5, 1.1, 24., WindowAction::Close),
+            (600., 1.25, 0.8, 72., WindowAction::Maximize),
+            (840., 1.25, 0.8, 116., WindowAction::Minimize),
+        ] {
+            owner.width = width;
+            assert_eq!(
+                owner.frame(dpi, zoom, false, Some((from_right, true))),
+                (None, None)
+            );
+            assert_eq!(
+                owner.frame(dpi, zoom, false, Some((from_right, false))),
+                (None, Some(expected))
+            );
+        }
+    }
+
+    #[test]
+    fn growing_the_caption_keeps_the_first_title_drag_on_the_left() {
+        let mut owner = Owner::new();
+        owner.frame(1.25, 1., false, None);
+        owner.width = 840.;
+        assert_eq!(
+            owner.frame(1.5, 1., false, Some((808., true))),
+            (None, None)
+        );
+        let time = owner.ctx.cumulative_frame_nr() as f64 / 60.;
+        let mut raw = owner
+            .input
+            .take_zoomed(&owner.ctx, [1260, 1260], 1.5, time, 1.);
+        raw.events.push(Event::PointerMoved(pos2(72., 16.)));
+        let (_, resize, action) = caption_frame(&owner.ctx, raw, &mut owner.gallery, false);
+        assert_eq!((resize, action), (None, Some(WindowAction::Drag)));
+    }
+
+    #[test]
+    fn caption_tracks_each_owner_dpi_and_ignores_app_zoom_on_the_first_press() {
+        let mut main = Owner::new();
+        let mut child = Owner::new();
+        main.frame(1.25, 1., false, None);
+        child.frame(1.5, 1., true, None);
+        // The close button always occupies the last 46 native points.
+        let idle = (None, None);
+        assert_eq!(main.frame(1.25, 0.8, false, Some((41., true))), idle);
+        assert_eq!(child.frame(1.5, 1.1, true, Some((49., true))), idle);
+        assert_eq!(
+            main.frame(1.25, 0.8, false, Some((41., false))),
+            (None, Some(WindowAction::Close))
+        );
+        assert_eq!(
+            child.frame(1.5, 1.1, true, Some((49., false))),
+            (None, Some(WindowAction::Restore))
+        );
+        // Moving to a fractional DPI and resetting zoom in one frame
+        // must remove the old transform and round the strip to 42 pixels.
+        assert_eq!(main.frame(1.3, 1., false, Some((44., true))), idle);
+        assert_eq!(
+            main.frame(1.3, 1., false, Some((44., false))),
+            (None, Some(WindowAction::Close))
+        );
+    }
+
+    #[test]
+    fn resize_grip_uses_native_points_and_disappears_while_maximized() {
+        let mut owner = Owner::new();
+        owner.frame(2., 0.8, false, None);
+        assert_eq!(
+            owner.frame(2., 0.8, false, Some((4.5, true))),
+            (Some(ResizeDirection::East), None)
+        );
+        owner.frame(2., 0.8, false, Some((4.5, false)));
+        assert_eq!(owner.frame(2., 0.8, true, Some((4.5, true))), (None, None));
+        assert_eq!(
+            owner.frame(2., 0.8, true, Some((4.5, false))),
+            (None, Some(WindowAction::Close))
+        );
     }
 
     #[test]

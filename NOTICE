@@ -12,10 +12,20 @@ The original Miuix source is licensed under Apache License 2.0.
 The original license is included at licenses/Apache-2.0.txt. Changes include
 Rust implementations of rendering, state, interactions, and Tauri integration.
 
-The 919 variable symbols under src/symbols are a binary conversion
+The 920 variable symbols under src/symbols are a binary conversion
 of the upstream miuix-icons-symbol module. The Rust renderer reconstructs
 the paths and interpolates the weights. The example layouts, motion curves,
 material shaders and preference controls adapt the corresponding upstream
 Kotlin sources at the revision above. desktop/assets/blur_test.webp is the
 unchanged example resource from example/shared/src/commonMain/composeResources/
 drawable/blur_test.webp. No system font files are distributed.
+
+The touch scroll spline in src/scaffold/fling.rs adapts FlingCalculator
+and SplineBasedDecay from AndroidX Compose Animation for Rust.
+Copyright 2020 The Android Open Source Project, Apache License 2.0.
+https://github.com/androidx/androidx/tree/androidx-main/compose/animation/animation/src/commonMain/kotlin/androidx/compose/animation
+
+The press fade in src/actions.rs uses the underdamped envelope from
+AndroidX Compose Animation Core, SpringEstimation.kt, adapted for Rust.
+Copyright 2020 The Android Open Source Project, Apache License 2.0.
+https://github.com/androidx/androidx/blob/androidx-main/compose/animation/animation-core/src/commonMain/kotlin/androidx/compose/animation/core/SpringEstimation.kt

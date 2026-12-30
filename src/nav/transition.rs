@@ -326,3 +326,44 @@ impl NavTransitionSpec {
         }
     }
 }
+
+/// The current page in its host's coordinate system. The key is borrowed
+/// from the retained entry, including while it exits the logical stack.
+/// See [super::NavDisplay::show_with_context] and [super::NavDisplay::transition_context].
+#[derive(Debug)]
+pub struct NavTransitionContext<'a, K> {
+    pub scope: NavTransitionScope,
+    pub route_key: &'a K,
+    /// Local pointer samples in host points.
+    pub swipe: Option<super::NavSwipeGesture>,
+    /// Absolute predictive-back coordinates in the source window's physical
+    /// pixels. Displacement-only sessions expose only `scope.gesture`.
+    pub predictive: Option<super::NavBackGesture>,
+    /// Horizontal reading order, independently of the physical swipe policy.
+    pub layout_direction: egui::Direction,
+    pub(super) host_scale: f32,
+}
+
+impl<K> NavTransitionContext<'_, K> {
+    /// Top left of the whole host in window points, before moving this page.
+    pub fn layout_position_in_window(&self) -> egui::Pos2 {
+        self.scope.bounds.min
+    }
+
+    /// Convert an egui window position to points relative to the host origin.
+    /// This undoes ancestor scale and translation, without mirroring for RTL
+    /// or clipping offscreen anchors. Invalid or singular transforms return None.
+    pub fn window_to_local(&self, position: egui::Pos2) -> Option<egui::Pos2> {
+        let local = window_to_host(self.scope.bounds, self.host_scale)? * position;
+        local.is_finite().then_some(local)
+    }
+}
+
+// Host coordinates start at the full, unshifted page, not its visible clip.
+pub(super) fn window_to_host(bounds: egui::Rect, scale: f32) -> Option<egui::emath::TSTransform> {
+    if scale <= 0. || !scale.is_finite() || !bounds.is_finite() {
+        return None;
+    }
+    let local = egui::emath::TSTransform::new(bounds.min.to_vec2(), scale).inverse();
+    (local.scaling.is_finite() && local.translation.is_finite()).then_some(local)
+}

@@ -39,13 +39,24 @@ pub use item::GlassPopupItem;
 #[cfg(test)]
 mod lifecycle_tests;
 mod stacked;
+mod surface;
 mod transform;
 pub use dropdown::GlassDropdownPopup;
 #[cfg(test)]
 pub(crate) use dropdown::row as dropdown_row;
 pub(crate) use dropdown::{MenuFocus, MenuRows, divider, measure_rows};
+pub use surface::{GlassPopupFrame, GlassPopupPlacement, GlassPopupVisuals};
 pub(crate) use transform::origin;
 pub use transform::{GlassPopupAnchor, GlassPopupFilter, GlassTransformPopup};
+pub use transform::{origin as anchor_bounds, place_glass_popup};
+
+// boundsInWindow clips in the owner's coordinates before applying the layer
+// transform. A wholly scrolled-out trigger still needs a nonempty resting
+// rect for a pending keyboard activation or a transform's closing scale.
+pub(crate) fn clipped_anchor(rect: Rect, clip: Rect) -> Rect {
+    let visible = rect.intersect(clip);
+    if visible.is_positive() { visible } else { rect }
+}
 
 /// Install the host's isolated layer compositor for animated glass menus.
 /// The callback receives an unattenuated group and a blur radius in physical
@@ -125,24 +136,38 @@ impl GlassPopupSizing {
         }
     }
 
-    // GlassPopupSurface rounds the size limits but truncates the available
-    // pixels after subtracting both margins. Never round into the safe area.
-    pub(crate) fn constrained(self, host: Rect, ppp: f32) -> Self {
+    /// Limits for a scrollable menu inside the intersection of the host
+    /// and safe window. Round dimensions to pixels and truncate remaining
+    /// space after both margins. Invalid display scales use one pixel per point.
+    pub fn constrained(self, host: Rect, ppp: f32) -> Self {
+        let sizing = self.sanitized();
+        let ppp = if ppp.is_finite() && ppp > 0. { ppp } else { 1. };
         let limit = |value: f32, extent: f32| {
-            let available = ((extent - 2. * self.safe_margin) * ppp).floor().max(0.) / ppp;
+            let available = ((extent - 2. * sizing.safe_margin) * ppp).floor().max(0.) / ppp;
             value.round_to_pixels(ppp).min(available)
         };
-        let max_width = limit(self.max_width, host.width());
+        let max_width = limit(sizing.max_width, host.width());
         Self {
-            min_width: self.min_width.round_to_pixels(ppp).min(max_width),
+            min_width: sizing.min_width.round_to_pixels(ppp).min(max_width),
             max_width,
-            max_height: limit(self.max_height, host.height()),
-            safe_margin: self.safe_margin,
+            max_height: limit(sizing.max_height, host.height()),
+            safe_margin: sizing.safe_margin,
         }
     }
 
-    pub(crate) fn maximum(self) -> egui::Vec2 {
+    /// Largest panel in logical points, including its content padding.
+    pub fn maximum(self) -> egui::Vec2 {
         vec2(self.max_width, self.max_height)
+    }
+
+    /// Clamp intrinsic content plus padding to the panel limits. Apply
+    /// [Self::constrained] first when the host can shrink or move.
+    pub fn measure(self, intrinsic: egui::Vec2) -> egui::Vec2 {
+        let limits = self.sanitized();
+        vec2(
+            intrinsic.x.max(limits.min_width).min(limits.max_width),
+            intrinsic.y.max(0.).min(limits.max_height),
+        )
     }
 }
 
@@ -593,9 +618,7 @@ impl Picture {
             return rect;
         }
         let paint = ctx.layer_painter(layer).with_clip_rect(popup.host());
-        let glass = popup
-            .surface
-            .corner_radius(egui::lerp(4.0..=popup.radius, t));
+        let glass = popup.face(rect, egui::lerp(4.0..=popup.radius, t));
         let transform = row_transform(self.area, rect);
         let face = |p: &egui::Painter| {
             p.add(glass.popup_face(p, self.palette, rect));
@@ -627,6 +650,7 @@ pub struct GlassPopup<'a> {
     anchor: &'a Response,
     align: RectAlign,
     surface: GlassSurface,
+    resolve_surface: std::cell::Cell<Option<surface::Resolve<'a>>>,
     width: Option<f32>,
     sizing: GlassPopupSizing,
     rtl: bool,
@@ -644,6 +668,7 @@ impl<'a> GlassPopup<'a> {
             anchor,
             align: RectAlign::BOTTOM_END,
             surface: GlassSurface::new(),
+            resolve_surface: std::cell::Cell::default(),
             width: None,
             sizing: GlassPopupSizing::default(),
             rtl: false,
@@ -697,7 +722,7 @@ impl<'a> GlassPopup<'a> {
         let origin = self.origin().translate(vec2(0., gap));
         let edge = self.edge();
         let margin = self.sizing.safe_margin;
-        move |size| transform::place(origin, host, size, edge, false, margin)
+        move |size| place_glass_popup(origin, host, size, edge, false, margin).rect
     }
     // GlassPopupSurface records the foreground in pixel-aligned coordinates,
     // then translates the whole layer by the fractional part of its position.
@@ -743,7 +768,27 @@ impl<'a> GlassPopup<'a> {
     }
     pub fn surface(mut self, surface: GlassSurface) -> Self {
         self.surface = surface;
+        self.resolve_surface = std::cell::Cell::default();
         self
+    }
+
+    /// Resolve the surface from the animated panel geometry at paint time,
+    /// including during exit. The callback belongs only to this layout pass.
+    /// See [GlassPopupVisuals] for a software backdrop example.
+    pub fn surface_with(self, resolve: impl FnOnce(GlassPopupFrame) -> GlassSurface + 'a) -> Self {
+        self.resolve_surface.set(Some(Box::new(resolve)));
+        self
+    }
+
+    fn face(&self, rect: Rect, corner_radius: f32) -> GlassSurface {
+        let frame = GlassPopupFrame {
+            rect,
+            corner_radius: corner_radius.max(0.),
+        };
+        self.resolve_surface
+            .take()
+            .map_or(self.surface, |resolve| resolve(frame))
+            .corner_radius(frame.corner_radius)
     }
     pub fn width(mut self, width: f32) -> Self {
         if width.is_finite() {
@@ -939,17 +984,12 @@ impl<'a> GlassPopup<'a> {
                             probe
                         };
                         let intrinsic = probe + self.padding.sum();
-                        let width = self
-                            .width
-                            .unwrap_or(intrinsic.x)
-                            .clamp(limits.min_width, limits.max_width);
-                        ui.set_width(width);
-                        let viewport = if probe.y > 0. {
-                            intrinsic.y.min(height)
-                        } else {
-                            height
-                        };
-                        popup_rows(ui, viewport, self.padding, self.rtl, custom, content)
+                        let panel = limits.measure(vec2(
+                            self.width.unwrap_or(intrinsic.x),
+                            if probe.y > 0. { intrinsic.y } else { height },
+                        ));
+                        ui.set_width(panel.x);
+                        popup_rows(ui, panel.y, self.padding, self.rtl, custom, content)
                     };
                     let (inner, scroll, probe) = if let Some(styles) = options.text_styles {
                         styles.scope(ui, layout).inner
@@ -1161,8 +1201,9 @@ mod tests {
     fn a_short_panel_keeps_the_chosen_edge_even_inside_a_taller_trigger() {
         let host = Rect::from_min_size(Pos2::ZERO, vec2(400., 600.));
         let anchor = Rect::from_min_size(pos2(40., 140.), vec2(180., 92.));
-        let full = transform::place(anchor, host, vec2(200., 64.), Align::Min, false, 12.);
-        let top = transform::align_top(anchor, host, full.height(), 12.);
+        let placement = place_glass_popup(anchor, host, vec2(200., 64.), Align::Min, false, 12.);
+        let full = placement.rect;
+        let top = placement.align_top;
         assert!(anchor.center().y > full.center().y);
         assert_eq!(
             direction_frame(anchor, full, Align::Min, top, 0.).top(),

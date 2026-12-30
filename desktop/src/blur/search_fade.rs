@@ -104,6 +104,7 @@ impl Resolve {
 impl Blur {
     pub(in crate::gpu) fn resolve_search(
         &mut self,
+        generation: &std::sync::Arc<miuix::RenderDevice>,
         device: &Device,
         queue: &Queue,
         captures: &mut Vec<Capture>,
@@ -116,19 +117,13 @@ impl Blur {
         ) {
             return None;
         }
-        if self
-            .search_pipeline
-            .as_ref()
-            .is_some_and(|(format, _)| *format != t.format)
-        {
-            self.search_pipeline = None;
-        }
-        let (_, pipeline) = self.search_pipeline.get_or_insert_with(|| {
-            (
-                t.format,
-                Self::pipeline_for(device, &self.shader, "search_fade", t.format),
-            )
-        });
+        // This Blur owns one immutable shader module and this cache is
+        // dedicated to search_fade, so only the output format varies.
+        let pipeline = self
+            .search_pipelines
+            .get_or_compile(generation, t.format, |&format| {
+                Self::pipeline_for(device, &self.shader, "search_fade", format)
+            })?;
         // No private full-resolution target or extra Gaussian passes. The
         // bind group has the same lifetime as the source screen it samples.
         let pass = t.search_pass.get_or_insert_with(|| {
@@ -319,6 +314,45 @@ mod tests {
                 });
             },
         );
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn switching_search_formats_reuses_only_the_pipeline() -> crate::gpu::Result<()> {
+        let mut gpu = pollster::block_on(crate::gpu::Gpu::new(None))?;
+        let mut blur = Blur::new(&gpu.device);
+        let screen = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [48, 32],
+            pixels_per_point: 1.,
+        };
+        let mut resolve = |format| {
+            blur.targets(
+                &gpu.device,
+                &mut gpu.renderer,
+                &screen,
+                format,
+                super::super::GlassMaterial::Thin(false),
+            );
+            blur.search_fade = Some(Fade {
+                start: 0,
+                end: 1,
+                weights: 0,
+                params: Params::default(),
+            });
+            blur.resolve_search(&gpu.generation, &gpu.device, &gpu.queue, &mut Vec::new())
+                .unwrap()
+        };
+        let rgba = resolve(TextureFormat::Rgba8Unorm);
+        let same = resolve(TextureFormat::Rgba8Unorm);
+        assert_eq!(rgba.pipeline, same.pipeline);
+        assert_eq!(rgba.bind, same.bind);
+        let bgra = resolve(TextureFormat::Bgra8Unorm);
+        let again = resolve(TextureFormat::Rgba8Unorm);
+        assert_ne!(rgba.pipeline, bgra.pipeline);
+        assert_eq!(rgba.pipeline, again.pipeline);
+        // Reusing the old bind group here would sample the retired scene.
+        assert_ne!(rgba.bind, again.bind);
+        Ok(())
     }
 
     #[test]

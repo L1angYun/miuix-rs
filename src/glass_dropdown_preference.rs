@@ -295,13 +295,17 @@ impl<'a> GlassDropdownPreference<'a> {
                     let end = ui
                         .ctx()
                         .graphics_mut(|g| g.entry(ui.layer_id()).next_idx().0);
-                    (rect, start..end)
+                    (
+                        rect,
+                        crate::glass_popup::clipped_anchor(rect, ui.clip_rect()),
+                        start..end,
+                    )
                 };
                 if let Some(draw) = self.row {
                     let mut anchor = None;
                     let response = draw(ui, &mut |ui| anchor = Some(paint_value(ui)));
                     return egui::InnerResponse {
-                        inner: anchor.unwrap_or((response.rect, 0..0)),
+                        inner: anchor.unwrap_or((response.rect, Rect::NOTHING, 0..0)),
                         response,
                     };
                 }
@@ -350,7 +354,7 @@ impl<'a> GlassDropdownPreference<'a> {
                 if let Some(action) = bottom.take() {
                     preference = preference.bottom_action(action);
                 }
-                preference.show(ui, paint_value)
+                preference.show_with_custom_role(ui, paint_value)
             })
             .inner;
         // A caller-supplied row owns its own layout and click targets.
@@ -368,10 +372,10 @@ impl<'a> GlassDropdownPreference<'a> {
         let id = Popup::default_response_id(&response);
         let was_open = Popup::is_id_open(ctx, id);
         let enabled = enabled && response.enabled();
-        let (value_rect, commands) = row.inner;
+        let (value_rect, visible_value, commands) = row.inner;
         let bounds = ctx
             .layer_transform_to_global(response.layer_id)
-            .map_or(value_rect, |transform| transform * value_rect);
+            .map_or(visible_value, |transform| transform * visible_value);
         let mut popup = GlassDropdownPopup::new(&response)
             .row_icons(self.icons)
             .surface(self.surface)
@@ -548,6 +552,50 @@ fn end_action(ui: &mut Ui, value: &str) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_value_tracks_its_own_clip_and_a_missing_value_uses_the_row_end() {
+        use egui::{
+            Align, CentralPanel, Context, Id, Layout, Pos2, RawInput, UiBuilder, pos2, vec2,
+        };
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        for (with_value, right) in [(true, 490.), (false, 280.)] {
+            let mut id = Id::NULL;
+            let mut index = 0;
+            let row = Rect::from_min_max(pos2(right - 160., 120.), pos2(right, 168.));
+            let clip = row.with_max_x(right - 8.);
+            for _ in 0..2 {
+                let raw = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(640., 480.))),
+                    ..Default::default()
+                };
+                let _ = ctx.run(raw, |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        let out = GlassDropdownPreference::new("Sort", &mut index, &["Title"])
+                            .open(true)
+                            .width(200.)
+                            .row(|ui, draw| {
+                                let mut slot = ui.new_child(
+                                    UiBuilder::new()
+                                        .max_rect(row)
+                                        .layout(Layout::right_to_left(Align::Center)),
+                                );
+                                slot.set_clip_rect(clip);
+                                if with_value {
+                                    draw(&mut slot);
+                                }
+                                slot.interact(row, Id::new("custom preference"), Sense::click())
+                            })
+                            .show(ui);
+                        id = Popup::default_response_id(&out.response);
+                    });
+                });
+            }
+            let panel = ctx.viewport(|vp| vp.prev_pass.widgets.get(id).unwrap().rect);
+            assert_eq!(panel.right(), clip.right());
+        }
+    }
 
     #[test]
     fn a_single_value_keeps_the_original_label_borrowed() {

@@ -559,6 +559,71 @@ fn settling_knob_reenters_the_mouse_after_release_but_not_a_touch() {
 }
 
 #[test]
+fn layout_hover_retargets_on_the_next_frame_but_real_moves_retarget_now() {
+    for kind in 0..3 {
+        for (layout, repeat) in [(false, false), (true, false), (true, true)] {
+            let ctx = Context::default();
+            Colors::fixed(false).apply(&ctx);
+            let mut values = [0.25, 0.875];
+            let mut draw = |events, settling: bool| {
+                let output = frame(&ctx, events, |ui| {
+                    if layout && settling {
+                        schedule_pointer_refresh(ui);
+                        if repeat && ui.ctx().current_pass_index() == 0 {
+                            ui.ctx().request_discard("repeat slider layout");
+                        }
+                    }
+                    if kind == 2 {
+                        ui.add(RangeSlider::new(&mut values, 0.0..=1.).width(228.));
+                    } else {
+                        let slider = Slider::new(&mut values[0], 0.0..=1.).width(228.);
+                        ui.add(if kind == 1 { slider.vertical() } else { slider });
+                    }
+                });
+                drawn_thumbs(output)
+                    .into_iter()
+                    .min_by(|a, b| a.0.x.total_cmp(&b.0.x))
+                    .unwrap()
+            };
+            let start = draw(vec![], false).0;
+            let axis = if kind == 1 {
+                vec2(0., -1.)
+            } else {
+                vec2(1., 0.)
+            };
+            let end = start + axis * 55.;
+            draw(vec![Event::PointerMoved(start)], false);
+            draw(press(start), false);
+            draw(vec![], false);
+            for distance in [20., 38., 55.] {
+                draw(vec![Event::PointerMoved(start + axis * distance)], false);
+            }
+            draw(vec![button(end, false)], false);
+            let samples: Vec<_> = (0..10)
+                .map(|_| {
+                    let events = if layout {
+                        vec![]
+                    } else {
+                        vec![Event::PointerMoved(end)]
+                    };
+                    draw(events, true)
+                })
+                .collect();
+            let first_hit = samples
+                .iter()
+                .position(|(center, _)| end.distance(*center) <= 14. * 1.22)
+                .unwrap();
+            let retarget = first_hit + usize::from(layout);
+            // The old spring samples through retarget. The new spring has
+            // zero play time on its first tick, then starts expanding.
+            assert!(samples[retarget - 1].1 > samples[retarget].1);
+            assert_eq!(samples[retarget].1, samples[retarget + 1].1);
+            assert!(samples[retarget + 1].1 < samples[retarget + 2].1);
+        }
+    }
+}
+
+#[test]
 fn last_post_release_mouse_sample_controls_settling_hover() {
     for kind in 0..3 {
         for early_only in [true, false] {
@@ -1910,6 +1975,49 @@ fn disabled_magnets_and_discrete_steps_keep_independent_visible_marks() {
         );
         run(tap(pos2(96., 14.)));
         assert_eq!(value, expected);
+    }
+}
+
+#[test]
+fn single_slider_steps_mirror_the_visual_fraction_before_rounding() {
+    for vertical in [false, true] {
+        for rtl in [false, true] {
+            for reverse in [false, true] {
+                let ctx = Context::default();
+                let draw = |events, mut value| {
+                    let mut finished = false;
+                    frame(&ctx, events, |ui| {
+                        let row =
+                            egui::UiBuilder::new().ui_stack_info(crate::menus::direction_info(rtl));
+                        ui.scope_builder(row, |ui| {
+                            let slider = Slider::new(&mut value, 0.0..=10.)
+                                .width(228.)
+                                .steps(9)
+                                .reverse_direction(reverse);
+                            let out = if vertical { slider.vertical() } else { slider }.show(ui);
+                            finished |= out.finished;
+                        });
+                    });
+                    (value, finished)
+                };
+                let at = |p| if vertical { pos2(14., p) } else { pos2(p, 14.) };
+                // 170 / 200 gives tick 9. The mirrored fraction times ten
+                // is just below 1.5. RTL only changes the horizontal axis.
+                let mirrored = if vertical { !reverse } else { rtl ^ reverse };
+                let (start, offset, off_grid, expected) = if mirrored {
+                    (214., -5., 1.5, 1.)
+                } else {
+                    (14., 5., 8.5, 9.)
+                };
+                draw(vec![], 0.);
+                assert_eq!(draw(tap(at(184.)), 0.), (expected, true));
+                assert_eq!(draw(tap(at(184. + offset)), off_grid), (expected, true));
+                assert_eq!(draw(press(at(start + offset)), 0.), (0., false));
+                let end = at(184. + offset);
+                assert_eq!(draw(vec![Event::PointerMoved(end)], 0.), (expected, false));
+                assert_eq!(draw(vec![button(end, false)], expected), (expected, true));
+            }
+        }
     }
 }
 

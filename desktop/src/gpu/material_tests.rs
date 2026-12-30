@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Exercise the exact shader and uniform writer from the library example.
+
+#[path = "../../../examples/material_wgsl.rs"]
+mod example;
+
+use super::{Gpu, Result};
+use egui::vec2;
+use miuix::{GlassShape, MATERIAL_WGSL};
+use wgpu::{BufferUsages, util::DeviceExt};
+
+const PROBE: &str = r#"
+@group(0) @binding(1) var<storage, read_write> results: array<vec4f>;
+
+@compute @workgroup_size(8, 8)
+fn probe(@builtin(global_invocation_id) id: vec3u) {
+    let p = vec2f(id.xy) + vec2f(0.5);
+    let d = miuix_glass_sdf(p, profile);
+    let g = miuix_glass_gradient(p, profile);
+    results[id.y * u32(profile[0].x) + id.x] = vec4f(d, g, rim_at(p).a);
+    if id.x == 0u && id.y == 0u {
+        let size = profile[0].xy;
+        let radii = vec4f(8.0, 0.0, 12.0, 4.0);
+        results[u32(size.x * size.y)] = vec4f(
+            miuix_silhouette_sdf(vec2f(0.0), size, radii, 0.5),
+            miuix_silhouette_sdf(vec2f(size.x, 0.0), size, radii, 1.0),
+            miuix_silhouette_sdf(size, size, radii, 1.0),
+            miuix_silhouette_sdf(size * 0.5, size, radii, 1.0));
+    }
+}
+"#;
+
+fn probe_source() -> String {
+    let mut source = example::shader_source();
+    source.push_str(PROBE);
+    source
+}
+
+#[test]
+fn material_wgsl_needs_no_bindings_and_composes_with_both_hosts() {
+    use wgpu::naga::{
+        AddressSpace, ArraySize, Scalar, ShaderStage, TypeInner, VectorSize,
+        front::wgsl,
+        valid::{Capabilities, ValidationFlags, Validator},
+    };
+
+    let validate = |source: &str| {
+        let module =
+            wgsl::parse_str(source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
+        Validator::new(ValidationFlags::all(), Capabilities::empty())
+            .validate(&module)
+            .unwrap();
+        module
+    };
+    let bare = validate(MATERIAL_WGSL);
+    assert!(bare.global_variables.is_empty() && bare.entry_points.is_empty());
+    let host = validate(&example::shader_source());
+    assert_eq!(host.global_variables.len(), 1);
+    assert_eq!(host.entry_points.len(), 2);
+    for (stage, name) in [
+        (ShaderStage::Vertex, "triangle"),
+        (ShaderStage::Fragment, "swatch"),
+    ] {
+        assert!(
+            host.entry_points
+                .iter()
+                .any(|e| e.stage == stage && e.name == name)
+        );
+    }
+    let (_, profile) = host
+        .global_variables
+        .iter()
+        .find(|(_, g)| g.name.as_deref() == Some("profile"))
+        .unwrap();
+    assert_eq!(profile.space, AddressSpace::Uniform);
+    let binding = profile.binding.as_ref().unwrap();
+    assert_eq!((binding.group, binding.binding), (0, 0));
+    let TypeInner::Array {
+        base,
+        size: ArraySize::Constant(count),
+        stride,
+    } = &host.types[profile.ty].inner
+    else {
+        panic!("expected an array of profile rows");
+    };
+    assert_eq!(
+        host.types[*base].inner,
+        TypeInner::Vector {
+            size: VectorSize::Quad,
+            scalar: Scalar::F32
+        }
+    );
+    let field = GlassShape::corners(8., 2., 0., 5.)
+        .extension(1.4)
+        .silhouette(vec2(56.5, 24.25), true, 1.75)
+        .unwrap();
+    let rows = field.shader_uniforms();
+    let bytes = example::profile_bytes(&field);
+    assert_eq!(count.get() as usize, rows.len());
+    assert_eq!(*stride as usize, std::mem::size_of_val(&rows[0]));
+    assert_eq!((*stride * count.get()) as usize, bytes.len());
+    assert_eq!(rows[0], [98.875, 42.4375, 1., 0.]);
+    assert_eq!(rows[1], [3.5, 14., 8.75, 0.]);
+    for (value, packed) in rows.as_flattened().iter().zip(bytes.as_chunks::<4>().0) {
+        assert_eq!(value.to_bits(), u32::from_le_bytes(*packed));
+    }
+    validate(&probe_source());
+    // Composition is optional. The production blur still loads unchanged.
+    validate(&[MATERIAL_WGSL, include_str!("../blur.wgsl")].concat());
+}
+
+#[test]
+#[ignore = "requires a wgpu adapter"]
+fn material_wgsl_matches_software_across_corners_and_density() -> Result<()> {
+    let gpu = pollster::block_on(Gpu::new(None))?;
+    let device = &gpu.device;
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("Custom material host"),
+        source: wgpu::ShaderSource::Wgsl(probe_source().into()),
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: None,
+        layout: None,
+        module: &module,
+        entry_point: Some("probe"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let size = (48 * 24 + 1) * 16;
+    let buffer = |usage| {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size,
+            usage,
+            mapped_at_creation: false,
+        })
+    };
+    let output = buffer(BufferUsages::STORAGE | BufferUsages::COPY_SRC);
+    let read = buffer(BufferUsages::MAP_READ | BufferUsages::COPY_DST);
+    let shape = GlassShape::corners(8., 2., 0., 5.).extension(1.4);
+    for (shape, rtl, density) in [
+        (shape, true, 1.5),
+        (shape.extension(1.), false, 1.),
+        (GlassShape::CAPSULE, false, 2.),
+    ] {
+        let field = shape
+            .silhouette(vec2(48., 24.) / density, rtl, density)
+            .unwrap();
+        let bytes = example::profile_bytes(&field);
+        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: &bytes,
+            usage: BufferUsages::UNIFORM,
+        });
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: output.as_entire_binding(),
+                },
+            ],
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(6, 3, 1);
+        }
+        encoder.copy_buffer_to_buffer(&output, 0, &read, 0, size);
+        gpu.queue.submit([encoder.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let slice = read.slice(..);
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+        device.poll(wgpu::PollType::Wait)?;
+        rx.recv()??;
+        {
+            let mapped = slice.get_mapped_range();
+            let (pixels, extra) = mapped.split_at(48 * 24 * 16);
+            // Original SDF at top left: the 12 px tile contributes 3.251624,
+            // the rounded box contributes 8 * (sqrt(2) - 1). The other
+            // samples exercise square, capsule and interior fallback paths.
+            let expected = [3.282_666_2, 0., 12. * (std::f32::consts::SQRT_2 - 1.), -12.];
+            for (bytes, value) in extra.as_chunks::<4>().0.iter().zip(expected) {
+                let actual = f32::from_le_bytes(*bytes);
+                assert!((actual - value).abs() < 0.002, "{actual} vs {value}");
+            }
+            for (i, pixel) in pixels.as_chunks::<16>().0.iter().enumerate() {
+                let p = vec2((i % 48) as f32 + 0.5, (i / 48) as f32 + 0.5);
+                let channel = |j: usize| f32::from_le_bytes(pixel[j..j + 4].try_into().unwrap());
+                assert!(
+                    (channel(0) - field.distance(p)).abs() < 0.002,
+                    "distance at {p:?}"
+                );
+                assert!(
+                    (vec2(channel(4), channel(8)) - field.gradient(p)).length() < 0.005,
+                    "gradient at {p:?}"
+                );
+                let alpha = channel(12);
+                assert!((0.0..=1.0).contains(&alpha));
+                if i == 24 {
+                    assert!(alpha > 0.);
+                }
+                if i == 12 * 48 + 24 {
+                    assert_eq!(alpha, 0.);
+                }
+            }
+        }
+        read.unmap();
+    }
+    Ok(())
+}

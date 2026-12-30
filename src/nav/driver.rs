@@ -8,7 +8,7 @@ use super::{
 };
 
 mod predictive;
-pub use predictive::{NavBackEvent, NavPredictiveBackStream};
+pub use predictive::{NavBackEvent, NavBackGesture, NavBackSample, NavPredictiveBackStream};
 
 #[cfg(test)]
 use super::motion::STIFFNESS;

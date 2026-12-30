@@ -28,7 +28,13 @@ struct Profile {
 
 impl Profile {
     fn new(half: Vec2, radius: f32, extension: f32) -> Self {
-        let desired = radius * extension;
+        // SquircleGeometry.addPath keeps a full circle identical when the
+        // squircle setting changes. Its sample count must stay fixed too.
+        let desired = if half == Vec2::splat(radius) {
+            radius
+        } else {
+            radius * extension
+        };
         // Keep the 45° anchor and approximately constant chord error.
         let steps = 2
             * (desired.sqrt() * 1.5)
@@ -261,6 +267,27 @@ mod tests {
         path.rotate_left(start);
         trim_rounded_vertices(&mut path, 0);
         path
+    }
+
+    #[test]
+    fn circle_clip_and_pointer_stay_fixed_while_capsules_change() {
+        let circle = Rect::from_min_size(Pos2::ZERO, Vec2::splat(42.));
+        let arc = squircle_points_with_extension(circle, 21., 1.);
+        // At this pixel center the 14- and 16-chord quadrants disagree.
+        let point = pos2(0.5, 16.5);
+        assert!(crate::material::clip::PreparedClip::new(&arc).contains(point));
+        for extension in [1., 1.1, 1.5, 2.] {
+            let actual = squircle_points_with_extension(circle, f32::INFINITY, extension);
+            assert_eq!(actual, arc);
+            assert!(contains_uniform(circle, point, 21., extension));
+        }
+        for size in [vec2(126., 42.), vec2(42., 126.)] {
+            let bounds = Rect::from_min_size(Pos2::ZERO, size);
+            assert_ne!(
+                squircle_points_with_extension(bounds, 21., 1.),
+                squircle_points_with_extension(bounds, 21., 1.1)
+            );
+        }
     }
 
     #[test]

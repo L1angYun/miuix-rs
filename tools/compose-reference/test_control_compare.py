@@ -53,11 +53,14 @@ class ControlCompareTest(unittest.TestCase):
         self.assertNotIn("a", first)
         view = self.html.read_text(encoding="utf-8")
         payload = json.loads(view.split("const items=", 1)[1].split(";\nconst $", 1)[0])
+        self.assertEqual(payload[1]["a"], 0)
+        self.assertEqual(view.count("data:image/png;base64,"), 3)
         for row, scores in zip(payload, data["items"], strict=True):
             for key, directory in (("a", self.compose), ("b", self.rust)):
-                encoded = row.pop(key).removeprefix("data:image/png;base64,")
+                source = payload[row[key]] if isinstance(row[key], int) else row
+                encoded = source[key].removeprefix("data:image/png;base64,")
                 self.assertEqual(base64.b64decode(encoded), (directory / (scores["name"] + ".png")).read_bytes())
-            self.assertEqual(row, scores)
+            self.assertEqual({k: v for k, v in row.items() if k not in ("a", "b")}, scores)
 
     def test_identical_png_pairs_share_only_the_images_and_keep_the_first_peak(self):
         left = Image.new("RGB", (720, 1563))
@@ -65,25 +68,30 @@ class ControlCompareTest(unittest.TestCase):
         right.putpixel((719, 10), (0, 255, 0, 0))
         right.putpixel((0, 11), (255, 0, 0, 0))
         regions = {}
-        for stage, x in (("idle", 0), ("t1", 719), ("t2", 0), ("t3", 0)):
+        for stage, x in (("idle", 0), ("t1", 719), ("t2", 0), ("t3", 0), ("t4", 719), ("t5", 0)):
             name = f"dark-picker-test-{stage}"
             regions[name] = [x, 10, x + 1, 11]
             if stage == "t3":
                 right.putalpha(127)  # Same scores, different PNG.
+            if stage == "t4":
+                left.putpixel((1, 0), (1, 0, 0))  # Only the Rust side repeats.
             left.save(self.compose / (name + ".png"))
             right.save(self.rust / (name + ".png"))
         report = evaluate(self.compose, self.rust, regions, self.html)
         view = self.html.read_text(encoding="utf-8")
         rows = json.loads(view.split("const items=", 1)[1].split(";\nconst $", 1)[0])
-        self.assertEqual([row.get("imagesAt") for row in rows], [None, 0, 0, None])
-        self.assertEqual([row["regionChangedPixels"] for row in rows], [0, 1, 0, 0])
+        self.assertEqual([row.get("imagesAt") for row in rows], [None, 0, 0, None, None, 4])
+        self.assertEqual([row["regionChangedPixels"] for row in rows], [0, 1, 0, 0, 1, 0])
+        self.assertEqual((rows[3]["a"], rows[4]["b"]), (0, 3))
+        self.assertEqual(view.count("data:image/png;base64,"), 4)
         for row, item in zip(rows, report["items"], strict=True):
             self.assertEqual(item["maxAt"], [719, 10])
             self.assertEqual({k: row[k] for k in row if k not in ("a", "b", "imagesAt")}, item)
             pair = rows[row["imagesAt"]] if "imagesAt" in row else row
             for key, folder in (("a", self.compose), ("b", self.rust)):
                 self.assertEqual(key in row, "imagesAt" not in row)
-                data = base64.b64decode(pair[key].removeprefix("data:image/png;base64,"))
+                source = rows[pair[key]] if isinstance(pair[key], int) else pair
+                data = base64.b64decode(source[key].removeprefix("data:image/png;base64,"))
                 self.assertEqual(data, (folder / (item["name"] + ".png")).read_bytes())
 
     def test_region_activity_separates_opposite_changes_and_silent_replay(self):

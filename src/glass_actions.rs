@@ -359,9 +359,12 @@ pub struct GlassActionBar<'a> {
 }
 
 impl<'a> GlassActionBar<'a> {
+    /// Centers a capsule of up to 82 points per action plus two 8-point
+    /// insets, limited to 344 points. There is no default outer margin.
     pub fn new(labels: &'a [&'a str]) -> Self {
         Self {
-            bar: GlassNavigationBar::actions(labels),
+            bar: GlassNavigationBar::actions(labels)
+                .capsule_max_width(GlassNavigationBar::max_width(labels.len())),
             icons: &[],
             visible: true,
             delay: 0,
@@ -515,15 +518,17 @@ impl<'a> GlassActionBar<'a> {
             });
         }
         let mut inner = None;
-        let response = bar.render(&mut child, Some(&mut inner));
-        if !self.visible {
-            ui.interact(response.rect, key.with("exit"), Sense::CLICK | Sense::DRAG);
+        let (response, capsule) = bar.render_with_bounds(&mut child, Some(&mut inner));
+        if !self.visible && capsule.is_positive() {
+            ui.interact(capsule, key.with("exit"), Sense::CLICK | Sense::DRAG);
         }
         ui.advance_cursor_after_rect(response.rect.translate(-offset));
-        if let (Some(filter), Some(slot)) = (self.filter, slot) {
+        if let (Some(filter), Some(slot)) = (self.filter, slot)
+            && capsule.is_positive()
+        {
             // The host already reserves the default shadow and self-blur.
             // Include a custom shadow's full reach without enlarging hit targets.
-            let mut bounds = response.rect;
+            let mut bounds = capsule;
             if let Some(shadow) = shadow
                 && shadow != GlassShadow::FLOAT
                 && shadow.color.a() > 0
@@ -651,6 +656,9 @@ mod tests {
                                     let mut selected = 0;
                                     ui.add(
                                         GlassNavigationBar::new(&mut selected, &labels)
+                                            .capsule_max_width(GlassNavigationBar::max_width(
+                                                labels.len(),
+                                            ))
                                             .backdrop_texture(texture)
                                             .squircle_enabled(squircle)
                                             .edge_stroke(stroke),
@@ -857,20 +865,25 @@ mod tests {
             let _ = ctx.run(
                 RawInput {
                     time: Some(time),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400., 140.))),
                     ..Default::default()
                 },
                 |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        response = GlassActionBar::new(&["Share", "Move"])
-                            .enter_delay_millis(100)
-                            .shadow_style(GlassShadow::EXTRA_HIGH)
-                            .foreground_filter(|ui, _, bounds, _| {
-                                ui.data_mut(|d| d.insert_temp(Id::new("action_bounds"), bounds));
-                            })
-                            .show(ui)
-                            .response
-                            .rect;
-                    });
+                    egui::CentralPanel::default()
+                        .frame(Frame::NONE)
+                        .show(ctx, |ui| {
+                            response = GlassActionBar::new(&["Share", "Move"])
+                                .enter_delay_millis(100)
+                                .shadow_style(GlassShadow::EXTRA_HIGH)
+                                .foreground_filter(|ui, _, bounds, _| {
+                                    ui.data_mut(|d| {
+                                        d.insert_temp(Id::new("action_bounds"), bounds)
+                                    });
+                                })
+                                .show(ui)
+                                .response
+                                .rect;
+                        });
                 },
             );
         }
@@ -878,10 +891,11 @@ mod tests {
             .data(|d| d.get_temp::<Rect>(Id::new("action_bounds")))
             .unwrap();
         let shadow = GlassShadow::EXTRA_HIGH;
-        assert!(response.is_positive());
+        assert_eq!(response.size(), vec2(400., 75.));
+        let capsule = Rect::from_min_size(response.min + vec2(110., 0.), vec2(180., 54.));
         assert_eq!(
             bounds,
-            response
+            capsule
                 .translate(shadow.offset / 3.)
                 .expand(shadow.radius / 3.)
         );
@@ -997,10 +1011,10 @@ mod tests {
             pressed,
             modifiers: Modifiers::NONE,
         };
-        let center = pos2(80., 27.);
-        // The clickable row starts at x=8, but its first pixel row is
-        // still clipped by the surrounding glass capsule.
-        let corner = pos2(9., 1.);
+        let center = pos2(119., 27.);
+        // The 180-point capsule starts at x=70, its clickable row at x=78.
+        // The first pixel row is still clipped by the surrounding glass.
+        let corner = pos2(79., 1.);
         draw(true, vec![]);
         assert_eq!(
             draw(true, vec![button(corner, true), button(corner, false)]),
@@ -1034,7 +1048,7 @@ mod tests {
         let ctx = Context::default();
         ctx.style_mut(|s| s.animation_time = 0.);
         let draw = |visible, pressed: Option<bool>| {
-            let pos = pos2(100., 24.);
+            let pos = pos2(159., 24.);
             let mut events = vec![Event::PointerMoved(pos)];
             if let Some(pressed) = pressed {
                 events.push(Event::PointerButton {
@@ -1083,7 +1097,7 @@ mod tests {
 
         let ctx = Context::default();
         ctx.style_mut(|s| s.animation_time = 0.);
-        let pos = pos2(280., 65.);
+        let pos = pos2(241., 65.);
         let pointer = |pressed| Event::PointerButton {
             pos,
             button: PointerButton::Primary,
@@ -1158,6 +1172,105 @@ mod tests {
                         && info.selected.is_none() && info.label.as_deref() == Some("Share image")
                 ))
         );
+    }
+
+    #[test]
+    fn exiting_actions_leave_outer_margins_and_the_safe_bottom_clickable() {
+        let ctx = Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(400., 120.));
+        let draw = |visible, events| {
+            let mut clicked = false;
+            let _ = ctx.run(
+                RawInput {
+                    time: Some(if visible { 0. } else { 0.01 }),
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(Frame::NONE)
+                        .show(ctx, |ui| {
+                            clicked = ui
+                                .interact(screen, Id::new("behind actions"), Sense::CLICK)
+                                .clicked();
+                            let bar = GlassActionBar::new(&["Share", "Move"])
+                                .visible(visible)
+                                .show(ui);
+                            assert_eq!(bar.response.rect.size(), vec2(400., 75.));
+                            assert_eq!(bar.inner, None);
+                        });
+                },
+            );
+            clicked
+        };
+        draw(true, vec![]);
+        draw(false, vec![]);
+        // Hold the first exit frame still. Only x=110..290, y=0..54 is occupied.
+        for (pos, exposed) in [
+            (pos2(50., 27.), true),
+            (pos2(159., 27.), false),
+            (pos2(350., 27.), true),
+            (pos2(200., 66.), true),
+        ] {
+            let button = |pressed| Event::PointerButton {
+                pos,
+                pressed,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::NONE,
+            };
+            draw(false, vec![Event::PointerMoved(pos), button(true)]);
+            assert_eq!(draw(false, vec![button(false)]), exposed);
+        }
+    }
+
+    #[test]
+    fn action_capsule_bounds_and_hit_targets_follow_the_item_count_in_both_directions() {
+        for rtl in [false, true] {
+            for (width, count, start, size) in [
+                (140., 2, 0., 140.),
+                (401., 1, 152., 98.),
+                (401., 2, 111., 180.),
+                (401., 3, 70., 262.),
+                (401., 5, 29., 344.),
+            ] {
+                let ctx = Context::default();
+                let _ = ctx.run(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 120.))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default()
+                            .frame(Frame::NONE)
+                            .show(ctx, |ui| {
+                                let align = if rtl {
+                                    egui::Align::Max
+                                } else {
+                                    egui::Align::Min
+                                };
+                                ui.with_layout(egui::Layout::top_down(align), |ui| {
+                                    let labels = [""; 5];
+                                    let row =
+                                        GlassActionBar::new(&labels[..count]).show(ui).response;
+                                    assert_eq!(row.rect.size(), vec2(width, 75.));
+                                    let id = row.id.with(("glass", count, true, rtl));
+                                    let cell =
+                                        |i: usize| ctx.read_response(id.with(i)).unwrap().rect;
+                                    let a = cell(0);
+                                    let b = cell(count - 1);
+                                    let group = a.union(b);
+                                    assert!((group.left() - start - 8.).abs() < 0.001);
+                                    assert!((group.right() - (start + size - 8.)).abs() < 0.001);
+                                    if count > 1 {
+                                        assert_eq!(a.left() > b.left(), rtl);
+                                    }
+                                });
+                            });
+                    },
+                );
+            }
+        }
     }
 
     #[test]
@@ -1322,14 +1435,14 @@ mod tests {
         };
         run(vec![], true);
         for _ in 0..2 {
-            assert_eq!(run(vec![click(100., true)], true), None);
-            assert_eq!(run(vec![click(100., false)], true), Some(0));
+            assert_eq!(run(vec![click(159., true)], true), None);
+            assert_eq!(run(vec![click(159., false)], true), Some(0));
         }
-        run(vec![click(100., true)], true);
-        run(vec![Event::PointerMoved(pos2(280., 25.))], true);
-        assert_eq!(run(vec![click(280., false)], true), None);
-        run(vec![click(280., true)], false);
-        assert_eq!(run(vec![click(280., false)], false), None);
+        run(vec![click(159., true)], true);
+        run(vec![Event::PointerMoved(pos2(241., 25.))], true);
+        assert_eq!(run(vec![click(241., false)], true), None);
+        run(vec![click(241., true)], false);
+        assert_eq!(run(vec![click(241., false)], false), None);
         assert_eq!(callbacks, [0, 0]);
     }
 

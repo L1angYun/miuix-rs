@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from basic/PullToRefresh.kt and utils/{Overscroll,SpringUtils}.kt (Apache-2.0).
 
+use super::fling::{Spline, event_time};
 use super::{
     PointerButton, PullToRefreshState, RefreshState, Ui, damping, overscroll::ScrollInput,
 };
@@ -16,6 +17,8 @@ pub(super) struct Gesture {
     // pointer later turns a corner or batches both motions into one pass.
     claimed: Option<bool>,
     touch_slop: f32,
+    finger: bool,
+    header: f32,
     refresh: bool,
     // Keep finger distances while held. The inverse loses precision near
     // full stretch, so use it only when catching a running spring.
@@ -29,18 +32,24 @@ fn touch(offset: f32, range: f32) -> f32 {
 }
 
 impl Gesture {
-    fn move_to(
-        &mut self,
-        pointer: Pos2,
-        offset: &mut f32,
-        max: f32,
-        range: f32,
-        axis: usize,
-        density: f32,
-    ) -> f32 {
+    fn drag_delta(&mut self, pointer: Pos2, axis: usize, free_pan: bool) -> f32 {
         let movement = pointer - self.last;
         let mut delta = movement[axis];
-        if self.claimed.is_none() {
+        if self.claimed.is_none() && free_pan {
+            // A canvas has one touch threshold along the drag vector, not
+            // a second dead zone when the finger changes direction.
+            let distance = movement.length();
+            if distance <= self.touch_slop {
+                return 0.;
+            }
+            delta -= self.touch_slop * (delta / distance);
+            self.touch_slop = 0.;
+            // Leave a returning spring alone until this axis actually moves.
+            if delta == 0. {
+                return 0.;
+            }
+            self.claimed = Some(true);
+        } else if self.claimed.is_none() {
             // Compare total displacement from DOWN. High-rate touches can
             // report a tiny sideways wobble before the intended movement.
             let cross = movement[1 - axis].abs();
@@ -57,9 +66,6 @@ impl Gesture {
             return 0.;
         }
         self.last = pointer;
-        if delta != 0. {
-            self.shift(delta, offset, max, range, density);
-        }
         delta
     }
 
@@ -79,6 +85,11 @@ impl Gesture {
             let undo = delta.signum() * self.edge.abs().min(delta.abs());
             self.edge += undo;
             delta -= undo;
+        }
+        // TopAppBar.onPreScroll consumes the entire last upward packet,
+        // even when only part of it was needed to collapse the title.
+        if self.finger && delta < 0. && *offset < self.header {
+            delta = delta.max(*offset - self.header);
         }
         let next = (*offset - delta).clamp(0., max);
         let used = *offset - next;
@@ -127,7 +138,7 @@ impl Edge {
         self.offset != 0. || self.velocity != 0.
     }
 
-    fn start(&mut self, velocity: f32, density: f32) {
+    pub(super) fn start(&mut self, velocity: f32, density: f32) {
         self.velocity = velocity;
         self.slow = velocity.abs() * density > 5000.;
     }
@@ -156,7 +167,7 @@ impl PullToRefreshState {
         true
     }
 
-    fn release(&mut self, velocity: f32, density: f32) {
+    fn release(&mut self, velocity: f32, density: f32, free_pan: bool) {
         // PullToRefresh.onPreFling checks the phase. A reversal can leave
         // a negative signed offset, but the header is already idle.
         if self.phase != RefreshState::Idle {
@@ -168,7 +179,10 @@ impl PullToRefreshState {
         if self.edge.offset.abs() * density > 1. {
             self.edge.start(velocity, density);
             self.velocity = if velocity * self.edge.offset < 0. {
-                velocity - velocity / 2.13333
+                // OverscrollFactory passes this share to the child, whereas
+                // the single-axis modifier consumes it during pre-fling.
+                let share = velocity / 2.13333;
+                if free_pan { share } else { velocity - share }
             } else {
                 0.
             };
@@ -223,6 +237,7 @@ impl PullToRefreshState {
         if !self.haptic.begin_frame(ui.ctx()) {
             return None;
         }
+        self.pending_header = 0.;
         let drag = &input.drag;
         let owner = input.id.with("drag");
         let axis = usize::from(!HORIZONTAL);
@@ -279,13 +294,17 @@ impl PullToRefreshState {
             {
                 // Mirror the pager's configured touch threshold. Grabbing a
                 // moving list or a returning edge remains immediate.
+                let finger = ui.input(|i| {
+                    i.any_touches() || i.events.iter().any(|e| matches!(e, Event::Touch { .. }))
+                });
                 let touch_slop = if self.velocity == 0.
                     && !self.edge.active()
                     && self.drag_offset == 0.
-                    && ui.input(|i| {
-                        i.any_touches() || i.events.iter().any(|e| matches!(e, Event::Touch { .. }))
-                    }) {
-                    ui.ctx().options(|o| o.input_options.max_click_dist.max(0.))
+                    && finger
+                {
+                    input.touch_slop.unwrap_or_else(|| {
+                        ui.ctx().options(|o| o.input_options.max_click_dist.max(0.))
+                    })
                 } else {
                     0.
                 };
@@ -297,6 +316,8 @@ impl PullToRefreshState {
                     last: local(pos),
                     claimed: None,
                     touch_slop,
+                    finger,
+                    header: input.header,
                     refresh: trigger.is_some(),
                     pull: touch(self.drag_offset, range),
                     edge: touch(self.edge.offset, range),
@@ -307,11 +328,21 @@ impl PullToRefreshState {
                 // Nested pre-scroll consumes each reversal separately. Stop
                 // at primary UP even when a hover move shares its input batch.
                 let deciding = gesture.claimed.is_none();
-                let sample = ui.input(|input| {
+                let finger = gesture.finger;
+                gesture.header = input.header;
+                let old_header = self.offset.min(gesture.header);
+                let first = if finger && drag.drag_started() {
+                    ui.input(|i| i.pointer.press_start_time())
+                        .map(|t| (event_time(t), gesture.last[axis]))
+                } else {
+                    None
+                };
+                let mut explicit_move = false;
+                let sample = ui.input(|state| {
                     let mut sample =
                         (drag.drag_started() || released).then_some(gesture.last[axis]);
-                    let mut started = !drag.drag_started() || !input.pointer.primary_pressed();
-                    for event in &input.events {
+                    let mut started = !drag.drag_started() || !state.pointer.primary_pressed();
+                    for event in &state.events {
                         let (pos, up) = match event {
                             Event::PointerButton {
                                 button: PointerButton::Primary,
@@ -321,7 +352,10 @@ impl PullToRefreshState {
                                 started = true;
                                 continue;
                             }
-                            Event::PointerMoved(pos) if started => (*pos, false),
+                            Event::PointerMoved(pos) if started => {
+                                explicit_move = true;
+                                (*pos, false)
+                            }
                             Event::PointerButton {
                                 button: PointerButton::Primary,
                                 pressed: false,
@@ -332,12 +366,13 @@ impl PullToRefreshState {
                         };
                         if pos.is_finite() {
                             let pos = local(pos);
-                            let delta =
-                                gesture.move_to(pos, &mut self.offset, max, range, axis, density);
+                            let delta = gesture.drag_delta(pos, axis, input.free_pan);
+                            if delta != 0. {
+                                gesture.shift(delta, &mut self.offset, max, range, density);
+                            }
                             if !HORIZONTAL {
                                 self.haptic.on_pre_scroll(delta * density);
                             }
-                            // Slop delays scrolling, not the velocity history.
                             sample = Some(pos[axis]);
                         }
                         if up {
@@ -360,10 +395,20 @@ impl PullToRefreshState {
                         let samples = data.get_temp_mut_or_default::<GestureVelocity>(owner);
                         if drag.drag_started() {
                             *samples = GestureVelocity::default();
+                            if let Some((t, y)) = first {
+                                samples.add(t, y);
+                            }
                         }
-                        samples.add(now, position);
+                        let time = if finger { event_time(now) } else { now };
+                        if !finger || !released || explicit_move {
+                            samples.add(time, position);
+                        }
                         if released {
-                            let velocity = samples.velocity().unwrap_or_default();
+                            let velocity = if finger {
+                                samples.touch_release(time, position)
+                            } else {
+                                samples.velocity().unwrap_or_default()
+                            };
                             data.remove::<GestureVelocity>(owner);
                             velocity
                         } else {
@@ -375,6 +420,12 @@ impl PullToRefreshState {
                 };
                 let claimed = gesture.claimed == Some(true);
                 if claimed {
+                    if finger {
+                        self.pending_header = self.offset.min(gesture.header) - old_header;
+                        if self.pending_header != 0. {
+                            ui.ctx().request_repaint();
+                        }
+                    }
                     self.edge.velocity = 0.;
                     self.edge.offset = gesture.edge.signum() * damping(gesture.edge.abs(), range);
                     scroll_to = Some(self.offset);
@@ -406,8 +457,17 @@ impl PullToRefreshState {
                 if released {
                     self.gesture = None;
                     if animate && claimed {
-                        self.release(velocity, density);
-                        if !HORIZONTAL {
+                        self.release(velocity, density, input.free_pan);
+                        self.spline = None;
+                        if finger {
+                            self.spline = Spline::launch(now, self.velocity);
+                            if self.spline.is_none() {
+                                self.velocity = 0.;
+                            }
+                        }
+                        // The optional vertical list haptic is separate
+                        // from the theme's two-axis overscroll effect.
+                        if !HORIZONTAL && !input.free_pan {
                             self.haptic.begin_fling(self.velocity);
                         }
                     }
@@ -433,11 +493,19 @@ impl PullToRefreshState {
                 self.edge.advance(dt, density);
             } else if animate && !cancelled {
                 let moving = self.velocity != 0.;
-                let remaining = self.coast(dt, max, density);
+                let remaining = if moving && self.spline.is_some() {
+                    self.edge.advance(dt, density);
+                    self.coast_touch(now, max, density, input.header)
+                } else {
+                    self.coast(dt, max, density)
+                };
                 if moving {
                     scroll_to = Some(self.offset);
                 }
-                if !HORIZONTAL && let Some(velocity) = remaining {
+                if !HORIZONTAL
+                    && !input.free_pan
+                    && let Some(velocity) = remaining
+                {
                     self.haptic.finish_overscroll(ui.ctx(), owner, velocity);
                 }
             }
@@ -447,7 +515,7 @@ impl PullToRefreshState {
             if cancelled || !animate {
                 self.velocity = 0.;
                 self.edge = Edge::default();
-            } else if self.velocity != 0. || self.edge.active() {
+            } else if self.velocity != 0. || self.edge.active() || self.pending_header != 0. {
                 ui.ctx().request_repaint();
             }
         }
@@ -460,14 +528,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_free_pan_passes_the_attenuated_reversal_to_the_content() {
+        let mut state = PullToRefreshState::default();
+        state.edge.offset = -40.;
+        state.release(1200., 2., true);
+        assert_eq!(state.velocity, 1200. / 2.13333);
+        assert_eq!(state.edge.velocity, 1200.);
+    }
+
+    #[test]
     fn release_and_reversal_preserve_only_unconsumed_velocity() {
         let mut state = PullToRefreshState::default();
         state.edge.offset = -40.;
-        state.release(-3000., 2.);
+        state.release(-3000., 2., false);
         assert!(state.edge.slow);
         assert_eq!(state.velocity, 0.);
         assert_eq!(state.edge.velocity, -3000.);
-        state.release(1200., 2.);
+        state.release(1200., 2., false);
         assert!(!state.edge.slow);
         assert_eq!(state.edge.velocity, 1200.);
         assert!((state.velocity - (1200. - 1200. / 2.13333)).abs() < 0.001);
@@ -542,6 +619,8 @@ mod tests {
             last: Pos2::ZERO,
             claimed: Some(true),
             touch_slop: 0.,
+            finger: false,
+            header: 0.,
             refresh: true,
             edge: touch(-damping(60., 600.), 600.),
             pull: 0.,
@@ -569,6 +648,8 @@ mod tests {
                 last: Pos2::ZERO,
                 claimed: Some(true),
                 touch_slop: 0.,
+                finger: false,
+                header: 0.,
                 refresh: false,
                 edge: -0.75,
                 pull: 0.,

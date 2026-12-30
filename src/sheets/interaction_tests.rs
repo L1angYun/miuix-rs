@@ -456,7 +456,7 @@ fn surface_receives_separate_clipped_overscroll_and_the_active_scrim() {
                     .dim_color(Color32::from_black_alpha(160))
                     .enable_window_dim(dim)
                     .back_progress(back)
-                    .surface(|scope| {
+                    .surface_with_overscroll(|scope| {
                         seen.push(scope);
                         let fill = if scope.is_overscroll {
                             Color32::BLUE
@@ -506,6 +506,96 @@ fn surface_receives_separate_clipped_overscroll_and_the_active_scrim() {
     let back = frame(vec![], true, 0.5);
     assert_eq!(back.len(), 1);
     assert_eq!(back[0].scrim_color.a(), 80);
+}
+
+#[test]
+fn default_surface_extends_once_to_the_keyboard_without_resizing_content() {
+    let ctx = Context::default();
+    ctx.style_mut(|style| style.animation_time = 0.);
+    let mut open = true;
+    let mut frame = |events| {
+        let mut seen = Vec::new();
+        let mut body = Rect::NOTHING;
+        let out = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420., 800.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                seen.clear();
+                body = BottomSheet::new("joined")
+                    .window_insets(40., 120.)
+                    // Compose passes the configured radius to the painter,
+                    // even when it exceeds half the current panel width.
+                    .corner_radius(250.)
+                    .dim_color(Color32::from_black_alpha(160))
+                    .surface(|s| {
+                        seen.push(s);
+                        Shape::rect_filled(s.rect, 0., Color32::RED)
+                    })
+                    .show(ctx, &mut open, |ui| ui.add_space(160.))
+                    .rect
+                    .unwrap();
+            },
+        );
+        for s in &seen {
+            assert!(out.shapes.iter().any(|entry| matches!(&entry.shape,
+                Shape::Rect(r) if r.rect == s.rect && r.fill == Color32::RED
+                    && entry.clip_rect.bottom() == 680.)));
+        }
+        (body, seen)
+    };
+    frame(vec![]);
+    let (rest, _) = frame(vec![]);
+    assert_eq!(rest.bottom(), 680.);
+    let start = rest.center_top() + vec2(0., 12.);
+    let end = start - vec2(0., 160.);
+    frame(vec![Event::PointerMoved(start), button(start, true)]);
+    let (held, seen) = frame(vec![Event::PointerMoved(end)]);
+    assert!(held.bottom() < rest.bottom());
+    assert_eq!(held.height(), rest.height());
+    let strip = ctx
+        .read_response(BottomSheet::new("joined").id.with("overscroll"))
+        .unwrap();
+    assert!(strip.sense.senses_click());
+    assert_eq!(strip.rect.top(), held.bottom());
+    assert_eq!(strip.rect.bottom(), rest.bottom());
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].rect, held.union(strip.rect));
+    assert!(!seen[0].is_overscroll);
+    assert_eq!(seen[0].corner_radius, 250.);
+    assert_eq!(seen[0].scrim_color.a(), 160);
+    let (released, seen) = frame(vec![button(end, false)]);
+    assert_eq!(released, rest);
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].rect, rest);
+}
+
+#[test]
+fn short_standard_surface_fits_top_corners_and_keeps_the_bottom_square() {
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let mut open = true;
+    let mut body = Rect::NOTHING;
+    let mut frame = || {
+        ctx.run(RawInput::default(), |ctx| {
+            body = BottomSheet::new("short")
+                .background_color(Color32::RED)
+                .corner_radius(90.)
+                .show(ctx, &mut open, |ui| ui.add_space(8.))
+                .rect
+                .unwrap();
+        })
+    };
+    let _ = frame();
+    let out = frame();
+    let radius = body.height() * 0.5;
+    assert!(radius < 90.);
+    let points = squircle_points_with_corners(body, [radius, radius, 0., 0.], DEFAULT_EXTENSION);
+    assert!(points.contains(&body.left_bottom()) && points.contains(&body.right_bottom()));
+    assert!(out.shapes.iter().any(|entry| matches!(&entry.shape,
+        Shape::Path(path) if path.fill == Color32::RED && path.points == points)));
 }
 
 #[test]

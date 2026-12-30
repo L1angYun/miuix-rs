@@ -700,7 +700,7 @@ fn run(ui: &Ui, popup: CascadingListPopup<'_>, host: Host) -> CascadingDropdownR
         host.keep_open(ctx);
         state.motion.update(now, true, entering_back, animate);
         ctx.set_sublayer(layer, input);
-        let mut placement = MenuPlacement::from_response(&response)
+        let mut placement = MenuPlacement::for_popup(&response, popup.provider)
             .bounds(screen)
             .align(popup.align)
             .min_width(popup.min_width)

@@ -86,9 +86,13 @@ fn main() -> Result<()> {
             args.get(1).ok_or("Missing action snapshot directory")?,
         ));
     }
-    if let Some(mode @ ("--replay-bars" | "--replay-controls")) = args.first().map(String::as_str) {
+    if let Some(mode @ ("--replay-bars" | "--replay-controls" | "--replay-touch")) =
+        args.first().map(String::as_str)
+    {
         let replay = if mode == "--replay-bars" {
             demo::bar_snapshots::replay
+        } else if mode == "--replay-touch" {
+            demo::bar_snapshots::replay_touch
         } else {
             demo::bar_snapshots::replay_controls
         };
@@ -197,6 +201,7 @@ fn main() -> Result<()> {
     if args.first().is_some_and(|a| a == "--snapshot") {
         let path = args.get(1).ok_or("Missing PNG path")?;
         let mut gpu = pollster::block_on(Gpu::new(None))?;
+        gpu.generation.install(&ctx);
         let mut input = Input::default();
         let bars_only = args.iter().any(|a| a == "--bars");
         let mut bars = bars::Bars::default();
@@ -265,7 +270,7 @@ fn snapshots(
     let SnapshotViewport { size, density } = viewport;
     for (dark, mode) in [(false, "light"), (true, "dark")] {
         for page in 0..7 {
-            let ctx = egui::Context::default();
+            let ctx = gpu.context();
             let mut ui = Gallery::new(&ctx, dark);
             ui.demo = Some(demo::Demo::new(page, dark, true));
             let mut input = Input::default();

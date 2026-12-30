@@ -71,6 +71,14 @@ impl<'a> GlassDropdownPopup<'a> {
         self.menu = self.menu.surface(surface);
         self
     }
+    /// Resolve the surface at the animated position of this dropdown.
+    pub fn surface_with(
+        mut self,
+        resolve: impl FnOnce(super::GlassPopupFrame) -> GlassSurface + 'a,
+    ) -> Self {
+        self.menu = self.menu.surface_with(resolve);
+        self
+    }
     pub fn width(mut self, width: f32) -> Self {
         self.menu = self.menu.width(width);
         self

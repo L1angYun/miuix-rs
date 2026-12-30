@@ -233,6 +233,57 @@ fn mirrored_entry_snap_uses_the_same_half_pixel_rule_as_the_upstream_slide() {
 }
 
 #[test]
+fn reopening_on_the_first_frame_after_a_pop_settles_gets_fresh_state() {
+    let mut h = Host::new(&[1, 2]);
+    let old = h.display.current_id().unwrap();
+    h.ctx.data_mut(|data| data.insert_temp(old, 42_u32));
+    assert!(h.nav.pop());
+    h.frame(0.1, vec![]);
+    assert!(h.display.contains(old));
+    let root = h.display.current_id().unwrap();
+    h.ctx.data_mut(|data| data.insert_temp(root, 7_u32));
+
+    // No idle frame between the exit animation and the next stack edit.
+    h.nav.push(2);
+    h.frame(1.1, vec![]);
+    let new = h.display.current_id().unwrap();
+    assert_ne!(new, old);
+    assert_eq!(h.display.lifecycle(old), None);
+    assert_eq!(h.ctx.data(|data| data.get_temp::<u32>(new)), None);
+    assert_eq!(h.ctx.data(|data| data.get_temp::<u32>(root)), Some(7));
+}
+
+#[test]
+fn multi_pop_only_retires_keys_that_crossed_the_exit_boundary() {
+    use crate::nav::{NavGraphicsTransition, NavMotion, NavSettleSpec, NavTransform};
+    use std::time::Duration;
+
+    static LINEAR: NavGraphicsTransition = NavGraphicsTransition {
+        motion: NavMotion {
+            programmatic: NavSettleSpec::linear(Duration::from_secs(1)),
+            ..NavMotion::DEFAULT
+        },
+        ..NavGraphicsTransition::new(|_| NavTransform::default())
+    };
+    let mut h = Host::new(&[1, 2, 3]);
+    h.display.transition = Some(NavTransition::Custom(&LINEAR).into());
+    let middle = h.display.entries[1].id;
+    let top = h.display.entries[2].id;
+    let mut pages = HashMap::from([(middle, 2), (top, 3)]);
+    h.nav.pop_until(|key| *key == 1);
+    h.frame(1.0, vec![]);
+
+    // The top reaches -1 precisely as the still-visible middle page reopens.
+    h.nav.back_stack.extend([2, 3]);
+    h.frame(1.5, vec![]);
+    assert_eq!(h.display.driver().depth(), 1.0);
+    assert_eq!(h.display.entries[1].id, middle);
+    assert_ne!(h.display.current_id(), Some(top));
+    pages.retain(|id, _| h.display.contains(*id));
+    assert_eq!(pages, HashMap::from([(middle, 2)]));
+}
+
+#[test]
 fn duplicate_routes_and_already_unloaded_keys_get_fresh_ids() {
     let mut h = Host::new(&[1, 2, 2]);
     let old = h.display.current_id().unwrap();

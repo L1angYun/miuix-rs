@@ -38,6 +38,127 @@ fn key(key: Key, pressed: bool) -> Event {
 }
 
 #[test]
+fn docked_icon_slots_inherit_the_row_mode_without_leaking_to_other_bars() {
+    use NavigationBarDisplayMode as Mode;
+
+    frame(&Context::default(), vec![], |ui| {
+        let mut selected = 0;
+        assert_eq!(Mode::of(ui), Mode::IconAndText);
+        Mode::IconWithSelectedLabel.scope(ui, |ui| {
+            let seen = Cell::new(0);
+            for mode in [
+                None,
+                Some(Mode::IconOnly),
+                Some(Mode::IconWithSelectedLabel),
+            ] {
+                let mut dock = NavigationBar::new(&mut selected, &["Home"]);
+                if let Some(mode) = mode {
+                    dock = dock.mode(mode);
+                }
+                ui.add(dock.icon_content(|ui, _, tint, _| {
+                    let expected = mode.unwrap_or_default();
+                    assert_eq!(Mode::of(ui), expected);
+                    let center = ui.max_rect().center();
+                    ui.push_id("nested", |ui| {
+                        assert_eq!(Mode::of(ui), expected);
+                        let radius = if Mode::of(ui) == Mode::IconOnly {
+                            10.
+                        } else {
+                            8.
+                        };
+                        ui.painter().circle_filled(center, radius, tint);
+                    });
+                    Mode::IconAndText.scope(ui, |ui| assert_eq!(Mode::of(ui), Mode::IconAndText));
+                    assert_eq!(Mode::of(ui), expected);
+                    seen.set(seen.get() + 1);
+                }));
+                assert_eq!(Mode::of(ui), Mode::IconWithSelectedLabel);
+            }
+            ui.add(
+                FloatingNavigationBar::new(&mut selected, &["Home"]).icon_content(|ui, _, _, _| {
+                    assert_eq!(Mode::of(ui), Mode::IconWithSelectedLabel);
+                    assert_eq!(ui.max_rect().size(), Vec2::splat(28.));
+                    seen.set(seen.get() + 1);
+                }),
+            );
+            assert_eq!(seen.get(), 4);
+            // The glass row keeps its own caption regardless of the docked mode.
+            Mode::IconOnly.scope(ui, |ui| {
+                let glass = crate::GlassNavigationBar::new(&mut selected, &["Home"])
+                    .icons(&["H"])
+                    .default_window_insets_padding(false)
+                    .min_height(0.);
+                let body = ui.add(glass).rect;
+                assert!(body.height() > 25. + 12.);
+                assert_eq!(Mode::of(ui), Mode::IconOnly);
+            });
+        });
+        assert_eq!(Mode::of(ui), Mode::IconAndText);
+    });
+}
+
+#[test]
+fn scoped_icon_content_keeps_compaction_taps_and_disabled_destinations() {
+    use NavigationBarDisplayMode as Mode;
+
+    let ctx = Context::default();
+    let mut selected = 0;
+    let mut calls = Vec::new();
+    let mut draw = |events| {
+        let mut output = None;
+        frame(&ctx, events, |ui| {
+            let rects = Cell::new([Rect::NOTHING; 3]);
+            let inset = NavigationBarInsets {
+                start: 14.,
+                end: 6.,
+                bottom: 32.,
+                ..Default::default()
+            };
+            let bar = NavigationBar::new(&mut selected, &["Home", "Files", "More"])
+                .window_insets(Id::new("footer"), inset)
+                .mode(Mode::IconOnly)
+                .show_divider(false)
+                .item_enabled(2, false)
+                .on_select(|i| calls.push(i))
+                .icon_content(|ui, i, tint, _| {
+                    assert_eq!(Mode::of(ui), Mode::IconOnly);
+                    assert_eq!(ui.is_enabled(), i != 2);
+                    let icon = ui.max_rect();
+                    assert_eq!(icon.size(), Vec2::splat(26.));
+                    assert_eq!(ui.clip_rect(), icon);
+                    ui.painter().circle_filled(icon.center(), 8., tint);
+                    let mut items = rects.get();
+                    items[i] = icon;
+                    rects.set(items);
+                });
+            assert_eq!(bar.height(ui), 48. + 32.);
+            assert_eq!(rects.get(), [Rect::NOTHING; 3]);
+            let response = ui.add(bar);
+            assert_eq!(response.rect.height(), 80.);
+            let icons = rects.get();
+            assert!(
+                icons
+                    .iter()
+                    .all(|r| r.center().y == response.rect.top() + 24.)
+            );
+            output = Some((icons.map(|r| r.center()), response.clicked()));
+        });
+        output.unwrap()
+    };
+    let (centers, _) = draw(vec![]);
+    for (pos, enabled) in [
+        (centers[1], true),
+        (centers[2], false),
+        (pos2(70., 62.), false),
+    ] {
+        draw(vec![Event::PointerMoved(pos), button(pos.x, pos.y, true)]);
+        assert_eq!(draw(vec![button(pos.x, pos.y, false)]).1, enabled);
+    }
+    assert_eq!(selected, 1);
+    assert_eq!(calls, [1]);
+}
+
+#[test]
 fn scaled_labels_reserve_space_above_the_system_inset() {
     frame(&Context::default(), vec![], |ui| {
         for inset in [0., 2., 4., 8., 16.] {
@@ -1535,6 +1656,65 @@ fn changing_to_a_wider_bold_face_remeasures_before_the_frame_is_presented() {
     let changed = run(vec![button(100., 22., false)]);
     assert!(changed > old);
     assert_eq!(changed, run(vec![]));
+}
+
+#[test]
+fn collapsed_hosts_do_not_create_fallback_destinations() {
+    frame(&Context::default(), vec![], |ui| {
+        let mut selected = 0;
+        let empty = Rect::from_min_size(ui.min_rect().min, vec2(0., 180.));
+        let mut child = ui.new_child(UiBuilder::new().max_rect(empty));
+        let dock = NavigationBar::new(&mut selected, &["a", "b"])
+            .mode(NavigationBarDisplayMode::IconOnly)
+            .icon_content(|_, _, _, _| panic!("collapsed dock"));
+        assert_eq!(child.add(dock).rect.width(), 0.);
+        let floating = FloatingNavigationBar::new(&mut selected, &["a", "b"])
+            .icon_content(|_, _, _, _| panic!("collapsed floating bar"));
+        assert_eq!(child.add(floating).rect.width(), 0.);
+    });
+}
+
+#[test]
+fn an_oppositely_packed_parent_keeps_navigation_order_and_insets() {
+    for rtl in [false, true] {
+        frame(&Context::default(), vec![], |ui| {
+            let pack = if rtl {
+                egui::Layout::left_to_right(Align::Min)
+            } else {
+                egui::Layout::right_to_left(Align::Min)
+            };
+            let slot = UiBuilder::new()
+                .layout(pack)
+                .ui_stack_info(crate::menus::direction_info(rtl));
+            ui.scope_builder(slot, |ui| {
+                let mut selected = 0;
+                let centers = Cell::new([0.; 2]);
+                let draw = |child: &mut Ui, i: usize, _: Color32, _: bool| {
+                    assert_eq!(child.layout().prefer_right_to_left(), rtl);
+                    let mut xs = centers.get();
+                    xs[i] = child.max_rect().center().x;
+                    centers.set(xs);
+                };
+                let offsets = |r: Rect| {
+                    centers
+                        .get()
+                        .map(|x| if rtl { r.right() - x } else { x - r.left() })
+                };
+                let dock = NavigationBar::new(&mut selected, &["a", "b"])
+                    .width(200.)
+                    .horizontal_insets(24., 8.)
+                    .mode(NavigationBarDisplayMode::IconOnly)
+                    .icon_content(draw);
+                assert_eq!(offsets(ui.add(dock).rect), [66., 150.]);
+                let floating = FloatingNavigationBar::new(&mut selected, &["a", "b"])
+                    .width(200.)
+                    .horizontal_insets(24., 8.)
+                    .horizontal_alignment(Align::Min)
+                    .icon_content(draw);
+                assert_eq!(offsets(ui.add(floating).rect), [96., 156.]);
+            });
+        });
+    }
 }
 
 #[test]

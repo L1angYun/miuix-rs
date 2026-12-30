@@ -473,3 +473,54 @@ fn expired_masks_are_not_uploaded_when_a_stale_surface_recovers() {
         (1..32).map(TextureId::Managed).collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn launch_appearance_initializes_the_font_atlas_once() {
+    use super::{Gallery, Input};
+    use std::sync::Arc;
+    for (dark, system, fixed, expected) in [
+        (false, Some(tauri::Theme::Dark), false, true),
+        (true, Some(tauri::Theme::Light), false, true),
+        (false, Some(tauri::Theme::Light), false, false),
+        (true, Some(tauri::Theme::Dark), false, true),
+        (false, Some(tauri::Theme::Dark), true, false),
+        (true, Some(tauri::Theme::Light), true, true),
+        (false, None, false, false),
+        (true, None, false, true),
+    ] {
+        let ctx = egui::Context::default();
+        let mut gallery = Gallery::new(&ctx, dark);
+        let mut demo = crate::demo::Demo::new(0, dark, false);
+        if fixed {
+            demo.fixed_theme();
+        }
+        demo.native_launch();
+        gallery.demo = Some(demo);
+        let mut input = Input::for_window(system);
+        let mut atlas = None;
+        let mut builds = 0;
+        for tick in 0..3 {
+            let raw = input.take([420, 840], 1., tick as f64 / 60.);
+            if tick == 0 {
+                gallery
+                    .demo
+                    .as_ref()
+                    .unwrap()
+                    .prime_font_coverage(&ctx, raw.system_theme);
+            }
+            let _ = ctx.run(raw, |ctx| {
+                let current = ctx.fonts(|fonts| fonts.texture_atlas());
+                if atlas
+                    .as_ref()
+                    .is_none_or(|previous| !Arc::ptr_eq(previous, &current))
+                {
+                    builds += 1;
+                }
+                atlas = Some(current);
+                gallery.show(ctx);
+            });
+            assert_eq!(ctx.style().visuals.dark_mode, expected);
+        }
+        assert_eq!(builds, 1, "dark={dark} system={system:?} fixed={fixed}");
+    }
+}

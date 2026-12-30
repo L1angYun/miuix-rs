@@ -27,7 +27,7 @@ debug = 0
     # Cargo prunes the copy to this smaller dependency graph.
     Copy-Item -LiteralPath Cargo.lock -Destination (Join-Path $consumer 'Cargo.lock')
     $doc = (Get-Content -LiteralPath src/lib.rs -Encoding utf8) -match '^//!'
-    $guides = @('README.md', 'docs/NUMBER_PICKER.md', 'docs/NAVIGATION.md', 'docs/OVERLAYS.md')
+    $guides = @('README.md', 'docs/NUMBER_PICKER.md', 'docs/NAVIGATION.md', 'docs/OVERLAYS.md', 'docs/SYMBOLS.md', 'docs/PREFERENCES.md')
     @(
         $doc
         foreach ($path in $guides) {

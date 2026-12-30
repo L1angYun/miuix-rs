@@ -119,6 +119,20 @@ mod tests {
     }
 
     #[test]
+    fn font_and_font_size_weight_keep_the_generated_catalog_order() {
+        // GenerateSymbolIconsTask sorts canonical names before building AllVariableSymbols.
+        assert!(
+            Symbol::ALL
+                .windows(2)
+                .all(|pair| pair[0].name() < pair[1].name())
+        );
+        let both = [Symbol::Font, Symbol::FontSizeWeight];
+        assert_eq!(search(" fOnT "), both);
+        assert_eq!(search("fon"), both);
+        assert_eq!(search("fontS"), [Symbol::FontSizeWeight]);
+    }
+
+    #[test]
     fn search_matches_kotlin_case_without_expanding_characters() {
         let wifi = search("wifi");
         assert!(wifi.contains(&Symbol::WifiAnomaly));

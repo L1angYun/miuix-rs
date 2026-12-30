@@ -160,7 +160,11 @@ impl Symbol {
         let lookup = crate::presented::with_cache(
             ctx,
             |memory| {
-                if coverage == Coverage::Area
+                // Overhang can enlarge the raster, never shrink it. Large
+                // masks always use area coverage, even for paint_vector.
+                if dims[0].max(dims[1]) > super::VECTOR_MAX_SIDE {
+                    coverage = Coverage::Area;
+                } else if coverage == Coverage::Area
                     && memory
                         .data
                         .get_temp::<bool>(super::desktop_coverage_key())
@@ -389,6 +393,32 @@ mod tests {
         assert!(same.textures_delta.set.is_empty());
         set_desktop_coverage(&ctx, false);
         assert_eq!(sample(&ctx), [40, 50]);
+    }
+
+    #[test]
+    fn large_font_masks_share_coverage_without_rounding_the_weight() {
+        let ctx = Context::default();
+        let mask = |side: usize, weight, coverage| {
+            Symbol::Font
+                .mask(
+                    &ctx,
+                    [side; 2],
+                    Vec2::splat(side as f32),
+                    weight,
+                    4096,
+                    coverage,
+                )
+                .0
+        };
+        let area = mask(168, REGULAR, Coverage::Area);
+        assert_eq!(mask(168, REGULAR, Coverage::Vector), area);
+        assert_ne!(mask(168, REGULAR + 0.25, Coverage::Vector), area);
+        assert_ne!(
+            mask(128, REGULAR, Coverage::Area),
+            mask(128, REGULAR, Coverage::Vector)
+        );
+        super::super::set_desktop_coverage(&ctx, true);
+        assert_eq!(mask(168, REGULAR, Coverage::Area), area);
     }
 
     #[test]

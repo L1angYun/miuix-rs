@@ -742,8 +742,10 @@ impl SearchBar<'_> {
                 .ctx()
                 .read_response(edit_id)
                 .is_some_and(|r| r.is_pointer_button_down_on());
-        let editor_start = (default_clear && !empty && ui.input(|i| !i.events.is_empty()))
-            .then(|| hint::next(&edit));
+        let restore_hint = !state.expanded && !self.hint.is_empty();
+        let editor_start =
+            ((default_clear || restore_hint) && !empty && ui.input(|i| !i.events.is_empty()))
+                .then(|| hint::next(&edit));
         let (mut response, submitted, preediting) = edit_query(
             &mut edit,
             edit_id,
@@ -760,7 +762,7 @@ impl SearchBar<'_> {
                     .horizontal_align(if rtl { Align::Max } else { Align::Min })
             },
         );
-        let editor_commands = editor_start.map(|start| start..hint::next(&edit));
+        let mut editor_commands = editor_start.map(|start| start..hint::next(&edit));
         if finish {
             clear_value(self.query, &mut response, self.hint);
         }
@@ -800,6 +802,7 @@ impl SearchBar<'_> {
             if !enabled {
                 button_ui.disable();
             }
+            let button_start = (!animate && editor_commands.is_some()).then(|| hint::next(ui));
             let clear = SearchClearButton {
                 content_description: "Search Cleanup",
                 capture_pressed: state.clear_pressed,
@@ -812,8 +815,11 @@ impl SearchBar<'_> {
             if clear.clicked() {
                 // Remove only the previous editor ink. Leading content
                 // and the clear button's own exit animation stay visible.
-                if let Some(commands) = editor_commands {
+                if let Some(commands) = editor_commands.take() {
                     hint::hide(&edit, commands);
+                }
+                if let Some(first) = button_start {
+                    hint::hide(ui, first..hint::next(ui));
                 }
                 clear_value(self.query, &mut response, self.hint);
                 // Compose Desktop drops editor focus on a mouse click. Keep
@@ -844,13 +850,30 @@ impl SearchBar<'_> {
             // without constructing a child Ui for an absent clear button.
             ui.skip_ahead_auto_ids(1);
             ui.memory_mut(|m| m.surrender_focus(clear_id));
-            if reserve_clear {
+            if reserve_clear && animate {
                 paint_clear(ui, target, state.clear_pressed, clear_opacity);
             } else {
                 state.clear_pressed = false;
             }
             None
         };
+        // The last character can disappear inside TextEdit or on a later
+        // Clear click. Restore the collapsed label behind the caret now.
+        // Only an animated clear still occupies its trailing slot.
+        if restore_hint && !empty && self.query.is_empty() && (!preediting || clear.is_some()) {
+            let slot = if default_clear && !animate {
+                geometry(field, start.x, 0., rtl).1
+            } else {
+                edit_rect
+            };
+            if slot.is_positive() && ui.is_rect_visible(slot) {
+                let label = label_style.layout_galley(ui, self.hint, tint, slot.width());
+                hint::paint(ui, slot, rtl, label_style, tint, label);
+                if let Some(commands) = editor_commands {
+                    hint::raise_editor(ui, commands);
+                }
+            }
+        }
         if empty != self.query.is_empty() {
             ui.ctx().request_repaint();
         }

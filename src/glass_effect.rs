@@ -7,6 +7,7 @@
 //! recorded layer. egui renders the silhouette, highlights and shadow without an
 //! extra layout or input target.
 
+mod brush;
 mod content;
 mod geometry;
 mod light;
@@ -629,12 +630,13 @@ impl<'a> GlassEffect<'a> {
                 crate::controls::reading_rtl(ui)
             }
         };
-        let path = self.shape.contour(rect, right_to_left);
+        let brushes = brush::Brushes::get(ui, rect, self.shape, right_to_left);
+        let path = brushes.path();
         // DrawBackdropModifier clips the entire layer. Clip only the
         // children reserved since the body slot, before a host renderer
         // can emit additional commands or consume them for blending.
         if clip_children {
-            crate::material::clip::children(ui, slot, rect, &path, false);
+            crate::material::clip::children(ui, slot, rect, path, false);
         }
         if path.len() < 3 {
             return front;
@@ -658,15 +660,12 @@ impl<'a> GlassEffect<'a> {
             }
             return front;
         }
-        let density = ui.pixels_per_point();
         let mut body = Vec::with_capacity(if self.alpha > 0.0 { 5 } else { 1 });
         if let GlassTarget::Panel(Some(shadow)) | GlassTarget::Bar(Some(shadow), _) = target
             && self.alpha > 0.0
+            && let Some(mesh) = brushes.shadow(shadow, self.alpha)
         {
-            let mesh = shadow.mesh(&path, density, self.alpha);
-            if !mesh.vertices.is_empty() {
-                body.push(Shape::mesh(mesh));
-            }
+            body.push(Shape::Mesh(mesh));
         }
         let surface_start = body.len();
         let blend = self.content_blend.take().map(|blend| {
@@ -677,9 +676,13 @@ impl<'a> GlassEffect<'a> {
         let texture = self
             .resolve_texture(ui, rect, panel_slot, right_to_left)
             .filter(|&(_, opacity)| opacity > 0.0)
-            .and_then(|(id, opacity)| backdrop(ui.painter(), &path, id, opacity));
+            .and_then(|(id, opacity)| backdrop(ui.painter(), path, id, opacity));
         let flat = |color: Color32| {
-            Shape::convex_polygon(path.clone(), color.gamma_multiply(self.alpha), Stroke::NONE)
+            Shape::convex_polygon(
+                path.to_vec(),
+                color.gamma_multiply(self.alpha),
+                Stroke::NONE,
+            )
         };
         let mut rim = None;
         if let Some(mesh) = texture {
@@ -724,17 +727,10 @@ impl<'a> GlassEffect<'a> {
         if self.stroke_blend == EdgeBlendMode::SrcOver
             && let Some(edge) = stroke.take()
         {
-            let mut mesh = light::lighting(&path, rect, density, self.alpha, Some(edge), None);
-            self.stroke_blend.apply_to_stroke(&mut mesh);
-            if !mesh.vertices.is_empty() {
-                front.stroke = Some(std::sync::Arc::new(mesh));
-            }
+            front.stroke = brushes.edge(self.alpha, Some(edge), None, self.stroke_blend);
         }
         if stroke.is_some() || rim.is_some() {
-            let mesh = light::lighting(&path, rect, density, self.alpha, stroke, rim);
-            if !mesh.vertices.is_empty() {
-                front.rim = Some(std::sync::Arc::new(mesh));
-            }
+            front.rim = brushes.edge(self.alpha, stroke, rim, EdgeBlendMode::Plus);
         }
         front
     }

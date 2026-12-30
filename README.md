@@ -8,7 +8,7 @@
   <img src="docs/home-dark.png" alt="Rust 深色首页" width="31%">
 </p>
 
-以上为 Rust 发布版实际渲染。组件源码对照 [Miuix 2cbbe81](https://github.com/compose-miuix-ui/miuix/tree/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb)。本轮比较了 274 对桌面截图、32 个控件场景在两种主题下的 478 对交互帧、770 对选择器密集采样和 3,000 帧底栏轨迹。仍有像素与帧时序差异。详见 [Kotlin 与 Rust 同帧对照](docs/DESKTOP.md)、[三种底栏手势回放](docs/GESTURES.md)、[控件交互](docs/CONTROLS.md)、[组件清单](docs/COVERAGE.md)、[图标改名表](docs/SYMBOLS.md)、[模块差异](docs/PORTING.md)、[性能测量](docs/PERFORMANCE.md)和[逐项复查记录](docs/ITERATIONS.md)。
+以上为 Rust 发布版实际渲染。组件源码对照 [Miuix 2cbbe81](https://github.com/compose-miuix-ui/miuix/tree/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb)。本轮比较了 274 对桌面截图、32 个控件场景在两种主题下的 478 对交互帧、770 对选择器密集采样、3,000 帧底栏轨迹和 9,024 帧单指滚动。常规单指轨迹的列表位移逐帧一致。追加急刹和触顶测试仍有回弹差异，截图也未达到逐像素相同。详见 [Kotlin 与 Rust 同帧对照](docs/DESKTOP.md)、[三种底栏手势回放](docs/GESTURES.md)、[控件交互](docs/CONTROLS.md)、[组件清单](docs/COVERAGE.md)、[图标改名表](docs/SYMBOLS.md)、[模块差异](docs/PORTING.md)、[性能测量](docs/PERFORMANCE.md)和[逐项复查记录](docs/ITERATIONS.md)。
 
 ## 启动
 
@@ -68,7 +68,7 @@ cargo run --release --locked -p miuix-desktop
 miuix = { git = "https://github.com/L1angYun/miuix-rs.git" }
 ```
 
-首帧前，参照[离屏示例](examples/host_theme.rs)将中文字体加入 `egui::FontFamily::Proportional` 字体栈并调用 `ctx.set_fonts(...)`。每帧在 `ctx.run(...)` 回调中调用 `settings`，让主题在创建面板前生效。昵称和开关状态由应用保存。
+首帧前，参照[离屏示例](examples/host_theme.rs)将中文字体加入 `egui::FontFamily::Proportional` 字体栈并调用 `ctx.set_fonts(...)`。若注册了独立的[字重字体栈](docs/FONTS.md#字体与字号)，也要为这些栈配置中文回退。每帧在 `ctx.run(...)` 回调中调用 `settings`。本例固定为浅色，跟随系统时请在创建面板前改用 [ThemeController::apply](docs/COVERAGE.md#翻页与主题)。昵称和开关状态由应用保存。
 
 ```rust
 use miuix::{Card, Palette, SwitchPreference, TextFieldPreference, egui};
@@ -84,14 +84,39 @@ fn settings(ctx: &egui::Context, enabled: &mut bool, name: &mut String) {
 }
 ```
 
+升级时，`Text::new` 默认读取 `TextStyles::of(ui).main`。`TextStyle` 只设置字号、字重和行高。普通文字优先用 `.color(...)` 或 `.color_producer(...)`，其次用 `.style_color(...)`，都未指定时继承内容色。要让一组文字和图标共用颜色，可在容器内调用 `with_content_color`。
+
+在上面的面板中调用 `preview(ui)`，只有卡片使用深色配色和放大的正文。`Colors::scope` 保留父级的主题模式与内容色，由 `Card` 绘制底色并提供配套的前景色。若要同时切换模式和默认内容色，改用 `ThemeController::scope`。这两种作用域本身都不绘制背景。
+
+```rust
+fn preview(ui: &mut miuix::egui::Ui) {
+    use miuix::typography::{TextStyle, TextStyles};
+    use miuix::{Card, Colors, Text};
+
+    let mut styles = TextStyles::of(ui);
+    styles.main = TextStyle::new(18.0).medium().line_height(1.3);
+    styles.scope(ui, |ui| {
+        Colors::fixed(true).scope(ui, |ui| {
+            Card::new().show(ui, |ui| {
+                ui.add(Text::new("夜间模式"));
+                ui.add(Text::new("每天 22:00 开启").style(TextStyles::of(ui).footnote1));
+            });
+        });
+    });
+    ui.add(Text::new("其他设置"));
+}
+```
+
 [组件库](src/lib.rs)可在其他 egui 宿主中使用。[LayerBackdrop](src/backdrop.rs) 可以记录子树并在同帧采样，[GlassEffect](src/glass_effect.rs) 支持材质和内容混合回调。也可以通过 `backdrop_texture` 提供屏幕空间纹理。Tauri 示例的[渲染器](desktop/src/gpu.rs)提供实时背景捕获与模糊，相关纹理标识仅在这个宿主内有效。软件路径对外部纹理和自定义绘制回调有额外限制，见[移植范围](docs/COVERAGE.md)。
 
 以下示例可以在自己的 egui 宿主中使用。
 
+- [可变图标](docs/SYMBOLS.md)演示按名称查找、设置字重和在从右向左的布局中显示返回按钮。
 - [数字选择器](docs/NUMBER_PICKER.md)涵盖双向绑定、受控值与拒绝请求。
 - [导航](docs/NAVIGATION.md)展示转场与返回手势。
 - [弹层](docs/OVERLAYS.md)说明对话框、面板和菜单的生命周期。
-- [基础能力](docs/FOUNDATIONS.md)列出主题、材质和平台接口的宿主要求。
+- [玻璃材质](docs/MATERIALS.md)说明背景采样、着色器参数和重建设备时的处理。
+- [基础能力](docs/FOUNDATIONS.md)和[其余公开声明](docs/ADDITIONAL.md)列出主题、平台和宿主接口的差异。
 
 ## 验证
 
@@ -108,7 +133,7 @@ cargo run --locked -p miuix-desktop -- --smoke-test --two-windows --custom-capti
 
 920 个符号已随仓库提供。维护[符号导入器](tools/import-symbols.mjs)时，可按[本地核对](docs/SYMBOLS.md#本地核对)单独运行 Node.js 测试。
 
-Windows 输入使用系统当前输入法。[独立适配层](desktop/ime-win32)处理预编辑、提交、取消及候选框定位。输入法不可用时保留窗口原有的文字提交路径。
+Windows 桌面示例通过 [IMM 适配层](desktop/ime-win32)接收预编辑和提交，并向系统报告光标位置。窗口无法挂接适配层时，仍可通过 Tao 接收最终提交。自建 egui 宿主请参照 [RawInput 事件与焦点处理](docs/PORTING.md#窗口和输入)。
 
 ## 许可
 

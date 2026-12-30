@@ -15,8 +15,9 @@ use egui::epaint::MarginF32;
 use egui::{Popup, Rect, Response, Ui, Vec2};
 
 impl<'a> CascadingListPopup<'a> {
-    /// Use the anchor's clipped rectangle and layer transform. Keep group and
-    /// item order stable while open. Selection and enabled flags can change.
+    /// Follow the anchor's full layout rect through scrolling. A custom
+    /// [Self::position_provider] receives the clipped hit rect. Keep group
+    /// and item order stable while open. Selection and enabled flags can change.
     pub fn new(anchor: &Response, entries: &'a [DropdownEntry<'a>]) -> Self {
         Self::from_options(
             anchor.clone(),

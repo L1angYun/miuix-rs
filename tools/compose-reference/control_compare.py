@@ -122,7 +122,7 @@ def evaluate(compose: Path, rust: Path, regions: dict[str, list[int]], html: Pat
     """Compare RGB bytes without alpha compositing, registration, resizing or masking."""
     _validate(compose, rust, regions)
     items = []
-    pairs = {}
+    pairs, sources = {}, {"a": {}, "b": {}}
     idle = None
     with _report(html) as output:
         for name, bounds in regions.items():
@@ -141,24 +141,36 @@ def evaluate(compose: Path, rust: Path, regions: dict[str, list[int]], html: Pat
                 area = np.s_[y:bottom, x:right]
                 item["regionFromIdle"] = _activity(a[area], b[area], idle[1][area], idle[2][area])
             if output:
-                if items:
-                    output.write(",\n")
-                # Repeated settled frames share the original PNGs, never
-                # the scores. Only the first item can be a reference target.
-                key = (sha256(raw_a).digest(), sha256(raw_b).digest())
-                first = pairs.setdefault(key, len(items))
-                images = ({"a": _embed(raw_a), "b": _embed(raw_b)} if first == len(items)
-                          else {"imagesAt": first})
-                output.write(json.dumps({**item, **images}).replace("<", "\\u003c"))
-                del images
+                _write_row(output, item, len(items), (raw_a, raw_b), pairs, sources)
             items.append(item)
             # Assignment to a new pair would keep the old one live during decode.
             del a, b, raw_a, raw_b
     return {"size": list(SIZE), "items": items}
 
 
-def _embed(data):
-    return "data:image/png;base64," + base64.b64encode(data).decode("ascii")
+def _write_row(output, item, index, images, pairs, sources):
+    # Keep the scores per frame. An entire duplicate pair refers to its
+    # first row. A duplicate side points directly to its original data URL.
+    if index:
+        output.write(",\n")
+    key = tuple(sha256(raw).digest() for raw in images)
+    first = pairs.setdefault(key, index)
+    if first != index:
+        output.write(json.dumps({**item, "imagesAt": first}).replace("<", "\\u003c"))
+        return
+    # Stream only one base64 payload at a time. Its alphabet needs no
+    # JSON or HTML escaping, unlike the frame name and other metadata.
+    output.write(json.dumps(item).replace("<", "\\u003c")[:-1])
+    for side, digest, raw in zip(("a", "b"), key, images, strict=True):
+        source = sources[side].setdefault(digest, index)
+        output.write(f', "{side}": ')
+        if source == index:
+            output.write('"data:image/png;base64,')
+            output.write(base64.b64encode(raw).decode("ascii"))
+            output.write('"')
+        else:
+            output.write(str(source))
+    output.write("}")
 
 
 @contextmanager
@@ -318,7 +330,12 @@ const phases=new Map([
 ]);
 const themes=new Map(),themeNames=new Map([["light","浅色"],["dark","深色"],["other","未标注"]]);
 // Only the final hyphen separates a phase from a potentially multiword scene.
+let pickerTotal=0,pickerMatches=0;
 for(const row of items){
+  if(row.pickerValue?.rust!==undefined){
+    pickerTotal++;
+    if(row.pickerValue.match)pickerMatches++;
+  }
   const name=row.name,theme=name.startsWith("light-")?"light":name.startsWith("dark-")?"dark":"other";
   const stem=theme==="other"?name:name.slice(theme.length+1);
   const last=stem.lastIndexOf("-"),split=last>0&&last<stem.length-1;
@@ -354,7 +371,8 @@ function changeTheme(){
   const scenes=themes.get(theme);
   choose("scene",[...scenes.keys()],labels);
   const count=[...scenes.values()].reduce((sum,group)=>sum+group.length,0);
-  $("count").textContent=themeNames.get(theme)+" · "+scenes.size+" 个场景 · "+count+" 组截图";
+  $("count").textContent=themeNames.get(theme)+" · "+scenes.size+" 个场景 · "+count+" 组截图"+
+    (pickerTotal?" · 全部场景读数匹配 "+pickerMatches+" / "+pickerTotal:"");
   changeScene();
 }
 function changeScene(){
@@ -363,6 +381,19 @@ function changeScene(){
   $("seek").max=frames.length-1;
   $("seek").disabled=frames.length===1;
   show($("stage").selectedIndex);
+}
+// Keep the original row identity instead of comparing long data URLs.
+// A hidden side catches up when the comparison mode changes.
+const displayed={};
+function showImages(){
+  const pair=current.imagesAt===undefined?current:items[current.imagesAt];
+  for(const id of ["a","b"]){
+    if(mode===(id==="a"?"rust":"compose"))continue;
+    const source=typeof pair[id]==="number"?items[pair[id]]:pair;
+    if(displayed[id]===source)continue;
+    $(id).setAttribute("href",source[id]);
+    displayed[id]=source;
+  }
 }
 function show(n){
   const i=Math.max(0,Math.min(frames.length-1,n)),{row,phase}=frames[i];
@@ -374,8 +405,7 @@ function show(n){
   $("next").disabled=i===frames.length-1;
   if(current!==row){
     current=row;
-    const pair=row.imagesAt===undefined?row:items[row.imagesAt];
-    for(const id of ["a","b"])$(id).setAttribute("href",pair[id]);
+    showImages();
     score("local",row.regionMae,row.regionChangedPixels,row.regionMaxDelta);
     score("full",row.mae,row.changedPixels,row.maxDelta);
     const motion=row.regionFromIdle;
@@ -387,7 +417,9 @@ function show(n){
     }
     const value=row.pickerValue;
     $("source").textContent="文件名　"+row.name+".png"+(value?
-      "　Compose 选中值 "+value.compose+"　读数区域平均误差 "+value.mae.toFixed(4)+
+      "　Compose 选中值 "+value.compose+
+      (value.rust===undefined?"":"　Rust 选中值 "+value.rust+(value.match?"（一致）":"（不一致）"))+
+      "　读数区域平均误差 "+value.mae.toFixed(4)+
       "　差异像素 "+value.changedPixels.toLocaleString("zh-CN"):"");
   }
   crop();
@@ -429,6 +461,7 @@ function compare(next){
   // Reuse the two original images. Changing opacity never reloads either PNG.
   const parent=pair?$("viewB"):$("view");
   if($("b").parentNode!==parent)parent.append($("b"));
+  showImages();
   blend();
 }
 $("theme").onchange=changeTheme;

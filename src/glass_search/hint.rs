@@ -68,7 +68,7 @@ pub(crate) fn paint(
 
 // On deletion of the last character, TextEdit has already painted the
 // caret. Move its commands over the restored hint without cloning meshes.
-pub(super) fn raise_editor(ui: &Ui, commands: Range<usize>) {
+pub(crate) fn raise_editor(ui: &Ui, commands: Range<usize>) {
     let layer = ui.layer_id();
     ui.ctx().graphics_mut(|g| {
         let shapes = g.entry(layer);

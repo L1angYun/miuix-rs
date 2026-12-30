@@ -52,6 +52,7 @@ pub(super) struct DialogPage {
     active: Option<(Kind, bool)>,
     pending: Option<(Kind, bool)>,
     open: bool,
+    dismissal_frame: Option<u64>,
     nested: bool,
     text: String,
 }
@@ -71,6 +72,10 @@ impl DialogPage {
     }
 
     pub(super) fn show(&mut self, ui: &mut Ui) {
+        let frame = ui.ctx().cumulative_frame_nr();
+        // Retrying the modal hit map must not start the launcher's exit
+        // spring before the panel's first animation frame.
+        let held = self.open || self.dismissal_frame == Some(frame);
         for window in [false, true] {
             group(ui, if window { "Window" } else { "Overlay" }, 0, |ui| {
                 for kind in [Kind::Standard, Kind::Glass, Kind::Wide, Kind::Centered] {
@@ -80,7 +85,7 @@ impl DialogPage {
                     let example = (kind, window);
                     let row = ArrowPreference::new(kind.title())
                         .summary(kind.description(window))
-                        .hold_down_state(self.open && self.active == Some(example));
+                        .hold_down_state(held && self.active == Some(example));
                     if ui.add(row).clicked() {
                         self.present(example);
                     }
@@ -138,6 +143,7 @@ impl DialogPage {
             // NavDisplay runs before the page and reads egui's previous modal.
             // Publish the closing scrim now so a fresh Back on the next frame
             // reaches the route. The exit clock still starts next frame.
+            self.dismissal_frame = Some(frame);
             ui.ctx()
                 .request_discard("Retire the dismissed example's modal layer");
         }
