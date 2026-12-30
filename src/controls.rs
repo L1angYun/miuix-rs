@@ -402,7 +402,11 @@ fn paint_check(ui: &Ui, response: &Response, on: bool, mixed: bool, mark: Mark) 
         } else {
             vec![first, b, last]
         };
-        rounded_line(ui.painter(), line, stroke);
+        if matches!(mark, Mark::Checkbox(_)) {
+            checkbox_line(ui.painter(), line, stroke);
+        } else {
+            rounded_line(ui.painter(), line, stroke);
+        }
     }
     // triStateToggleable is inside both the sink transform and the circle
     // clip, after drawWithCache. Tint the mark and its background together.
@@ -421,6 +425,72 @@ fn paint_check(ui: &Ui, response: &Response, on: bool, mixed: bool, mark: Mark) 
             ui.painter().circle_filled(center, size / 2., overlay);
         }
     }
+}
+
+fn checkbox_line(painter: &Painter, mut points: Vec<Pos2>, stroke: Stroke) {
+    if stroke.color == Color32::TRANSPARENT {
+        return;
+    }
+    let radius = stroke.width * 0.5;
+    let density = painter.pixels_per_point();
+    let feather = painter.ctx().tessellation_options(|opts| {
+        if opts.feathering {
+            opts.feathering_size_in_pixels / density
+        } else {
+            0.
+        }
+    });
+
+    // The entering tick is a single capsule. Two full discs would compound
+    // its alpha, and shrinking the line at both ends can erase it entirely.
+    if let &[a, b] = points.as_slice()
+        && (a.distance_sq(b) <= stroke.width * stroke.width
+            || stroke.color.a() < 255
+            || painter.opacity() < 1.)
+    {
+        if a == b {
+            painter.circle_filled(a, radius, stroke.color);
+            return;
+        }
+        // Explicit radial normals keep the AA tangents parallel, even when
+        // the two endpoints are much less than one physical pixel apart.
+        let normal = (b - a).normalized().rot90();
+        let steps = 2 * (2. * (radius * density).sqrt()).ceil().clamp(2., 32.) as usize;
+        let rotate = egui::emath::Rot2::from_angle(std::f32::consts::PI / steps as f32);
+        let mut path = egui::epaint::tessellator::Path::default();
+        path.reserve(2 * (steps + 1));
+        for (center, start) in [(b, normal), (a, -normal)] {
+            let mut n = start;
+            for _ in 0..steps {
+                path.add_point(center + n * radius, n);
+                n = rotate * n;
+            }
+            path.add_point(center - start * radius, -start);
+        }
+        let mut mesh = egui::Mesh::default();
+        path.fill(feather.min(stroke.width), stroke.color, &mut mesh);
+        painter.add(Shape::mesh(mesh));
+        return;
+    }
+
+    // Keep the open path's square fringe inside its round caps.
+    let inset = feather.min(radius * 0.5);
+    let last = points.len() - 1;
+    let caps = [points[0], points[last]];
+    if inset > 0. {
+        for (i, next) in [(0, points[1]), (last, points[last - 1])] {
+            let delta = next - points[i];
+            let length = delta.length();
+            if length > 0. {
+                points[i] += delta / length * inset.min(length * 0.5);
+            }
+        }
+    }
+    painter.extend([
+        Shape::circle_filled(caps[0], radius, stroke.color),
+        Shape::circle_filled(caps[1], radius, stroke.color),
+        Shape::line(points, stroke),
+    ]);
 }
 
 fn rounded_line(painter: &Painter, points: Vec<Pos2>, stroke: Stroke) {

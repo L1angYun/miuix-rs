@@ -130,7 +130,7 @@ fn weekday(ui: &mut miuix::egui::Ui, day: &mut i32, enabled: bool) {
 
 ## 验证选值
 
-上游 [NumberPickerTest.kt 的九项用例](https://github.com/compose-miuix-ui/miuix/blob/41c857342915a4e418bf5b10509eb60c661af080/miuix-ui/src/desktopTest/kotlin/top/yukonga/miuix/kmp/basic/NumberPickerTest.kt)在 Rust 中对应以下三组公共接口测试。另有[多列与焦点测试](../tests/number_picker_columns.rs)验证布局重试和延迟确认。
+上游 [NumberPickerTest.kt 的九项用例](https://github.com/compose-miuix-ui/miuix/blob/cc064acc8e113b3d131ca4c9cef78c5b6bc223c2/miuix-ui/src/desktopTest/kotlin/top/yukonga/miuix/kmp/basic/NumberPickerTest.kt)在 Rust 中对应以下三组公共接口测试。另有[多列与焦点测试](../tests/number_picker_columns.rs)验证布局重试和延迟确认。
 
 | 测试 | 核验行为 |
 | --- | --- |

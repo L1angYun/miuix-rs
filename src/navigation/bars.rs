@@ -1068,7 +1068,7 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
                 };
                 let origin = cell.min + vec2(centered(cell.width() - width, ppp), offset);
                 let bounds = Rect::from_min_size(origin, vec2(width, height));
-                self.paint_icon(ui, &tab, bounds, tint);
+                self.paint_icon(ui, &tab, bounds, tint, cell);
             }
             if let Some(caption) = caption
                 && alpha > 0.

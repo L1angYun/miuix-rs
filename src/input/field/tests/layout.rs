@@ -646,6 +646,81 @@ fn decoration_fraction(frame: u32) -> f32 {
 }
 
 #[test]
+fn shift_press_keeps_the_anchor_when_shift_is_released_before_redraw() {
+    for (glass, rtl) in [(false, false), (true, true)] {
+        for paste in [false, true] {
+            let ctx = Context::default();
+            let mut value = String::from("ab中文cde");
+            let mut state = TextEditState::default();
+            state
+                .cursor
+                .set_char_range(Some(CCursorRange::two(CCursor::new(2), CCursor::new(1))));
+            let accept = |_: &str, old: CCursorRange, next: &str, _: CCursorRange| {
+                old.secondary.index == 2 && old.primary.index == 5 && next == "abXde"
+            };
+            let mut run = |events| {
+                let mut layout = None;
+                let (response, _) = frame(&ctx, events, |ui| {
+                    let mut child = ui.new_child(
+                        egui::UiBuilder::new().ui_stack_info(crate::menus::direction_info(rtl)),
+                    );
+                    let report = |l| layout = Some(l);
+                    if glass {
+                        child.add(
+                            GlassTextField::new(&mut value)
+                                .single_line(true)
+                                .state(&mut state)
+                                .accept_edit(accept)
+                                .on_text_layout(report),
+                        )
+                    } else {
+                        child.add(
+                            TextField::new(&mut value)
+                                .single_line(true)
+                                .state(&mut state)
+                                .accept_edit(accept)
+                                .on_text_layout(report),
+                        )
+                    }
+                });
+                assert!(!ctx.input(|i| i.modifiers.shift));
+                (response, layout.unwrap())
+            };
+            run(vec![]).0.request_focus();
+            let (_, layout) = run(vec![]);
+            let point = |i| {
+                layout.galley.pos_from_cursor(CCursor::new(i)).center()
+                    + layout.galley_pos.to_vec2()
+            };
+            // Only the press carries Shift. RawInput ends the frame unmodified.
+            let pos = point(5);
+            let mut events = vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::SHIFT,
+                },
+            ];
+            if paste {
+                events.push(Event::Paste("X".into()));
+                assert!(run(events).0.changed());
+                assert_eq!(value, "abXde");
+            } else {
+                let pressed = run(events).1.cursor_range.unwrap();
+                assert_eq!((pressed.secondary.index, pressed.primary.index), (2, 5));
+                let dragged = run(vec![Event::PointerMoved(point(1))])
+                    .1
+                    .cursor_range
+                    .unwrap();
+                assert_eq!((dragged.secondary.index, dragged.primary.index), (2, 1));
+            }
+        }
+    }
+}
+
+#[test]
 fn the_first_tap_reveals_the_caret_and_starts_the_border_on_release() {
     let ctx = Context::default();
     ctx.style_mut(|style| style.visuals.text_cursor.blink = false);

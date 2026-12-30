@@ -19,6 +19,8 @@ struct Sample {
     width: f32,
     count: usize,
     enabled: bool,
+    indication: Option<bool>,
+    style: Option<crate::MiuixIndication>,
     highlight: Option<i32>,
     rtl: bool,
     time: f64,
@@ -32,6 +34,8 @@ impl Default for Sample {
             width: 245.,
             count: PATH.len(),
             enabled: true,
+            indication: None,
+            style: None,
             highlight: None,
             rtl: false,
             time: 0.,
@@ -70,8 +74,12 @@ impl Sample {
                         let id = ui.make_persistent_id(Id::new("path")).with("breadcrumb");
                         let mut bar = BreadcrumbBar::new(&PATH[..self.count], &mut request)
                             .enabled(self.enabled)
+                            .indication_style(self.style)
                             .list_state(&mut self.state)
                             .id_salt("path");
+                        if let Some(visible) = self.indication {
+                            bar = bar.indication(visible);
+                        }
                         if let Some(i) = self.highlight {
                             bar = bar.highlight_index(i);
                         }
@@ -115,6 +123,56 @@ fn key(key: Key) -> Event {
 }
 fn near(a: f32, b: f32) {
     assert!((a - b).abs() < 0.6, "expected {a} near {b}");
+}
+
+#[test]
+fn segment_tint_can_be_hidden_disabled_or_reset_without_changing_the_request() {
+    let style = crate::MiuixIndication {
+        color: Color32::RED,
+        hover_alpha: 0.125,
+        press_alpha: 0.5,
+        focus_alpha: 0.,
+    };
+    let mut bar = Sample {
+        count: 2,
+        width: 480.,
+        style: Some(style),
+        ..Default::default()
+    };
+    bar.ctx.style_mut(|s| s.animation_time = 0.);
+    let pos = bar.frame(vec![]).items[0].rect.center();
+    let tints = |pass: &Pass, alpha| {
+        let ink = style.color.gamma_multiply(alpha);
+        pass.shapes
+            .iter()
+            .filter(|s| matches!(&s.shape, Shape::Rect(r) if r.fill == ink))
+            .count()
+    };
+    assert_eq!(tints(&bar.frame(vec![Event::PointerMoved(pos)]), 0.125), 1);
+    let down = bar.frame(vec![button(pos, true)]);
+    assert_eq!(tints(&down, 0.625), 1);
+    let tint = style.color.gamma_multiply(0.625);
+    let label = down
+        .shapes
+        .iter()
+        .position(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == PATH[0]))
+        .unwrap();
+    assert!(
+        down.shapes[..label]
+            .iter()
+            .any(|s| matches!(&s.shape, Shape::Rect(r) if r.fill == tint))
+    );
+    let up = bar.frame(vec![button(pos, false)]);
+    assert_eq!(up.request, Some(0));
+    assert_eq!(tints(&up, 0.625), 1);
+    bar.indication = Some(false);
+    assert_eq!(tints(&bar.frame(vec![]), 0.625), 0);
+    bar.indication = Some(true);
+    bar.enabled = false;
+    assert_eq!(tints(&bar.frame(vec![]), 0.625), 0);
+    bar.enabled = true;
+    bar.style = None;
+    assert_eq!(tints(&bar.frame(vec![]), 0.125), 0);
 }
 
 #[test]
@@ -218,6 +276,7 @@ fn disabled_buttons_still_allow_drag_and_keep_vertical_wheel_for_parent() {
     let first = bar.frame(vec![]);
     let pos = first.items[0].rect.center();
     assert!(!first.items[0].enabled());
+    assert_eq!(first.items[0].sense, Sense::hover());
     assert_eq!(bar.click(pos).request, None);
     bar.frame(vec![
         Event::PointerMoved(pos),

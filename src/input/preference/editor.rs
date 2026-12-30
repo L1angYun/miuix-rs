@@ -171,7 +171,7 @@ impl TextFieldPreference<'_> {
             self.title
         };
         let mut layouter = |ui: &Ui, buf: &dyn TextBuffer, _: f32| layout(ui, buf.as_str());
-        let out = TextEdit::singleline(buffer)
+        let editor = TextEdit::singleline(buffer)
             .id(id)
             .frame(false)
             .font(font.clone())
@@ -184,8 +184,8 @@ impl TextFieldPreference<'_> {
             .return_key(None)
             .interactive(enabled)
             .hint_text(hint::semantics(ui, accessible_hint))
-            .layouter(&mut layouter)
-            .show(ui);
+            .layouter(&mut layouter);
+        let out = transform::show_editor(ui, id, editor);
         if let Some(first) = first {
             if desktop && let Some(range) = out.cursor_range {
                 let height = ui.fonts(|fonts| fonts.row_height(&font));

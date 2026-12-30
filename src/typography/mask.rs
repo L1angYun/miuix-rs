@@ -359,9 +359,28 @@ fn plain_run(g: &Galley) -> bool {
         && g.job.sections.iter().all(|s| s.format == *f)
 }
 
-/// Rasterize the original center-aligned row before applying its layer
-/// transform. Only the source baseline is pixel-snapped. The destination
-/// center still follows fractional scroll offsets.
+// Keep the unscaled layout box as the transform origin. The desktop
+// reference places the baseline on the device grid after scaling and
+// translation, even when the wheel has moved a fraction of a pixel.
+fn scaled_label_layer(center: Pos2, line: &Galley, scale: f32) -> TSTransform {
+    let pivot = pos2(center.x, line.rect.center().y);
+    let mut layer = TSTransform::new(center.to_vec2() - pivot.to_vec2() * scale, scale);
+    if let [row] = line.rows.as_slice()
+        && let Some(first) = row.glyphs.first()
+    {
+        let density = line.pixels_per_point;
+        // atlas::paint_at uses y = 0 as the source origin for this layer.
+        let source_px = ((row.pos.y + first.pos.y) * density).round();
+        // Galley bounds are rounded to egui points. Recover the measured
+        // pixel height before scaling around the center of the text box.
+        let pivot_px = (line.rect.height() * density).round() * 0.5;
+        let target_px = center.y * density + (source_px - pivot_px) * scale;
+        layer.translation.y = (target_px.round() - source_px * scale) / density;
+    }
+    layer
+}
+
+/// Reuse the original glyph masks at every scroll position and scale.
 pub(crate) fn scaled_label(
     painter: &Painter,
     center: Pos2,
@@ -371,9 +390,7 @@ pub(crate) fn scaled_label(
 ) -> bool {
     debug_assert_eq!(line.job.halign, egui::Align::Center);
     let origin = pos2(center.x, 0.);
-    let pivot = pos2(center.x, line.rect.center().y);
-    let transform =
-        egui::emath::TSTransform::new(center.to_vec2() - pivot.to_vec2() * scale, scale);
+    let transform = scaled_label_layer(center, line, scale);
     atlas::paint_at(painter, origin, line, color, None, Some(transform)).is_some()
 }
 

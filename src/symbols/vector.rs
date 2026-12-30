@@ -225,15 +225,16 @@ fn monotone(raster: &mut Rasterizer, a: Point, b: Point, c: Point) {
     if start.y == end.y {
         return;
     }
-    // Chord deviation is at most half a quarter-pixel step before snapping.
     let dx = a.x - 2.0 * b.x + c.x;
     let dy = a.y - 2.0 * b.y + c.y;
-    // |a - 2b + c| / (4 n²) <= 1/8 iff its squared norm <= n⁴ / 4.
-    // Most small icons need only two chords, with no roots or rounding.
-    let squared = dx * dx + dy * dy;
-    let n = if squared <= 4.0 {
+    // For two chords the maximum deviation before snapping is
+    // |a - 2b + c| / 16. Allow one scan step (1/4 px) in total across
+    // both axes. Further splitting these short arcs overfills round icons.
+    let n = if dx.abs() + dy.abs() <= 4.0 {
         2
     } else {
+        // Keep the tighter 1/8 px bound for larger curves.
+        let squared = dx * dx + dy * dy;
         ((2.0 * squared.sqrt()).sqrt().ceil() as usize).next_power_of_two()
     };
     // Keep the contour direction for nonzero winding, but advance y from
@@ -395,6 +396,22 @@ mod tests {
         let tools = vector(Symbol::DecorationMaintenance);
         assert!(tools[(22, 3)].a() <= 1);
         assert!(tools[(16, 32)].a().abs_diff(64) <= 1);
+    }
+
+    #[test]
+    fn desktop_coverage_keeps_round_symbols_and_their_counters_in_balance() {
+        let vector = |symbol: Symbol| {
+            SymbolRef::Catalog(symbol)
+                .rasterize_bounds([49; 2], Vec2::splat(49.0), REGULAR, 4096, Coverage::Vector)
+                .0
+        };
+        // Alpha sampled from Compose's 28 dp IconPage at 1.75x, regular weight.
+        let disc = vector(Symbol::AiSearch);
+        assert!(disc[(8, 12)].a().abs_diff(102) <= 8);
+        assert!(disc[(40, 12)].a().abs_diff(98) <= 8);
+        let ring = vector(Symbol::AddCircle);
+        assert!(ring[(17, 7)].a().abs_diff(178) <= 8);
+        assert!(ring[(38, 18)].a().abs_diff(56) <= 8);
     }
 
     #[test]

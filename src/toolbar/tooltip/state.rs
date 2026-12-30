@@ -158,6 +158,22 @@ fn owner(ctx: &Context, key: Id) -> Option<Owner> {
     stored_owner(ctx, key).filter(|o| pass.wrapping_sub(o.pass) <= 1)
 }
 
+fn release_layer(ctx: &Context, id: Id, drawn: bool) {
+    let layer = LayerId::new(Order::Tooltip, id);
+    let transform = if drawn {
+        // Resetting the transform now would paint a dismissed tooltip at
+        // its provisional measurement origin. Removing its paint alone
+        // would leave this pass's Area targets there for the next press.
+        ctx.graphics_mut(|g| *g.entry(layer) = Default::default());
+        ctx.request_repaint();
+        let shift = ctx.screen_rect().width() * 2. + ctx.style().interaction.interact_radius;
+        egui::emath::TSTransform::from_translation(Vec2::new(shift, 0.))
+    } else {
+        egui::emath::TSTransform::IDENTITY
+    };
+    ctx.set_transform_layer(layer, transform);
+}
+
 fn claim(ctx: &Context, key: Id, next: Owner, now: f64) -> bool {
     let pass = next.pass;
     if let Some(previous) = stored_owner(ctx, key) {
@@ -178,21 +194,8 @@ fn claim(ctx: &Context, key: Id, next: Owner, now: f64) -> bool {
         }
         if previous.id != next.id {
             // The outgoing anchor may already have drawn in this pass.
-            let layer = LayerId::new(Order::Tooltip, previous.id);
-            ctx.graphics_mut(|g| *g.entry(layer) = Default::default());
-            // Removing the shapes does not unregister an interactive Area.
-            // Its old targets participate in the next pass's pointer hit test.
             let replaced = previous.pass == pass;
-            let transform = if replaced {
-                ctx.request_repaint();
-                egui::emath::TSTransform::from_translation(Vec2::new(
-                    ctx.screen_rect().width() * 2.,
-                    0.,
-                ))
-            } else {
-                egui::emath::TSTransform::IDENTITY
-            };
-            ctx.set_transform_layer(layer, transform);
+            release_layer(ctx, previous.id, replaced);
             if let Some(mut old) = ctx.data(|d| d.get_temp::<Runtime>(previous.id)) {
                 old.retire(ctx);
                 old.release_transform = replaced;
@@ -322,7 +325,12 @@ impl Runtime {
         0.9 + self.motion.scale * 0.1
     }
 
-    pub fn close(&mut self, ui: &Ui) {
+    pub fn close_after_layout(&mut self, ui: &Ui) {
+        self.close(ui);
+        self.release_transform = !self.motion.running();
+    }
+
+    fn close(&mut self, ui: &Ui) {
         self.deadline = None;
         self.motion.target(false, ui.input(|i| i.time));
         if ui.style().animation_time <= 0. {
@@ -350,14 +358,12 @@ impl Runtime {
         if !self.open() && !self.motion.running() {
             self.retire(ctx);
             if active.take().is_some() {
-                ctx.set_transform_layer(
-                    LayerId::new(Order::Tooltip, id),
-                    egui::emath::TSTransform::IDENTITY,
-                );
+                release_layer(ctx, id, self.release_transform);
                 ctx.data_mut(|d| d.remove::<Option<Owner>>(key));
             }
             if !self.hover
                 && !self.focus
+                && !self.release_transform
                 && self.controlled != Some(true)
                 && self.touch_started.is_none()
             {
@@ -382,7 +388,8 @@ impl Runtime {
             id,
             Some(self),
             [self.scroll, None],
-            active.map(|_| LayerId::new(Order::Tooltip, id)),
+            (active.is_some() || self.release_transform)
+                .then_some(LayerId::new(Order::Tooltip, id)),
         );
     }
 

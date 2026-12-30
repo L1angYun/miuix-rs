@@ -89,6 +89,9 @@ pub fn edit_query(
         || ui.input(|i| {
             i.events.iter().any(|event| match event {
                 Event::Ime(_) => true,
+                // Let the shared filter pair AltGr fallback keys with the
+                // following printable text before egui processes shortcuts.
+                event if super::altgr_edit_key(event) => true,
                 Event::Text(s) => s.contains(['\r', '\n']),
                 // An Enter held after accepting a candidate can repeat in
                 // a batch without IME events. Let the same filter distinguish
@@ -145,7 +148,7 @@ pub fn edit_query(
         .margin(margin)
         .desired_width(f32::INFINITY)
         .return_key(None);
-    let out = configure(editor).show(ui);
+    let out = super::show_editor(ui, id, configure(editor));
     let mut submitted = false;
     if let Some(batch) = batch {
         submitted = batch.submit;

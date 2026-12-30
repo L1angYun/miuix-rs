@@ -469,6 +469,74 @@ fn back_closing_a_nested_dialog_cannot_uncover_a_pending_parent_scrim_click() {
 }
 
 #[test]
+fn committing_a_cascading_popup_preview_does_not_move_the_sheet_below() {
+    use crate::{DropdownEntry, DropdownItem, OverlayCascadingListPopup};
+
+    let children = [DropdownItem::new("Name")];
+    let actions = [DropdownItem::new("Sort by").children(&children)];
+    let entries = [DropdownEntry::new(&actions)];
+    for key in [Key::Escape, Key::BrowserBack] {
+        let ctx = Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let (mut sheet, mut menu) = (true, false);
+        let mut draw = |mount, progress, press: Option<Key>| {
+            menu |= mount;
+            let mut raw = RawInput {
+                screen_rect: Some(Scene::screen()),
+                ..Default::default()
+            };
+            if let Some(key) = press {
+                raw.events.extend([true, false].map(|pressed| Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }));
+            }
+            let mut submenu = None;
+            let mut rect = None;
+            let _ = ctx.run(raw, |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    Scaffold::new().show(ui, |ui| {
+                        // The popup mounts last, but processes input first. Closing it
+                        // clears egui's popup slot before the sheet sees this frame.
+                        let anchor = ui.button("Actions");
+                        let popup = OverlayCascadingListPopup::new(&anchor, &entries)
+                            .open(&mut menu)
+                            .back_progress(progress)
+                            .show(ui);
+                        assert!(popup.activated.is_none());
+                        submenu = popup.submenu;
+                        rect = BottomSheet::new("sheet")
+                            .render_in_root_scaffold(false)
+                            .back_progress(progress)
+                            .show_in_ui(ui, &mut sheet, |ui| ui.add_space(220.))
+                            .rect;
+                    });
+                });
+            });
+            assert!(ctx.input(crate::nav::pending_discrete_back).is_none());
+            (sheet, menu, submenu, rect)
+        };
+        draw(false, 0., None);
+        let rest = draw(false, 0., None).3.unwrap();
+        draw(true, 0., None);
+        draw(false, 0., None);
+        let child = (true, true, Some((0, 0)), Some(rest));
+        let parent = (true, true, None, Some(rest));
+        assert_eq!(draw(false, 0., Some(Key::ArrowRight)), child);
+        assert_eq!(draw(false, 0.5, None), child);
+        assert_eq!(draw(false, 0.5, Some(key)), parent);
+        assert_eq!(draw(false, 0., None), parent);
+        assert_eq!(draw(false, 0.5, None), parent);
+        let committed = draw(false, 0.5, Some(key));
+        assert_eq!(committed, (true, false, None, Some(rest)), "{key:?}");
+        assert!(!draw(false, 0., Some(key)).0);
+    }
+}
+
+#[test]
 fn nested_dialog_consumes_the_mouse_and_keyboard_aliases_before_the_sheet() {
     let ctx = Context::default();
     ctx.style_mut(|style| style.animation_time = 0.);

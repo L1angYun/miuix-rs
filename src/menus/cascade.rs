@@ -537,7 +537,6 @@ fn run(ui: &Ui, popup: CascadingListPopup<'_>, host: Host) -> CascadingDropdownR
     let mut response = popup.response;
     let items = popup.items;
     let collapse = popup.collapse;
-    let back = popup.back;
     let controlled = popup.visibility.controlled();
     let requested = popup.visibility.requested();
     let ctx = ui.ctx();
@@ -569,6 +568,7 @@ fn run(ui: &Ui, popup: CascadingListPopup<'_>, host: Host) -> CascadingDropdownR
     let allowed = response.enabled() && screen.is_positive();
     let external_close = requested == Some(false) && !clicked;
     let opening = !was_open && (clicked || (requested == Some(true) && !state.motion.open));
+    let back = host.preview(ctx, popup.back, allowed && opening);
     let rows = if allowed && !external_close && (opening || was_open) {
         items.rows()
     } else {

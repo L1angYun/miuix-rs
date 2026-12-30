@@ -27,6 +27,46 @@ fn run(ctx: &Context, scale: f32, mut test: impl FnMut(&Ui)) -> egui::FullOutput
 }
 
 #[test]
+fn picker_snaps_the_baseline_after_scaling_about_the_layout_center() {
+    let ctx = context();
+    for density in [1., 1.75, 2.] {
+        let _ = run(&ctx, density, |ui| {
+            let mut job = TextStyle::new(32.).layout_job(ui, "17", Color32::WHITE, 160.);
+            job.halign = egui::Align::Center;
+            let line = ui.painter().layout_job(job);
+            let row = &line.rows[0];
+            let baseline = ((row.pos.y + row.glyphs[0].pos.y) * density).round();
+            let offset = baseline - (line.rect.height() * density).round() * 0.5;
+            // A rounded logical height must not flip the final device pixel.
+            for target in [110.499, 110.501] {
+                let center = pos2(103.25, (target - offset * 0.92) / density);
+                let layer = scaled_label_layer(center, &line, 0.92);
+                let at = layer * pos2(center.x, baseline / density);
+                assert!((at.y * density - target.round()).abs() < 0.001);
+            }
+            // A 67 px upward drag crosses the 1/8 px mouse threshold.
+            // Adjacent rows can round in opposite directions in this frame.
+            let pitch = 42. * density;
+            for index in -2..=2 {
+                let dy = index as f32 * pitch - (67. - 0.125);
+                let distance = dy.abs() / (2.5 * pitch);
+                if distance >= 1. {
+                    continue;
+                }
+                let scale = 1. - 0.2 * distance;
+                let center = pos2(103.25, (412. + dy) / density);
+                let layer = scaled_label_layer(center, &line, scale);
+                let at = layer * pos2(center.x, baseline / density);
+                let expected = (412. + dy + offset * scale).round();
+                assert!((at.y * density - expected).abs() < 0.001);
+                assert!((at.x - center.x).abs() < 0.001);
+                assert_eq!(layer.scaling, scale);
+            }
+        });
+    }
+}
+
+#[test]
 fn heading_reuses_ink_during_translation_and_tint_but_separates_platform_metrics() {
     let ctx = context();
     let draw = |native, x, color| {

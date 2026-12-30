@@ -31,6 +31,63 @@ fn button(pos: Pos2, pressed: bool) -> Event {
 }
 
 #[test]
+fn another_viewport_cannot_consume_a_pending_arrow_or_hide_the_keyboard_highlight() {
+    use egui::ViewportId;
+
+    let ctx = Context::default();
+    ctx.set_embed_viewports(false);
+    ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+    let root = ViewportId::ROOT;
+    let child = ViewportId::from_hash_of("menu peer");
+    let id = Id::new("same menu");
+    let first = id.with((0usize, 0usize));
+    let second = id.with((0usize, 1usize));
+    let items = [DropdownItem::new("First"), DropdownItem::new("Second")];
+    let rows: Vec<_> = Items::Single(&items).rows(None).collect();
+    let draw = |viewport_id, events| {
+        let mut input = RawInput {
+            viewport_id,
+            events,
+            ..Default::default()
+        };
+        input.viewports.entry(child).or_default().parent = Some(root);
+        let mut state = None;
+        let _ = ctx.run(input, |ctx| {
+            if viewport_id == root {
+                ctx.show_viewport_deferred(child, Default::default(), |_, _| {});
+            }
+            CentralPanel::default().show(ctx, |ui| {
+                if ctx.cumulative_pass_nr() == 0 {
+                    ui.memory_mut(|m| m.request_focus(first));
+                }
+                ui.set_width(200.);
+                let mut list = RowList::popup(ui, &rows, 200.);
+                draw_list(ui, id, &mut list, None);
+                state = Some((ui.memory(|m| m.focused()), keyboard_focus(ui)));
+            });
+        });
+        state.unwrap()
+    };
+    draw(root, vec![]);
+    draw(child, vec![]);
+    draw(child, vec![]);
+    let key = Event::Key {
+        key: Key::ArrowDown,
+        pressed: true,
+        physical_key: None,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    assert_eq!(draw(root, vec![key]), (Some(second), true));
+    // This child pass number is exactly the root's next pass number.
+    assert_eq!(
+        draw(child, vec![Event::PointerMoved(pos2(400., 200.))]),
+        (Some(first), false)
+    );
+    assert_eq!(draw(root, vec![]), (Some(second), true));
+}
+
+#[test]
 fn standalone_choices_match_the_list_edges_and_dialog_insets() {
     let ctx = Context::default();
     frame(&ctx, vec![], |ui| {

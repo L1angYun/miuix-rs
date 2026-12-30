@@ -443,8 +443,8 @@ impl Layout {
 // Keyboard navigation receives a highlight. The initial focus used for
 // arrow-key routing should not paint an extra selected row after a tap.
 fn keyboard_focus(ui: &Ui) -> bool {
-    ui.data(|d| d.get_temp::<bool>(Id::new("miuix.menu.keyboard")))
-        .unwrap_or(false)
+    let key = crate::list_popup::viewport_key(ui.ctx(), Id::new("miuix.menu.keyboard"));
+    ui.data(|d| d.get_temp::<bool>(key)).unwrap_or(false)
 }
 
 fn show_row(
@@ -555,7 +555,8 @@ fn update_modality(ui: &Ui) {
         })
     });
     if let Some(keyboard) = modality {
-        ui.data_mut(|d| d.insert_temp(Id::new("miuix.menu.keyboard"), keyboard));
+        let key = crate::list_popup::viewport_key(ui.ctx(), Id::new("miuix.menu.keyboard"));
+        ui.data_mut(|d| d.insert_temp(key, keyboard));
     }
 }
 
@@ -572,8 +573,9 @@ pub(super) fn draw_list(
     let mut activated = None;
     let palette = RowColors::new(ui, mode, custom);
     update_modality(ui);
-    if let Some((pass, target)) =
-        ui.data_mut(|d| d.remove_temp::<(u64, Index)>(id.with("arrow-target")))
+    // The logical row IDs may match across windows, but focus is per viewport.
+    let key = crate::list_popup::viewport_key(ui.ctx(), id.with("arrow-target"));
+    if let Some((pass, target)) = ui.data_mut(|d| d.remove_temp::<(u64, Index)>(key))
         && pass.wrapping_add(1) == ui.ctx().cumulative_pass_nr()
         && rows.iter().any(|r| r.item.enabled && r.index == target)
         && ui.is_enabled()

@@ -175,6 +175,7 @@ struct Scene {
     anchor: Pos2,
     row: Pos2,
     bounds: Option<Rect>,
+    client_frame: Option<crate::WindowComponentFrame>,
     area: Option<Rect>,
     area_layer: Option<LayerId>,
     back: f32,
@@ -209,7 +210,9 @@ impl Scene {
                 {
                     self.underlying += 1;
                 }
-                let popup = OverlayListPopup::new(&anchor)
+                let mut popup = OverlayListPopup::new(&anchor);
+                popup.window_frame = self.client_frame;
+                let popup = popup
                     .open(&mut self.open)
                     .bounds(self.bounds.unwrap_or(ctx.screen_rect()))
                     .back_progress(self.back)
@@ -865,6 +868,40 @@ fn overlay_list_places_rows_in_the_frame_but_the_scrim_fills_the_local_scaffold(
     };
     assert!(!tap(pos2(20., 70.)));
     assert!(tap(pos2(150., 70.)));
+}
+
+#[test]
+fn restoring_rows_does_not_steal_a_press_on_the_empty_backdrop() {
+    for restore_while_held in [false, true] {
+        let mut s = Scene::opened(160.);
+        let row = s.row;
+        s.client_frame = Some(crate::WindowComponentFrame {
+            insets: crate::SafeInsets {
+                bottom: 600.,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        s.frame(vec![]);
+        assert!(s.open && !s.blue);
+        s.contact(row, TouchPhase::Start);
+        s.client_frame = None;
+        if restore_while_held {
+            s.frame(vec![]);
+            assert!(s.open && s.blue);
+        }
+        s.contact(row, TouchPhase::End);
+        assert_eq!(
+            (s.open, s.requests, s.selected, s.underlying),
+            (false, 1, 0, 0)
+        );
+        if !restore_while_held {
+            // An old recording must not flash back on an otherwise empty exit.
+            assert!(!s.blue);
+        }
+        s.tap(row);
+        assert_eq!((s.requests, s.selected, s.underlying), (1, 0, 1));
+    }
 }
 
 #[test]

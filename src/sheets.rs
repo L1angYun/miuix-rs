@@ -518,6 +518,7 @@ impl<'a> BottomSheet<'a> {
         if !screen.is_positive() {
             if *open && let Some(state) = previous {
                 // A temporarily clipped pane is still mounted.
+                self.release_drag(ctx, &state);
                 self.watch_session(ctx, key, &state);
             }
             if pane.is_some()
@@ -562,6 +563,7 @@ impl<'a> BottomSheet<'a> {
         if *open && state.phase == Phase::Closing {
             state.begin(Phase::Opening);
         } else if !*open && state.phase != Phase::Closing {
+            self.release_drag(ctx, &state);
             state.close(self.dismissible);
         }
         // A keyboard or a resized host changes the constraint independently
@@ -639,17 +641,16 @@ impl<'a> BottomSheet<'a> {
                 if drag.body {
                     state.body_offset = Some(state.scroll_y);
                 }
-                if ctx.dragged_id().is_some_and(|id| {
-                    id == handle_id || id == body_id || Some(id) == state.scroll_drag()
-                }) {
-                    ctx.stop_dragging();
-                }
+                self.release_drag(ctx, &state);
             }
             if *open
                 && !blocked
                 && state.phase != Phase::Fling
                 && self.back > 0.
                 && (pane.is_none() || Host::owns_back(ctx, layer))
+                // A popup may already have handled and committed this
+                // preview earlier in the same layout pass.
+                && crate::menus::host::claim_preview(ctx, layer, self.back) > 0.
             {
                 if state.phase != Phase::Back {
                     state.begin_interaction(Phase::Back);
@@ -1056,6 +1057,7 @@ impl<'a> BottomSheet<'a> {
         {
             *open = false;
             result.dismiss_requested = true;
+            self.release_drag(ctx, &state);
             state.close(self.dismissible);
         }
         result.rect = Some(rect);
@@ -1119,8 +1121,21 @@ impl<'a> BottomSheet<'a> {
         }
     }
 
+    // egui keeps the pointer capture even if the widget is removed. A drag
+    // handed off to the list can outlive State::drag and resume on reopen.
+    fn release_drag(&self, ctx: &Context, state: &State) {
+        if ctx.dragged_id().is_some_and(|id| {
+            id == self.id.with("handle")
+                || id == self.id.with("body")
+                || Some(id) == state.scroll_drag()
+        }) {
+            ctx.stop_dragging();
+        }
+    }
+
     // Only viewport modals must wait for egui's focus barrier to clear.
     fn clear_session(&self, ctx: &Context, key: Id, state: &State) -> Option<Id> {
+        self.release_drag(ctx, state);
         ctx.data_mut(|d| {
             d.remove::<State>(key);
             d.remove::<GestureVelocity>(self.id.with("handle"));

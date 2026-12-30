@@ -441,7 +441,7 @@ impl<'a, const RICH: bool> AnchoredTooltip<'a, RICH> {
             state.remember_focus(ctx, layer);
             if out.response.should_close() {
                 state.restore_focus(&anchor);
-                state.close(ui);
+                state.close_after_layout(ui);
             }
         }
         state.save(ctx, id);

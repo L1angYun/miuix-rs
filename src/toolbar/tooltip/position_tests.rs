@@ -196,3 +196,88 @@ fn the_action_receives_clicks_at_the_provider_position() {
     assert_eq!(count.get(), 1);
     assert!(!state.is_visible(&ctx));
 }
+
+#[test]
+fn closing_one_group_cannot_cover_a_sibling_at_the_measurement_origin() {
+    let ctx = context();
+    ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+    let base = TooltipState::new("shared anchor");
+    let states = [base.group("first"), base.group("second")];
+    states[0].show(&ctx);
+    states[1].show_with_priority(&ctx, TooltipPriority::PreventUserInput);
+    let colors = [Color32::RED, Color32::BLUE];
+    let clicked = Cell::new(None);
+    let window = Rect::from_min_size(pos2(20., 24.), vec2(136., 56.));
+    let draw = |rtl, events| {
+        let input = RawInput {
+            screen_rect: Some(window),
+            events,
+            ..Default::default()
+        };
+        let output = ctx.run(input, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                let builder = UiBuilder::new().ui_stack_info(crate::menus::direction_info(rtl));
+                ui.scope_builder(builder, |ui| {
+                    // Both actions are inside the same anchor, so neither
+                    // press should dismiss the other group as an outside tap.
+                    let anchor = ui.interact(window, ui.id().with("trigger"), Sense::click());
+                    for (i, state) in states.into_iter().enumerate() {
+                        RichTooltipBox::new("")
+                            .state(state)
+                            .visible(true)
+                            .inside_margin(Vec2::ZERO)
+                            .position_provider(&|p| {
+                                if p.rtl == (i == 0) {
+                                    p.window.right_top() - vec2(p.size.x, 0.)
+                                } else {
+                                    p.window.min
+                                }
+                            })
+                            .attach_with(ui, &anchor, |ui| {
+                                let (rect, hit) =
+                                    ui.allocate_exact_size(vec2(50., 36.), Sense::click());
+                                ui.painter().rect_filled(rect, 0., colors[i]);
+                                if hit.clicked() {
+                                    clicked.set(Some(i));
+                                    ui.close();
+                                }
+                            });
+                    }
+                });
+            });
+        });
+        colors.map(|color| {
+            output.shapes.iter().find_map(|entry| match &entry.shape {
+                Shape::Rect(r) if r.fill == color => Some(r.rect.intersect(entry.clip_rect)),
+                _ => None,
+            })
+        })
+    };
+    let _ = draw(true, vec![]);
+    let rtl = draw(true, vec![]).map(Option::unwrap);
+    let ltr = draw(false, vec![]).map(Option::unwrap);
+    assert_eq!(rtl, [ltr[1], ltr[0]]);
+    assert!(ltr[0].right() < ltr[1].left());
+    let click = |i: usize| {
+        let pos = ltr[i].center();
+        let button = |pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        let _ = draw(false, vec![Event::PointerMoved(pos), button(true)]);
+        let painted = draw(false, vec![button(false)]);
+        assert_eq!(clicked.take(), Some(i));
+        painted
+    };
+    assert_eq!(click(1), [Some(ltr[0]), None]);
+    assert!(states[0].is_open(&ctx) && !states[1].is_visible(&ctx));
+    // No idle pass before the next press over the old local measurement area.
+    assert_eq!(click(0), [None, None]);
+    let _ = draw(false, vec![]);
+    for state in states {
+        let layer = LayerId::new(Order::Tooltip, state.key(&ctx));
+        assert!(ctx.layer_transform_to_global(layer).is_none());
+    }
+}

@@ -418,7 +418,10 @@ impl Sliders {
         use miuix::typography::platform_dp;
 
         ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
-        let origin = ui.cursor().min;
+        let mut origin = ui.cursor().min;
+        // Compose places the row at an integer pixel after measuring the
+        // preceding preferences. Keep the tracks and captions on that origin.
+        origin.y = platform_dp(ui, origin.y);
         let scale = ui.pixels_per_point();
         let widths = demo_widths(ui.available_width(), [1.; 5], scale);
         let thickness = platform_dp(ui, 25.);

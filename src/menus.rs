@@ -732,8 +732,10 @@ fn navigate(ui: &Ui, id: Id, rows: &[Row<'_>], current: usize) {
             }
             // egui applies its own directional focus search at the end of
             // this pass. Resolve the logical row before the next key event.
-            let pass = ui.ctx().cumulative_pass_nr();
-            ui.data_mut(|d| d.insert_temp(id.with("arrow-target"), (pass, rows[next].index)));
+            let ctx = ui.ctx();
+            let key = crate::list_popup::viewport_key(ctx, id.with("arrow-target"));
+            let target = (ctx.cumulative_pass_nr(), rows[next].index);
+            crate::list_popup::store_popup_state(ctx, key, target, [None; 2]);
             ui.ctx()
                 .request_discard("Apply menu keyboard focus before painting");
             break;

@@ -150,6 +150,7 @@ pub struct BreadcrumbBar<'a> {
     highlight: Option<usize>,
     enabled: bool,
     indication: bool,
+    indication_style: Option<crate::MiuixIndication>,
     colors: Option<BreadcrumbBarColors>,
     margin: Margin,
     max_width: f32,
@@ -178,6 +179,7 @@ impl<'a> BreadcrumbBar<'a> {
             request,
             enabled: true,
             indication: true,
+            indication_style: None,
             colors: None,
             margin: Self::INSIDE_MARGIN,
             max_width: Self::ITEM_MAX_WIDTH,
@@ -199,9 +201,16 @@ impl<'a> BreadcrumbBar<'a> {
         self
     }
 
-    /// Toggle the theme's press and hover indication.
+    /// Toggle the press, hover and focus indication independently of its style.
     pub fn indication(mut self, enabled: bool) -> Self {
         self.indication = enabled;
+        self
+    }
+
+    /// Override each segment's tint. Pass `None` to follow the local theme.
+    /// [Self::indication] controls visibility and defaults to true.
+    pub fn indication_style(mut self, style: impl Into<Option<crate::MiuixIndication>>) -> Self {
+        self.indication_style = style.into();
         self
     }
 
@@ -389,13 +398,32 @@ fn keyboard_target(ui: &Ui, id: Id, count: usize, rtl: bool) -> Option<usize> {
 }
 
 impl Segment {
-    fn paint(&self, ui: &Ui, hit: &Response, indication: bool) {
+    fn paint(
+        &self,
+        ui: &Ui,
+        hit: &Response,
+        indication: bool,
+        style: Option<crate::MiuixIndication>,
+    ) {
         let rect = hit.rect;
         if !rect.is_positive() || !ui.is_rect_visible(rect) {
             return;
         }
         let radius = rect.height() / 2.;
-        let bg = ui.painter().add(squircle_shape(rect, radius, self.fill));
+        let mut bg = ui.painter().add(squircle_shape(rect, radius, self.fill));
+        // MiuixIndication draws its tint before drawContent. Keep the
+        // capsule native and clip only the label, even at full press alpha.
+        if indication {
+            let tint = Indication::overlay_with_style(ui, hit, false, Palette::of(ui), style);
+            if tint.a() > 0 {
+                let painter = ui.painter_at(rect);
+                bg = if rect.width() == rect.height() {
+                    painter.circle_filled(rect.center(), radius, tint)
+                } else {
+                    painter.rect_filled(rect, radius.min(rect.width() / 2.), tint)
+                };
+            }
+        }
         let pos =
             rect.center() - self.label.size() * 0.5 + self.style.galley_offset(ui, &self.label);
         ui.painter().galley(pos, self.label.clone(), self.ink);
@@ -403,11 +431,6 @@ impl Segment {
         // must not paint through the capsule's circular clip.
         let clip = squircle_points_with_extension(rect, radius, 1.);
         crate::material::clip::children(ui, bg, rect, &clip, false);
-        let overlay = if indication {
-            Indication::overlay(ui, hit, false, Palette::of(ui))
-        } else {
-            Color32::TRANSPARENT
-        };
         super::paint_face(
             ui,
             hit,
@@ -415,7 +438,7 @@ impl Segment {
             radius,
             Color32::TRANSPARENT,
             self.ink,
-            overlay,
+            Color32::TRANSPARENT,
         );
     }
 }
@@ -545,7 +568,7 @@ impl Widget for BreadcrumbBar<'_> {
                         vec2(item.width, Self::ITEM_HEIGHT),
                     );
                     let mut hit = list
-                        .interact(face, id.with(i), Sense::click())
+                        .interact(face, id.with(i), super::icon_button_sense(list))
                         .on_hover_cursor(CursorIcon::PointingHand);
                     crate::controls::cancel_press(list, &mut hit);
                     hit.widget_info(|| {
@@ -557,7 +580,7 @@ impl Widget for BreadcrumbBar<'_> {
                     if hit.clicked() {
                         *self.request = Some(i);
                     }
-                    item.paint(list, &hit, self.indication);
+                    item.paint(list, &hit, self.indication, self.indication_style);
                     if i + 1 < items.len() {
                         separator(
                             list,

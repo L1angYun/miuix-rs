@@ -7,7 +7,8 @@ use super::{BackdropEffects, effects::valid_image};
 use egui::{Color32, ColorImage, Pos2, Rect, Vec2, pos2, vec2};
 
 /// Read-only input to one custom pass. All taps see the completed preceding
-/// pass, even when reading a pixel already visited in this pass.
+/// pass as 8-bit premultiplied sRGBA, even when reading a pixel already visited
+/// in this pass.
 pub struct BackdropPixel<'a> {
     input: &'a ColorImage,
     xy: [usize; 2],
@@ -109,6 +110,8 @@ impl<'a> BackdropEffectChain<'a> {
     }
 
     /// Filter an entire image in place. Invalid images or densities are ignored.
+    /// Zero-radius passes update pixels directly. If a callback panics, the
+    /// image can contain partial results.
     pub fn apply(&self, image: &mut ColorImage, pixels_per_point: f32) {
         if !valid_image(image) || !pixels_per_point.is_finite() || pixels_per_point <= 0. {
             return;
@@ -192,21 +195,76 @@ impl Plan<'_> {
                 Stage::Custom(radius, filter) => {
                     let radius = radius_px(*radius, density);
                     let width = image.width();
-                    scratch.clear();
-                    scratch.extend((0..image.pixels.len()).map(|i| {
+                    let evaluate = |input: &ColorImage, i: usize| {
                         let (x, y) = (i % width, i / width);
                         filter(BackdropPixel {
-                            input: image,
+                            input,
                             xy: [x, y],
                             radius,
                             position: pos2(x as f32 + 0.5, y as f32 + 0.5) - rect.min.to_vec2(),
                             size: rect.size(),
                             pixels_per_point: density,
                         })
-                    }));
+                    };
+                    if radius == [0, 0] {
+                        // Every possible tap clamps to the current pixel.
+                        // Finish its reads before overwriting it in place.
+                        for i in 0..image.pixels.len() {
+                            let color = evaluate(image, i);
+                            image.pixels[i] = color;
+                        }
+                        continue;
+                    }
+                    scratch.clear();
+                    scratch.extend((0..image.pixels.len()).map(|i| evaluate(image, i)));
                     std::mem::swap(&mut image.pixels, &mut scratch);
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backdrop::{BlendColorEntry, BlurBlendMode, BlurColors};
+
+    #[test]
+    fn pointwise_filter_reuses_storage_after_a_full_precision_blend_stack() {
+        // Each red contribution is < 0.5 byte. Rounding after each layer
+        // would lose all eight. The ninth layer must be ignored.
+        let mut layers = [BlendColorEntry::from_argb(0x01600000, BlurBlendMode::SrcOver); 9];
+        layers[8] = BlendColorEntry::from_argb(0xff00ff00, BlurBlendMode::SrcOver);
+        let mut image = ColorImage::filled([3, 2], Color32::BLACK);
+        let storage = image.pixels.as_ptr();
+        BackdropEffects::new()
+            .blend_colors(BlurColors::new(layers))
+            .effect(Vec2::ZERO, |pixel| {
+                let src = pixel.sample(i32::MIN, i32::MAX);
+                Color32::from_rgb(0, src.r(), src.g())
+            })
+            .apply(&mut image, 1.5);
+        assert_eq!(image.pixels.as_ptr(), storage);
+        assert!(
+            image
+                .pixels
+                .iter()
+                .all(|p| *p == Color32::from_rgb(0, 3, 0))
+        );
+    }
+
+    #[test]
+    fn mixed_passes_preserve_snapshot_reads_and_premultiplied_bytes() {
+        let a = Color32::from_rgba_premultiplied(1, 2, 3, 4);
+        let b = Color32::from_rgb_additive(19, 27, 44);
+        let c = Color32::from_rgba_premultiplied(81, 7, 19, 39);
+        let mut image = ColorImage::new([4, 1], vec![a, b, c, Color32::WHITE]);
+        BackdropEffects::new()
+            .effect(Vec2::ZERO, |p| p.sample(-5, 3))
+            .effect(vec2(0.25, 0.), |p| p.sample(-1, 0))
+            .effect(vec2(f32::NAN, -1.), |p| p.sample(4, -7))
+            .effect(vec2(0.25, 0.), |p| p.sample(1, 0))
+            .apply(&mut image, 2.);
+        assert_eq!(image.pixels, [a, b, c, c]);
     }
 }

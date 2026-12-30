@@ -247,7 +247,9 @@ fn check_badges<const FLOAT: bool>(rtl: bool, scale: f32) {
     let dot = badges.next().unwrap();
     let count = badges.next().unwrap();
     assert!((dot.size() - Vec2::splat(6.)).length() < 0.01);
-    assert!((count.height() - 16. * scale).abs() < 0.01, "{count:?}");
+    let font = 11. * scale.min(1.2);
+    let height = (font * 1.3).round().max(16.);
+    assert!((count.height() - height).abs() < 0.01, "{count:?}");
     let sign = if rtl { -1. } else { 1. };
     let dot_end = dot.center().x + sign * 3.;
     assert!((dot_end - icons[0].center().x - sign * icons[0].width() * 0.5).abs() < 0.01);
@@ -256,8 +258,77 @@ fn check_badges<const FLOAT: bool>(rtl: bool, scale: f32) {
     assert!((end - (icons[1].width() * 0.5 - 12. + count.width()).min(limit)).abs() < 0.01);
     let top = (icons[1].top() + 14. - count.height()).max(if FLOAT { 2. } else { 0. });
     assert!((count.top() - top).abs() < 0.01);
-    assert!(shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
-        if t.galley.text() == "99+" && t.galley.job.sections[0].format.font_id.size == 11. * scale)));
+    assert!(
+        shapes
+            .iter()
+            .any(|s| matches!(&s.shape, egui::Shape::Text(t)
+        if t.galley.text() == "99+" && t.galley.job.sections[0].format.font_id.size == font))
+    );
+}
+
+#[test]
+fn tall_rail_badges_follow_the_item_rulers_even_in_a_centered_scroll_column() {
+    for rtl in [false, true] {
+        for (mode, inset) in [(None, 4.), (Some(false), 16.), (Some(true), 14.)] {
+            let ctx = Context::default();
+            crate::typography::TextStyles {
+                footnote2: TextStyle::new(24.),
+                ..Default::default()
+            }
+            .apply(&ctx);
+            let icon = Cell::new(Rect::NOTHING);
+            let cell = Cell::new(Rect::NOTHING);
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(240., 360.))),
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    let layout = if rtl {
+                        egui::Layout::right_to_left(Align::Min)
+                    } else {
+                        egui::Layout::left_to_right(Align::Min)
+                    };
+                    ui.with_layout(layout, |ui| {
+                        let mut selected = 0;
+                        let mut expanded = mode.unwrap_or_default();
+                        let mut rail = NavigationRail::new(&mut selected, &["A"])
+                            .width(60.)
+                            .show_divider(false)
+                            .icon_painter(|_, _, rect, _, _| icon.set(rect))
+                            .badge(0, Badge::new("1").container_color(Color32::BLUE));
+                        if mode.is_some() {
+                            rail = rail.expanded_state(&mut expanded);
+                        }
+                        cell.set(ui.add(rail).rect);
+                    });
+                });
+            });
+            let count = out
+                .shapes
+                .iter()
+                .find_map(|entry| match &entry.shape {
+                    egui::Shape::Path(p) if p.fill == Color32::BLUE => {
+                        Some(Rect::from_points(&p.points))
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            // A 31-point badge reaches the rail's trailing edge and top
+            // ruler. Fixed items reserve 12 points above that ruler.
+            assert!((count.height() - 31.).abs() < 0.01);
+            assert!(
+                (count.top() - (icon.get().top() - inset)).abs() < 0.01,
+                "{mode:?} {count:?}"
+            );
+            let edge = if rtl {
+                count.left() - cell.get().left()
+            } else {
+                cell.get().right() - count.right()
+            };
+            assert!(edge.abs() < 0.01, "{mode:?} rtl={rtl} {count:?}");
+        }
+    }
 }
 
 #[test]

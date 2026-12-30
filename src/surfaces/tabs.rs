@@ -60,6 +60,7 @@ pub struct TabRow<'a> {
     colors: Option<TabRowColors>,
     contour: bool,
     indication: bool,
+    indication_style: Option<crate::MiuixIndication>,
     controlled: bool,
 }
 
@@ -80,6 +81,7 @@ impl<'a> TabRow<'a> {
             colors: None,
             contour: true,
             indication: false,
+            indication_style: None,
             controlled: false,
         }
     }
@@ -162,6 +164,13 @@ impl<'a> TabRow<'a> {
     /// Show a hover and press overlay. As in Miuix, it is off by default.
     pub fn indication(mut self, enabled: bool) -> Self {
         self.indication = enabled;
+        self
+    }
+
+    /// Override the tint on plain and contour tabs. Pass `None` to restore
+    /// the default overlay. Enable it separately with [Self::indication].
+    pub fn indication_style(mut self, style: impl Into<Option<crate::MiuixIndication>>) -> Self {
+        self.indication_style = style.into();
         self
     }
 
@@ -780,13 +789,14 @@ impl Widget for TabRow<'_> {
                 .take()
                 .filter(|&i| !visible.contains(&i) && focused == Some(id.with(i)));
             let mut tabs = Vec::with_capacity(visible.len() + usize::from(keep.is_some()));
+            let sense = crate::actions::icon_button_sense(list);
             for index in visible.chain(keep) {
                 let bounds = segment(index as f32);
                 let in_view = bounds.intersect(clip).is_positive();
                 if !in_view && focused != Some(id.with(index)) {
                     continue;
                 }
-                let mut tab = list.interact(bounds, id.with(index), Sense::click());
+                let mut tab = list.interact(bounds, id.with(index), sense);
                 // A disabled pass can keep egui's click candidate alive.
                 // As with other selectable rows, require a continuous press
                 // and suppress the synthetic release after Touch::Cancel.
@@ -824,7 +834,7 @@ impl Widget for TabRow<'_> {
                 && focused != Some(id.with(index))
                 && !tabs.iter().any(|(i, _)| *i == index)
             {
-                let tab = list.interact(segment(index as f32), id.with(index), Sense::click());
+                let tab = list.interact(segment(index as f32), id.with(index), sense);
                 tabs.push((index, tab));
             }
             if *self.selected != previous {
@@ -885,7 +895,14 @@ impl Widget for TabRow<'_> {
                     }
                 }
                 if self.indication {
-                    paint_feedback(list, &tab, bounds, layout.radius);
+                    if let Some(style) = self.indication_style {
+                        let tint = style.overlay(list, &tab, false);
+                        if tint.a() > 0 {
+                            corners.fill(list.painter(), bounds, layout.radius, tint);
+                        }
+                    } else {
+                        paint_feedback(list, &tab, bounds, layout.radius);
+                    }
                 }
                 focus_ring(list, &tab, bounds, layout.radius);
                 let color = if !tab.enabled() {

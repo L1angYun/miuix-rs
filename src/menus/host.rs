@@ -13,6 +13,21 @@ fn registry(ctx: &Context) -> Id {
     Id::new(("miuix.local.popups", ctx.viewport_id()))
 }
 
+// A committed Back can restore another host before its layout, including
+// in a sizing pass. Do not apply the same preview to that host as well.
+pub(crate) fn claim_preview(ctx: &Context, layer: LayerId, progress: f32) -> f32 {
+    let frame = crate::dismiss::OverlayClock::frame(ctx);
+    let key = Id::new(("miuix.popup.preview", ctx.viewport_id()));
+    if let Some((seen, owner)) = ctx.data(|d| d.get_temp::<Option<(u64, LayerId)>>(key).flatten())
+        && seen == frame
+    {
+        return if owner == layer { progress } else { 0. };
+    }
+    // A recreated viewport can reuse both its ID and the frame counter.
+    crate::list_popup::store_popup_state(ctx, key, Some((frame, layer)), [None; 2]);
+    progress
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Host {
     pub id: Id,
@@ -74,6 +89,8 @@ impl Host {
                     *seen = pass;
                 }
             });
+            // Drop the history with its viewport, even if there was no final close.
+            crate::list_popup::store_popup_with_input::<Locals>(ctx, key, None, [None; 2], None);
         }
         if current {
             Popup::open_id(ctx, self.id);
@@ -120,6 +137,14 @@ impl Host {
 
     pub fn takes_back(self, ctx: &Context) -> bool {
         Popup::is_id_open(ctx, self.id) && ctx.memory(|m| m.allows_interaction(self.layer))
+    }
+
+    pub fn preview(self, ctx: &Context, progress: f32, opening: bool) -> f32 {
+        if progress > 0. && (self.takes_back(ctx) || (opening && !Popup::is_any_open(ctx))) {
+            claim_preview(ctx, self.layer, progress)
+        } else {
+            0.
+        }
     }
 
     // Use the layer that actually received the tap, even if the upper

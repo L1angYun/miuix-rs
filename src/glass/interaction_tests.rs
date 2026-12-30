@@ -890,7 +890,11 @@ fn scaled_badges_keep_their_logical_icon_anchor_and_do_not_size_the_row() {
                             let mut active = 0;
                             let mut bar = GlassNavigationBar::new(&mut active, &["Home", "More"])
                                 .font_scale(scale)
-                                .icon_painter(|_, i, rect, _, _| icons.borrow_mut()[i] = rect);
+                                .icon_painter(|p, i, rect, tint, _| {
+                                    icons.borrow_mut()[i] = rect;
+                                    // Magnifying the drawing must not enlarge the anchor.
+                                    p.circle_filled(rect.center(), rect.width() * 0.65, tint);
+                                });
                             if badged {
                                 bar = bar.badge(0, Badge::dot()).badge(1, Badge::new("99+"));
                             }
@@ -924,7 +928,7 @@ fn scaled_badges_keep_their_logical_icon_anchor_and_do_not_size_the_row() {
                     _ => None,
                 })
                 .unwrap();
-            close(font_size, 11. * scale);
+            close(font_size, 11. * scale.min(1.2));
             let mut badges = shapes.iter().filter_map(|s| match &s.shape {
                 Shape::Path(p) if p.fill == colors.error => Some(Rect::from_points(&p.points)),
                 _ => None,
@@ -934,7 +938,7 @@ fn scaled_badges_keep_their_logical_icon_anchor_and_do_not_size_the_row() {
             let px = |d: f32| (d * density).round() / density;
             close(dot.width(), px(6.));
             close(dot.height(), px(6.));
-            close(count.height(), px((16. * scale).max(16.)));
+            close(count.height(), px(16.).max(px(1.3 * font_size)));
             close(dot.top(), icons[0].top());
             close(count.bottom(), icons[1].top() + px(14.));
             if rtl {
@@ -943,6 +947,125 @@ fn scaled_badges_keep_their_logical_icon_anchor_and_do_not_size_the_row() {
             } else {
                 close(dot.right(), icons[0].right());
                 close(count.left(), icons[1].right() - px(12.));
+            }
+        }
+    }
+}
+
+// GlassNavigationBarBadgeTest measures the actual badge, before the
+// capsule clips the corners. Keep the bar away from the viewport origin.
+fn badge_frame(
+    width: f32,
+    density: f32,
+    rtl: bool,
+    badge_size: f32,
+    draw: impl Fn(&mut Ui) -> Rect,
+) -> (Rect, Vec<Rect>) {
+    let ctx = crate::typography::test_metrics_context(true);
+    let mut styles = crate::typography::TextStyles::default();
+    styles.footnote2.font_size = badge_size;
+    styles.apply(&ctx);
+    let mut raw = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 120.))),
+        ..Default::default()
+    };
+    raw.viewports
+        .entry(raw.viewport_id)
+        .or_default()
+        .native_pixels_per_point = Some(density);
+    let mut bar = Rect::NOTHING;
+    let out = ctx.run(raw, |ctx| {
+        CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+            ui.add_space(20.);
+            let layout = if rtl {
+                egui::Layout::right_to_left(Align::Min)
+            } else {
+                egui::Layout::left_to_right(Align::Min)
+            };
+            bar = ui.with_layout(layout, &draw).inner;
+        });
+    });
+    let badges = out
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            Shape::Path(path) if path.fill == Color32::RED => Some(Rect::from_points(&path.points)),
+            _ => None,
+        })
+        .collect();
+    (bar, badges)
+}
+
+#[test]
+fn single_digit_badges_stay_at_least_circular_inside_the_bar_at_large_font_scale() {
+    let (bar, badges) = badge_frame(360., 1., false, 11., |ui| {
+        let mut selected = 2;
+        GlassNavigationBar::new(&mut selected, &["Home", "Superuser", "Module", "Settings"])
+            .default_window_insets_padding(false)
+            .edge_stroke(None)
+            .shadow_style(None)
+            .icon_painter(|_, _, _, _, _| {})
+            .font_scale(1.5)
+            .badge(1, Badge::new("2").container_color(Color32::RED))
+            .badge(2, Badge::new("1").container_color(Color32::RED))
+            .render_with_bounds(ui, None)
+            .1
+    });
+    assert_eq!(badges.len(), 2);
+    for badge in badges {
+        assert!(badge.width() >= badge.height() - 0.5);
+        assert!(bar.contains_rect(badge));
+    }
+}
+
+#[test]
+fn oversized_badges_use_the_weighted_box_before_padding_and_hit_target_expansion() {
+    // Override the badge role for the upstream 24 sp "999+" example.
+    // The bar still substitutes its own caption size.
+    for rtl in [false, true] {
+        for (width, density, mixed) in [(220., 1., false), (164., 1.75, true)] {
+            let (bar, badges) = badge_frame(width, density, rtl, 24., |ui| {
+                let mut selected = 0;
+                let labels = if mixed {
+                    ["", "Two\nlines"]
+                } else {
+                    ["Home", "Settings"]
+                };
+                let badge = Badge::new("999+").container_color(Color32::RED);
+                let mut nav = GlassNavigationBar::new(&mut selected, &labels)
+                    .default_window_insets_padding(false)
+                    .edge_stroke(None)
+                    .shadow_style(None)
+                    .icon_painter(|_, _, _, _, _| {});
+                if mixed {
+                    let tighter = ui.available_rect_before_wrap().shrink2(vec2(13., 0.));
+                    nav = nav.badge(0, badge).badge(1, badge.bounds(tighter));
+                } else {
+                    nav = nav.badge(1, badge);
+                }
+                nav.render_with_bounds(ui, None).1
+            });
+            let end = |badge: Rect| {
+                if rtl {
+                    bar.right() - badge.left()
+                } else {
+                    badge.right() - bar.left()
+                }
+            };
+            assert_eq!(badges.len(), if mixed { 2 } else { 1 });
+            let last = *badges.last().unwrap();
+            close(last.top(), bar.top());
+            close(end(last), width - if mixed { 13. } else { 8. });
+            if mixed {
+                // The shorter icon-only item is centered beside a two-line
+                // caption. The odd pixel belongs to the second weighted slot.
+                let minimum = (54. * density).round() / density;
+                assert!(bar.height() > minimum);
+                close(
+                    badges[0].top(),
+                    bar.top() + centered(bar.height() - minimum, density),
+                );
+                close(end(badges[0]), (width * density * 0.5).floor() / density);
             }
         }
     }

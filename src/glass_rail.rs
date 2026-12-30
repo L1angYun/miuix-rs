@@ -412,7 +412,7 @@ fn relative_rect(panel: Rect, local: Rect, rtl: bool) -> Rect {
 // The badge is centered with its caption in a collapsed slot. As the
 // icon column emerges, transfer the badge to the icon's upper end.
 fn row_content(
-    row: Rect,
+    (row, slot_width): (Rect, f32),
     collapsed_lead: f32,
     t: f32,
     label: Vec2,
@@ -421,21 +421,28 @@ fn row_content(
     (scale, native, primary): (f32, bool, bool),
 ) -> (Pos2, Pos2, Rect) {
     let lead = egui::lerp(collapsed_lead..=LABEL_START, t);
-    let shift = -(badge.x + BADGE_SPACING) * alpha * 0.5 * (1. - t);
+    let density = if native { scale } else { 1. };
+    let px = |dp: f32| if native { (dp * scale).round() } else { dp };
+    let round = |v: f32| if native { (v + 0.5).floor() } else { v };
+    let column = if primary {
+        px(LABEL_START - CONTENT_PADDING)
+    } else {
+        // Secondary rows have a measured icon and a separate 8 dp gap.
+        px(28.) + px(8.)
+    };
+    let offset = if native {
+        native_content_offset(collapsed_lead, t, primary, scale)
+    } else {
+        lead - LABEL_START
+    };
+    let start = round(offset) + px(CONTENT_PADDING);
+    let spacing = BADGE_SPACING * density;
+    let gap = spacing * alpha;
+    let width = px(badge.x);
+    let shift = -(width * alpha + gap) * 0.5 * (1. - t);
     // Compose places the inner layout, then the label, then mirrors both.
     // An odd badge reservation must not round in screen coordinates in RTL.
-    let label_start = if native {
-        let start = native_content_start(collapsed_lead, t, primary, scale);
-        let column = if primary {
-            ((LABEL_START - CONTENT_PADDING) * scale).round()
-        } else {
-            // Secondary rows have a measured icon and a separate 8 dp gap.
-            (28. * scale).round() + (8. * scale).round()
-        };
-        (start + (column + shift * scale + 0.5).floor()) / scale
-    } else {
-        lead + shift
-    };
+    let label_start = (start + round(column + shift)) / density;
     let text = pos2(
         relative_x(row, label_start + if rtl { label.x } else { 0. }, rtl),
         row.center().y - label.y * 0.5,
@@ -444,26 +451,22 @@ fn row_content(
     if badge == Vec2::ZERO {
         return (text, icon, Rect::NOTHING);
     }
-    let overlap = Badges::overlap(badge.x, scale);
-    // The badge has its own placement and does not inherit label rounding.
-    let collapsed = lead + shift + label.x + BADGE_SPACING * alpha - badge.x * (1. - alpha) * 0.5;
-    let expanded = lead - 8. - overlap.x;
-    let x = egui::lerp(collapsed..=expanded, t).clamp(
-        BADGE_SPACING,
-        (row.width() - badge.x - BADGE_SPACING).max(BADGE_SPACING),
-    );
+    let overlap = Badge::overlap(badge, scale);
+    // Clamp in the inner layout's coordinates, before adding its separately
+    // rounded origin. In particular, 12 dp and 28 dp can both end in .5 px.
+    let row_offset = offset + CONTENT_PADDING * density;
+    let min = round(spacing - row_offset);
+    let max = round(slot_width * density - row_offset - width - spacing).max(min);
+    let collapsed = column + px(label.x) + shift + gap - (width - width * alpha) * 0.5;
+    let expanded = 28. * density - px(overlap.x);
+    let x = start + round(egui::lerp(collapsed..=expanded, t)).clamp(min, max);
     // Keep half-pixel ties until the local placement is rounded. Subtracting
     // absolute dp edges first can move a 1.75x dot up one pixel.
-    let px = |dp: f32| if native { (dp * scale).round() } else { dp };
     let height = px(row.height());
     let collapsed_y = (height - px(badge.y)) * 0.5;
     let expanded_y = (height - px(28.)) * 0.5 - px(badge.y) + px(overlap.y);
     let y = egui::lerp(collapsed_y..=expanded_y, t).max(0.);
-    let origin = if native {
-        pos2(px(x) / scale, y.round() / scale)
-    } else {
-        pos2(x, y)
-    };
+    let origin = pos2(x / density, round(y) / density);
     (
         text,
         icon,
@@ -494,16 +497,21 @@ fn native_row_top(row: Rect, height: f32, primary: bool, scale: f32) -> f32 {
     row.top() + top / scale
 }
 
-fn native_content_start(collapsed_lead: f32, t: f32, primary: bool, scale: f32) -> f32 {
-    let padding = (CONTENT_PADDING * scale).round();
+fn native_content_offset(collapsed_lead: f32, t: f32, primary: bool, scale: f32) -> f32 {
     if !primary || t == 1. {
-        return padding;
+        return 0.;
     }
     // The animated source and slot starts are floating point pixels. Only
     // round after interpolating their difference, with ties towards +∞.
+    let padding = (CONTENT_PADDING * scale).round();
     let column = ((LABEL_START - CONTENT_PADDING) * scale).round();
     let source = collapsed_lead * scale - padding - column;
-    padding + (source * (1. - t) + 0.5).floor()
+    source * (1. - t)
+}
+
+fn native_content_start(collapsed_lead: f32, t: f32, primary: bool, scale: f32) -> f32 {
+    let offset = native_content_offset(collapsed_lead, t, primary, scale);
+    (CONTENT_PADDING * scale).round() + (offset + 0.5).floor()
 }
 
 fn native_icon_bounds(
@@ -1254,7 +1262,7 @@ impl Widget for GlassNavigationRail<'_> {
             }
             if i >= visible_count {
                 // Secondary rows fade out after they stop accepting input.
-                hits.push((i, row, None));
+                hits.push((i, (row, local.width()), None));
                 continue;
             }
             let sense = if drag_rows {
@@ -1292,7 +1300,7 @@ impl Widget for GlassNavigationRail<'_> {
                     activation = Some(i);
                 }
             }
-            hits.push((i, row, Some(hit)));
+            hits.push((i, (row, local.width()), Some(hit)));
         }
         ui.set_clip_rect(clip);
         if cancel || state.cancelled {
@@ -1432,7 +1440,7 @@ impl Widget for GlassNavigationRail<'_> {
                 .unwrap_or(if dynamic { p.primary } else { p.on_surface });
         let unselected_color = self.unselected_color.unwrap_or(p.on_surface);
         let atlas = std::cell::OnceCell::new();
-        for (i, row, hit) in hits {
+        for (i, (row, slot_width), hit) in hits {
             let selected = selected == Some(i)
                 || (!expanded
                     && selected.is_some_and(|index| index >= self.primary)
@@ -1521,17 +1529,19 @@ impl Widget for GlassNavigationRail<'_> {
             });
             let badge_size = badge.as_ref().map_or(Vec2::ZERO, |badge| badge.size);
             let slot = i.min(self.primary - 1);
-            let (collapsed_lead, text_w) = if resizing && primary && t < 1. {
+            let (collapsed_lead, text_w, available) = if primary && (native || (resizing && t < 1.))
+            {
                 capsule.label(slot, item_width, t, now)
             } else {
-                label_geometry(
+                let (lead, width) = label_geometry(
                     slots[slot + 1] - slots[slot],
                     label_widths[slot],
                     item_width,
                     t,
                     primary,
                     native_scale,
-                )
+                );
+                (lead, width, width)
             };
             let row_bg = painter.add(Shape::Noop);
             let row_painter = painter.with_clip_rect(row);
@@ -1540,10 +1550,18 @@ impl Widget for GlassNavigationRail<'_> {
                 label::Label::layout(ui, self.labels[i], text_w, &font, style, color, atlas)
             });
             let (mut at, icon_center, bounds) = row_content(
-                row,
+                (row, slot_width),
                 collapsed_lead,
                 t,
-                text.as_ref().map_or(Vec2::ZERO, |text| text.galley.size()),
+                text.as_ref().map_or(Vec2::ZERO, |text| {
+                    let mut size = text.galley.size();
+                    if native && primary {
+                        // The RTL origin and attached badge use the measured
+                        // label box, not the fractional width of the glyphs.
+                        size.x = label_widths[slot].min(available);
+                    }
+                    size
+                }),
                 (badge_size, badge_visibility),
                 rtl,
                 (scale, native, primary),
@@ -1943,12 +1961,13 @@ mod tests {
     #[test]
     fn badge_moves_from_a_centered_label_group_to_the_icon_end() {
         let row = Rect::from_min_size(pos2(30., 20.), vec2(180., ROW));
+        let slot = (row, row.width());
         let text = vec2(60., 18.);
         for rtl in [false, true] {
             for size in [Vec2::splat(6.), Vec2::splat(16.)] {
                 let lead = (row.width() - text.x) * 0.5;
                 let (start, _, collapsed) =
-                    row_content(row, lead, 0., text, (size, 1.), rtl, (1., false, true));
+                    row_content(slot, lead, 0., text, (size, 1.), rtl, (1., false, true));
                 let label = Rect::from_min_size(start, text);
                 let group = label.union(collapsed);
                 assert_eq!(group.center(), row.center());
@@ -1959,7 +1978,7 @@ mod tests {
                     assert_eq!(label.right() + 4., collapsed.left());
                 }
                 let (_, at, expanded) =
-                    row_content(row, lead, 1., text, (size, 1.), rtl, (1., false, true));
+                    row_content(slot, lead, 1., text, (size, 1.), rtl, (1., false, true));
                 let icon = Rect::from_center_size(at, Vec2::splat(28.));
                 let overlap = if size.x > 6. { 12. } else { 6. };
                 assert_eq!(
@@ -1975,7 +1994,7 @@ mod tests {
                     overlap
                 );
                 let (_, _, fading) =
-                    row_content(row, lead, 1., text, (size, 0.5), rtl, (1., false, true));
+                    row_content(slot, lead, 1., text, (size, 0.5), rtl, (1., false, true));
                 assert_eq!(expanded, fading);
             }
         }

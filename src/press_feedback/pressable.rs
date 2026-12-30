@@ -3,7 +3,7 @@
 // Adapted from utils/Pressable.kt (Apache-2.0).
 
 use super::PressInput;
-use egui::{Id, PointerButton, Pos2, Response, ViewportId, WidgetInfo};
+use egui::{Color32, Id, PointerButton, Pos2, Response, ViewportId, WidgetInfo};
 use std::time::Duration;
 
 /// The original down, reused by the matching release or cancellation.
@@ -28,6 +28,17 @@ struct Active {
     deadline: Option<f64>,
 }
 
+// Modifier.pressable only produces press interactions. Keep this tint
+// separate from any click, focus or hover indication owned by the widget.
+#[derive(Debug)]
+struct PressTint {
+    target: (ViewportId, Id),
+    frame: u64,
+    release: Option<f64>,
+    alpha: f32,
+    velocity: f32,
+}
+
 /// Observe primary pointer presses without consuming input or changing
 /// the target's click, keyboard or accessibility behavior. Keep one observer
 /// per target. By default the press is delayed by 150 ms to allow scrolling.
@@ -47,6 +58,8 @@ pub struct Pressable {
     delay: Duration,
     last: Option<(ViewportId, u64)>,
     active: Option<Active>,
+    indication_style: Option<crate::MiuixIndication>,
+    tint: Option<PressTint>,
 }
 
 impl Default for Pressable {
@@ -61,6 +74,8 @@ impl Pressable {
             delay: Duration::from_millis(150),
             last: None,
             active: None,
+            indication_style: None,
+            tint: None,
         }
     }
 
@@ -68,6 +83,37 @@ impl Pressable {
     pub fn delay(mut self, delay: Duration) -> Self {
         self.delay = delay;
         self
+    }
+
+    /// Opt into a press tint. Pass `None` (the default) to turn it off.
+    /// Only the style's color and press alpha apply to this pointer observer.
+    /// Read [Self::indication_color] after [Self::observe] to paint it behind
+    /// the target's content, clipped to the target's shape.
+    ///
+    /// ```
+    /// # fn example(ui: &mut egui::Ui) {
+    /// // Keep this observer across frames.
+    /// let mut press = miuix::Pressable::new().indication_style(miuix::MiuixIndication::default());
+    /// let (rect, hit) = ui.allocate_exact_size(egui::vec2(96., 40.), egui::Sense::click());
+    /// press.observe(Some(&hit), |_| {});
+    /// ui.painter().rect_filled(rect, 12., press.indication_color());
+    /// # }
+    /// ```
+    pub fn indication_style(mut self, style: impl Into<Option<crate::MiuixIndication>>) -> Self {
+        self.indication_style = style.into();
+        if self.indication_style.is_none() {
+            self.tint = None;
+        }
+        self
+    }
+
+    /// A successful release holds the tint for 200 ms. A cancelled press
+    /// starts fading immediately. This does not extend [Self::is_pressed].
+    pub fn indication_color(&self) -> Color32 {
+        match (self.indication_style, &self.tint) {
+            (Some(style), Some(tint)) => style.color.gamma_multiply(tint.alpha.clamp(0., 1.)),
+            _ => Color32::TRANSPARENT,
+        }
     }
 
     /// True from the first emitted press until its matching end event.
@@ -87,6 +133,86 @@ impl Pressable {
     /// A quick tap emits Press and Release together. A cancelled pending
     /// press emits nothing. Notifications run outside egui's context locks.
     pub fn observe(&mut self, hit: Option<&Response>, mut emit: impl FnMut(PressInteraction)) {
+        let mut released = false;
+        self.observe_pointer(hit, |event| {
+            released = matches!(event, PressInteraction::Release(_));
+            emit(event);
+        });
+        if let Some(style) = self.indication_style {
+            self.update_tint(hit, released, style.press_alpha);
+        }
+    }
+
+    fn update_tint(&mut self, hit: Option<&Response>, released: bool, alpha: f32) {
+        let pressed = self.is_pressed();
+        if !pressed && !released && self.tint.is_none() {
+            return;
+        }
+        let Some(hit) = hit.filter(|h| h.enabled() && h.sense.senses_click()) else {
+            self.tint = None;
+            return;
+        };
+        let ctx = &hit.ctx;
+        let target = (ctx.viewport_id(), hit.id);
+        let frame = ctx.cumulative_frame_nr();
+        if self
+            .tint
+            .as_ref()
+            .is_some_and(|t| t.target != target || frame.wrapping_sub(t.frame) > 1)
+        {
+            self.tint = None;
+        }
+        let tint = self.tint.get_or_insert(PressTint {
+            target,
+            frame: frame.wrapping_sub(1),
+            release: None,
+            alpha: 0.,
+            velocity: 0.,
+        });
+        if tint.frame == frame {
+            return;
+        }
+        tint.frame = frame;
+        let (now, dt) = ctx.input(|i| (i.time, i.stable_dt));
+        if pressed {
+            tint.release = None;
+        } else if released {
+            tint.release = Some(now + 0.2);
+        }
+        if let Some(end) = tint.release {
+            if end > now {
+                ctx.request_repaint_after(Duration::from_secs_f64(end - now));
+            } else {
+                tint.release = None;
+            }
+        }
+        let active = pressed || tint.release.is_some();
+        let goal = if active && !alpha.is_nan() {
+            alpha.clamp(0., 1.)
+        } else {
+            0.
+        };
+        if ctx.style().animation_time <= 0. {
+            tint.alpha = goal;
+            tint.velocity = 0.;
+        } else if tint.alpha != goal || tint.velocity != 0. {
+            let response = if active { 0.15 } else { 0.30 };
+            let spec = crate::easing::folme_spring::<f32>(0.99, response, None);
+            let mut motion = super::Motion::default();
+            motion.position.x = tint.alpha;
+            motion.velocity.x = tint.velocity;
+            motion.advance(egui::vec2(goal, 0.), dt, spec.damping_ratio, spec.stiffness);
+            tint.alpha = motion.position.x;
+            tint.velocity = motion.velocity.x;
+        }
+        if tint.alpha != goal || tint.velocity != 0. {
+            ctx.request_repaint();
+        } else if !active {
+            self.tint = None;
+        }
+    }
+
+    fn observe_pointer(&mut self, hit: Option<&Response>, mut emit: impl FnMut(PressInteraction)) {
         let Some(hit) = hit else {
             self.cancel(&mut emit);
             return;
@@ -386,6 +512,72 @@ mod tests {
             },
         );
         sent
+    }
+
+    #[test]
+    fn optional_tint_uses_only_published_presses_and_successful_releases() {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let style = crate::MiuixIndication {
+            color: Color32::RED,
+            press_alpha: 0.5,
+            hover_alpha: 1.,
+            focus_alpha: 1.,
+        };
+        let mut press = Pressable::new().indication_style(style);
+        let tint = style.color.gamma_multiply(style.press_alpha);
+        let clear = Color32::TRANSPARENT;
+        let mut frame = |t, events, target| {
+            let sent = draw(&ctx, &mut press, t, events, target);
+            (sent, press.indication_color())
+        };
+        frame(0., vec![], "preview");
+        ctx.memory_mut(|m| m.request_focus(origin().widget));
+        assert_eq!(
+            frame(0.05, vec![Event::PointerMoved(pos2(24., 28.))], "preview").1,
+            clear
+        );
+        assert_eq!(frame(0.1, down(), "preview").1, clear);
+        let (events, ink) = frame(0.15, vec![button(false)], "preview");
+        assert_eq!(events, [Press(origin()), Release(origin())]);
+        assert_eq!(ink, tint);
+        assert_eq!(frame(0.34, vec![], "preview").1, tint);
+        assert_eq!(frame(0.36, vec![], "preview").1, clear);
+        assert_eq!(frame(0.4, down(), "preview").1, clear);
+        assert_eq!(frame(0.56, vec![], "preview").1, tint);
+        let (events, ink) = frame(0.57, vec![Event::PointerGone], "preview");
+        assert_eq!(events, [Cancel(origin())]);
+        assert_eq!(ink, clear);
+        frame(0.6, vec![button(false)], "preview");
+        frame(0.7, down(), "preview");
+        assert_eq!(frame(0.72, vec![], "disabled").1, clear);
+        assert_eq!(frame(0.73, vec![button(false)], "preview").1, clear);
+        assert!(!press.is_pressed());
+    }
+
+    #[test]
+    fn animated_tint_does_not_replay_or_follow_a_replacement_widget() {
+        let ctx = Context::default();
+        let mut press =
+            Pressable::new()
+                .delay(Duration::ZERO)
+                .indication_style(crate::MiuixIndication {
+                    color: Color32::BLUE,
+                    press_alpha: 1.,
+                    ..Default::default()
+                });
+        draw(&ctx, &mut press, 0., vec![], "preview");
+        draw(&ctx, &mut press, 0.016, down(), "preview");
+        let first = press.indication_color();
+        assert!((1..255).contains(&first.a()));
+        draw(&ctx, &mut press, 0.032, vec![button(false)], "preview");
+        assert!(press.indication_color().a() > first.a());
+        draw(&ctx, &mut press, 0.048, vec![], "other");
+        assert_eq!(press.indication_color(), Color32::TRANSPARENT);
+        let mut press = press.indication_style(None);
+        draw(&ctx, &mut press, 0.064, down(), "other");
+        assert!(press.is_pressed());
+        assert_eq!(press.indication_color(), Color32::TRANSPARENT);
     }
 
     #[test]

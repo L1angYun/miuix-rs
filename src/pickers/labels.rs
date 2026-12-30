@@ -146,6 +146,20 @@ impl<'a> Rows<'a> {
         }
     }
 
+    pub(super) fn wheel_center(&self, rect: egui::Rect) -> Pos2 {
+        let mut center = rect.center();
+        if self.platform {
+            // Compose places the wheel at an integer pixel and measures its
+            // full height once. Undo egui's point-grid rounding before adding
+            // the fractional row translations. Odd heights keep a half pixel.
+            let density = self.ui.pixels_per_point();
+            let top = (rect.top() * density).round();
+            let height = (rect.height() * density).round();
+            center.y = (top + height * 0.5) / density;
+        }
+        center
+    }
+
     pub(super) fn paint(
         &self,
         painter: &Painter,
@@ -230,6 +244,39 @@ mod tests {
             let label = decimal(n, &mut buffer);
             assert_eq!(label.as_ptr(), start);
             assert_eq!(label, n.to_string());
+        }
+    }
+
+    #[test]
+    fn wheel_center_preserves_device_height_parity_before_scroll() {
+        use egui::emath::GuiRounding;
+        let density = 1.75;
+        for platform in [false, true] {
+            let ctx = crate::typography::test_metrics_context(platform);
+            let mut input = egui::RawInput::default();
+            input
+                .viewports
+                .get_mut(&input.viewport_id)
+                .unwrap()
+                .native_pixels_per_point = Some(density);
+            let _ = ctx.run(input, |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let rows = Rows::new(ui, TextStyle::new(32.), Color32::WHITE, 128.);
+                    for height in [367., 368.] {
+                        let rect = egui::Rect::from_min_max(
+                            egui::pos2(0., 228. / density),
+                            egui::pos2(128., (228. + height) / density),
+                        )
+                        .round_ui();
+                        let center = rows.wheel_center(rect);
+                        if platform {
+                            assert!((center.y * density - (228. + height * 0.5)).abs() < 0.001);
+                        } else {
+                            assert_eq!(center, rect.center());
+                        }
+                    }
+                });
+            });
         }
     }
 

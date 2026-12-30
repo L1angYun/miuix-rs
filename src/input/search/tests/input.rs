@@ -3,6 +3,87 @@
 use super::*;
 
 #[test]
+fn altgr_fallback_letters_insert_without_triggering_query_shortcuts() {
+    use egui::{
+        TextEdit,
+        text::{CCursor, CCursorRange},
+    };
+
+    let altgr = Modifiers {
+        ctrl: true,
+        command: true,
+        alt: true,
+        ..Modifiers::NONE
+    };
+    for (code, ch) in [
+        (Key::A, "ą"),
+        (Key::H, "ħ"),
+        (Key::K, "ķ"),
+        (Key::U, "ū"),
+        (Key::W, "ŵ"),
+    ] {
+        let ctx = Context::default();
+        let mut query = String::from("abCD");
+        let mut run = |time, events| {
+            frame(&ctx, time, events, |ui| {
+                SearchBar::new(&mut query).expanded(true).show(ui)
+            })
+            .0
+        };
+        let id = run(0., vec![]).response.id;
+        let mut state = TextEdit::load_state(&ctx, id).unwrap();
+        state
+            .cursor
+            .set_char_range(Some(CCursorRange::one(CCursor::new(2))));
+        TextEdit::store_state(&ctx, id, state);
+        let mut events = key(code);
+        for event in &mut events {
+            if let Event::Key { modifiers, .. } = event {
+                *modifiers = altgr;
+            }
+        }
+        events.insert(1, Event::Text(ch.into()));
+        assert!(run(0.1, events).response.changed());
+        assert_eq!(query, format!("ab{ch}CD"));
+    }
+}
+
+#[test]
+fn altgr_query_letters_cannot_trigger_undo_or_redo() {
+    let chord = |code, alt| Event::Key {
+        key: code,
+        physical_key: Some(code),
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers {
+            ctrl: true,
+            command: true,
+            alt,
+            ..Modifiers::NONE
+        },
+    };
+    for (code, glyph, expected) in [(Key::Z, "ż", "Xż"), (Key::Y, "ý", "ý")] {
+        let ctx = Context::default();
+        let mut query = String::new();
+        let mut run = |time, events| {
+            frame(&ctx, time, events, |ui| {
+                SearchBar::new(&mut query).expanded(true).show(ui)
+            });
+            query.clone()
+        };
+        assert_eq!(run(0., vec![]), "");
+        assert_eq!(run(0.1, vec![Event::Text("X".into())]), "X");
+        if code == Key::Y {
+            assert_eq!(run(0.2, vec![chord(Key::Z, false)]), "");
+        }
+        assert_eq!(
+            run(0.3, vec![chord(code, true), Event::Text(glyph.into())]),
+            expected
+        );
+    }
+}
+
+#[test]
 fn a_custom_editor_replaces_the_whole_capsule_and_measures_once_per_pass() {
     for rtl in [false, true] {
         let ctx = Context::default();

@@ -88,9 +88,15 @@ fn main() {
 - 自定义底栏可用 `insets.with_bottom_padding(ui, id, |ui| ui.label("正在播放"))`。它只在下方留出普通悬浮栏所需的间距，先扣除留白再布局，返回区域包含留白且不超过可用高度。使用 `TopBottomPanel` 时，为面板指定能容纳内容和留白的高度。
 - 需要给自绘内容对齐时，调用 `floating_bottom_padding` 或 `docked_bottom_padding`。三种导航栏的 `height(ui)` 都已包含底部留白。若父布局已处理安全区及最小间距，调用 `.default_window_insets_padding(false)`，避免重复预留。
 
+### 角标布局
+
+数字角标使用内容宽度和行高计算外框，宽度至少等于高度。圆点仍按圆点尺寸定位。限制角标字号不会限制底栏标签的字号。大字体下先测量图标和标签，再将角标限制在槽位允许的范围内，左右方向随布局镜像。避免再给角标手工叠加一层固定偏移。
+
+[独立采样](../tools/compose-reference/BADGES.md)覆盖三种密度、三种字体倍率以及首尾两项。玻璃底栏的 36 组栏体和角标边界在两个阅读方向上都与上游一致。此处只验证布局，文字抗锯齿与整栏玻璃效果见[控件测量](CONTROLS.md#b26-关键帧与边界)和[整页截图](DESKTOP.md#b26-首页底栏)。
+
 ### 玻璃栏的宽度与选中请求
 
-[上游组件](https://github.com/compose-miuix-ui/miuix/blob/41c857342915a4e418bf5b10509eb60c661af080/miuix-glass/src/commonMain/kotlin/top/yukonga/miuix/kmp/glass/GlassNavigationBar.kt#L244)和 Rust 的 `GlassNavigationBar` **默认铺满可用宽度**。要复现[上游首页](https://github.com/compose-miuix-ui/miuix/blob/41c857342915a4e418bf5b10509eb60c661af080/example/shared/src/commonMain/kotlin/AppContent.kt#L810)，请像[桌面示例](../desktop/src/demo/bottom.rs)一样显式加上 `.horizontal_margin(24.0)`。从旧版升级且想保留原来的两侧留白时，也需要加这一行。
+[上游组件](https://github.com/compose-miuix-ui/miuix/blob/cc064acc8e113b3d131ca4c9cef78c5b6bc223c2/miuix-glass/src/commonMain/kotlin/top/yukonga/miuix/kmp/glass/GlassNavigationBar.kt#L246)和 Rust 的 `GlassNavigationBar` **默认铺满可用宽度**。要复现[上游首页](https://github.com/compose-miuix-ui/miuix/blob/cc064acc8e113b3d131ca4c9cef78c5b6bc223c2/example/shared/src/commonMain/kotlin/AppContent.kt#L810)，请像[桌面示例](../desktop/src/demo/bottom.rs)一样显式加上 `.horizontal_margin(24.0)`。从旧版升级且想保留原来的两侧留白时，也需要加这一行。
 
 下例使用受控模式，只在宿主接受切换后更新索引。把 `has_edits` 换成当前页面的未保存状态即可。
 

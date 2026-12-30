@@ -411,6 +411,42 @@ fn glass_search_clears_stale_scroll_material_in_the_same_frame() {
 }
 
 #[test]
+fn repeated_back_after_clearing_a_suggestion_does_not_select_a_result() {
+    let ctx = Context::default();
+    let mut pages = Pages::default();
+    let search = Id::new(("miuix_search", "icon.search"));
+    for back in [Key::Escape, Key::BrowserBack] {
+        pages.toggle_search();
+        let visible = settle(&ctx, &mut pages);
+        click(&ctx, &mut pages, label(&visible, "Search").unwrap());
+        assert_eq!(pages.query, "Search");
+        let clear = ctx
+            .read_response(search.with("clear"))
+            .unwrap()
+            .rect
+            .center();
+        let suggestions = click(&ctx, &mut pages, clear);
+        click(&ctx, &mut pages, label(&suggestions, "Alarm").unwrap());
+        assert_eq!(pages.matches.first(), Some(&Symbol::Alarm));
+        assert!(pages.searching && pages.pending_icon.is_none());
+        frame(&ctx, &mut pages, vec![key(back)]);
+        frame(&ctx, &mut pages, vec![release(back)]);
+        assert!(!pages.searching && pages.query.is_empty());
+        assert!(pages.pending_icon.is_none());
+        settle(&ctx, &mut pages);
+        assert!(pages.matches.is_empty() && pages.preview.is_none());
+    }
+    // The suggestion and its exact hit both occupy slot zero. A new click
+    // must still activate the result after the previous sessions closed.
+    pages.toggle_search();
+    let suggestions = settle(&ctx, &mut pages);
+    let results = click(&ctx, &mut pages, label(&suggestions, "Alarm").unwrap());
+    click(&ctx, &mut pages, label(&results, "Alarm").unwrap());
+    assert_eq!(pages.pending_icon, Some(Symbol::Alarm));
+    assert!(!pages.searching);
+}
+
+#[test]
 fn keyboard_back_clears_results_without_moving_the_grid() {
     for back in [Key::Escape, Key::BrowserBack] {
         let ctx = Context::default();

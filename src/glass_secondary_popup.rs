@@ -600,6 +600,11 @@ impl<'a> GlassSecondaryPopup<'a> {
             }
         }
         state.custom_probe = probe;
+        let delta = actual.min - area.response.rect.min;
+        if delta != Vec2::ZERO && !ctx.will_discard() {
+            let painted = transform * TSTransform::from_translation(delta);
+            crate::input::transform::replay_ime(ctx, layer, transform, painted);
+        }
         let previous = state.picture.take().map(|p| p.rows);
         state.picture = Some(Picture {
             origin: area.response.rect.min,

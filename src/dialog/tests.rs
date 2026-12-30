@@ -1178,6 +1178,87 @@ fn externally_reopened_windows_keep_their_layer_and_retire_abandoned_back_handle
 }
 
 #[test]
+fn replay_moves_the_dialog_ime_but_leaves_a_nested_popup_in_viewport_points() {
+    for (glass, nested) in [(false, false), (true, false), (true, true)] {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let editor = Id::new("dialog editor");
+        let mut text = if glass { "a\nb\nc" } else { "abc" }.to_owned();
+        let mut open = true;
+        let mut popup = true;
+        let mut frame = |progress, events| {
+            let mut raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, DESKTOP)),
+                events,
+                ..Default::default()
+            };
+            raw.viewports
+                .get_mut(&raw.viewport_id)
+                .unwrap()
+                .native_pixels_per_point = Some(1.75);
+            let mut panel = None;
+            let mut recorded = None;
+            let output = ctx.run(raw, |ctx| {
+                panel = Dialog::new("")
+                    .window(true)
+                    .back_progress(progress)
+                    .show_open(ctx, &mut open, |ui| {
+                        ui.set_min_size(vec2(260., 120.));
+                        let mut draw = |ui: &mut Ui| {
+                            if glass {
+                                ui.add(
+                                    crate::GlassTextField::new(&mut text)
+                                        .id(editor)
+                                        .max_lines(2),
+                                );
+                            } else {
+                                ui.add(
+                                    crate::TextField::new(&mut text)
+                                        .id(editor)
+                                        .single_line(true),
+                                );
+                            }
+                            recorded = ctx.output(|o| o.ime);
+                        };
+                        if nested {
+                            let _ = crate::PopupLayout::new("editor popup")
+                                .enable_back_handler(false)
+                                .show(ui, &mut popup, draw);
+                        } else {
+                            draw(ui);
+                        }
+                    })
+                    .rect;
+            });
+            (panel.unwrap(), recorded, output)
+        };
+        frame(0., vec![]);
+        frame(0., vec![]);
+        ctx.memory_mut(|m| m.request_focus(editor));
+        let (rest, _, _) = frame(0., vec![]);
+        let mark = Event::Ime(egui::ImeEvent::Preedit("mi".into()));
+        let (panel, recorded, output) = frame(0.5, vec![mark]);
+        assert!((panel.width() - rest.width() * 0.9).abs() < 0.1);
+        assert_eq!(output.pixels_per_point, 1.75);
+        let transform = if nested {
+            TSTransform::IDENTITY
+        } else {
+            TSTransform::new(panel.center().to_vec2() * 0.1, 0.9)
+        };
+        let original = recorded.unwrap();
+        let ime = output.platform_output.ime.unwrap();
+        for (before, after) in [
+            (original.rect, ime.rect),
+            (original.cursor_rect, ime.cursor_rect),
+        ] {
+            let expected = transform * before;
+            assert!(expected.min.distance(after.min) < 0.001);
+            assert!(expected.max.distance(after.max) < 0.001);
+        }
+    }
+}
+
+#[test]
 fn predictive_back_affects_only_the_top_dialog_and_yields_to_popups() {
     let ctx = Context::default();
     ctx.style_mut(|s| s.animation_time = 0.);

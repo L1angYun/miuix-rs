@@ -15,6 +15,7 @@ struct Pair {
     expanded: [bool; 2],
     actions: [usize; 2],
     window: bool,
+    progress: f32,
 }
 
 impl Pair {
@@ -28,6 +29,7 @@ impl Pair {
             expanded: [false; 2],
             actions: [0; 2],
             window,
+            progress: 0.,
         };
         scene.frame(vec![]);
         scene
@@ -68,11 +70,13 @@ impl Pair {
                         cell.shrink_clip_rect(pane);
                         let (response, expanded, chosen) = if index == 0 {
                             let out = IconDropdownMenu::new(Symbol::Settings, &entries)
+                                .back_progress(self.progress)
                                 .render_in_root_scaffold(false)
                                 .show(&mut cell);
                             (out.response, out.expanded, out.activated.is_some())
                         } else {
                             let out = IconCascadingDropdownMenu::new(Symbol::Settings, &entries)
+                                .back_progress(self.progress)
                                 .render_in_root_scaffold(false)
                                 .window(self.window)
                                 .show(&mut cell);
@@ -112,6 +116,46 @@ impl Pair {
         let host = Self::pane(self.ctx.screen_rect(), index);
         assert!(row.interact_rect.is_positive() && host.contains_rect(row.interact_rect));
         row.interact_rect.center()
+    }
+}
+
+#[test]
+fn recreated_viewport_drops_the_old_local_stack_and_back_preview() {
+    use egui::ViewportId;
+
+    let ctx = Context::default();
+    ctx.set_embed_viewports(false);
+    ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+    let child = ViewportId::from_hash_of("floating tools");
+    for reopened in [false, true] {
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            ctx.show_viewport_deferred(child, Default::default(), |_, _| {});
+        });
+        let mut input = RawInput {
+            viewport_id: child,
+            ..Default::default()
+        };
+        input.viewports.entry(child).or_default().parent = Some(ViewportId::ROOT);
+        let _ = ctx.run(input, |ctx| {
+            let pane = Pair::pane(ctx.screen_rect(), 0);
+            let old = Host::new(ctx, Id::new("old"), pane, false);
+            let current = if reopened {
+                Host::new(ctx, Id::new("new"), pane, false)
+            } else {
+                old
+            };
+            Popup::open_id(ctx, current.id);
+            current.keep_open(ctx);
+            assert_eq!(current.preview(ctx, 0.5, false), 0.5);
+            if reopened {
+                assert!(!old.is_open(ctx));
+                current.close(ctx);
+                assert!(!Popup::is_any_open(ctx));
+            }
+        });
+        // Close the first window on its first pass, without hiding the menu.
+        let _ = ctx.run(RawInput::default(), |_| {});
+        assert_eq!(ctx.cumulative_pass_nr_for(child), 0);
     }
 }
 
@@ -176,6 +220,77 @@ fn back_targets_the_last_opened_host_regardless_of_render_order() {
             assert_eq!(Popup::is_id_open(&pair.ctx, pair.ids[first]), remaining);
         }
     }
+}
+
+#[test]
+fn a_back_preview_and_its_commit_move_only_the_top_menu() {
+    let scale = |pair: &Pair, index: usize| {
+        let row = pair
+            .ctx
+            .read_response(pair.ids[index].with((0usize, 0usize)))
+            .unwrap();
+        pair.ctx
+            .layer_transform_to_global(row.layer_id)
+            .unwrap_or_default()
+            .scaling
+    };
+    for first in [0, 1] {
+        let mut pair = Pair::new(false);
+        pair.click(pair.anchors[first]);
+        pair.click(pair.anchors[1 - first]);
+        let rest = scale(&pair, first);
+        pair.progress = 0.5;
+        pair.frame(vec![]);
+        assert_eq!(scale(&pair, first), rest);
+        assert!(scale(&pair, 1 - first) < 1.);
+        pair.frame(
+            [true, false]
+                .map(|pressed| Event::Key {
+                    key: Key::BrowserBack,
+                    pressed,
+                    physical_key: None,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                })
+                .into(),
+        );
+        assert!(pair.expanded[first] && !pair.expanded[1 - first]);
+        assert_eq!(scale(&pair, first), rest);
+    }
+}
+
+#[test]
+fn a_pending_escape_for_a_later_host_does_not_mark_the_first_list_response_closed() {
+    let ctx = Context::default();
+    ctx.style_mut(|style| style.animation_time = 0.);
+    let mut open = [true; 2];
+    for escape in [false, false, true] {
+        let mut input = RawInput::default();
+        if escape {
+            input.events.push(Event::Key {
+                key: Key::Escape,
+                pressed: true,
+                physical_key: None,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            });
+        }
+        let _ = ctx.run(input, |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                for (index, visible) in open.iter_mut().enumerate() {
+                    let anchor = ui.button("Open");
+                    let out = crate::ListPopup::new(&anchor)
+                        .bounds(Pair::pane(ctx.screen_rect(), index))
+                        .open(visible)
+                        .show(|ui| ui.label("List"));
+                    if index == 0 {
+                        assert!(!out.unwrap().response.should_close());
+                    }
+                }
+            });
+        });
+    }
+    assert_eq!(open, [true, false]);
 }
 
 #[test]

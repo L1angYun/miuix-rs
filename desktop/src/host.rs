@@ -679,7 +679,7 @@ impl View {
         #[cfg(feature = "demo")]
         let covered = self.dialog_active() || self.smoke;
         match &mut self.ui {
-            Content::Native(draw) => Ok(self.ctx.run(raw, |ctx| draw(ctx, &self.window))),
+            Content::Native(draw) => Ok(native::run(&self.ctx, raw, |ctx| draw(ctx, &self.window))),
             #[cfg(feature = "demo")]
             Content::Demo(gallery) => {
                 let probe = _probe;

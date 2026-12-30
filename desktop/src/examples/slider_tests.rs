@@ -42,6 +42,9 @@ fn vertical_tracks_and_two_line_captions_use_the_same_weighted_columns() {
         .native_pixels_per_point = Some(scale);
     let out = ctx.run(input, |ctx| {
         CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+            // Preserve the fractional start of the compact demo after its
+            // two horizontal slider groups, translated into a short viewport.
+            ui.add_space(25.92 / scale);
             Sliders::default().vertical_row(ui);
         });
     });
@@ -53,6 +56,7 @@ fn vertical_tracks_and_two_line_captions_use_the_same_weighted_columns() {
                 let rect = Rect::from_points(&path.points);
                 if (rect.height() * scale - 280.).abs() < 0.1 {
                     assert!((rect.width() * scale - 44.).abs() < 0.1);
+                    assert!((rect.top() * scale - 26.).abs() < 0.03);
                     tracks.push((rect.center().x * scale).round() as i32);
                 }
             }

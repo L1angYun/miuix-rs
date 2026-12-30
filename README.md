@@ -8,9 +8,9 @@
   <img src="docs/home-dark.png" alt="Rust 深色首页" width="31%">
 </p>
 
-以上为 Rust 发布版实际渲染。组件源码对照 [Miuix 41c8573](https://github.com/compose-miuix-ui/miuix/tree/41c857342915a4e418bf5b10509eb60c661af080)。B25 新增[原生 WGSL 画刷](docs/SHADERS.md)、[自绘可变图标](examples/variable_symbol.rs)和[浮层首帧复测](tools/compose-reference/OVERLAY_OPENING.md)。
+以上为 Rust 发布版实际渲染。组件源码对照 [Miuix cc064ac](https://github.com/compose-miuix-ui/miuix/tree/cc064acc8e113b3d131ca4c9cef78c5b6bc223c2)。B26 跟进[角标布局](tools/compose-reference/BADGES.md)，改进滚动回弹、数字选择器和开关绘制，并修复多级菜单返回时下层面板跟着移动的问题。
 
-本版分别回放玻璃悬浮、普通悬浮和贴底导航栏的浅色与深色模式。常规单指手势的 9,024 个正文位置全部一致。另测急刹、反向和二次按下等五种手势，首轮 3,282 帧有 107 帧位移不同，均在松手后，最大偏差 12 像素。还对照了 478 对控件交互帧、770 对选择器采样和 76 对边界关键帧。截图尚未逐像素一致。详见 [Kotlin 与 Rust 同帧对照](docs/DESKTOP.md)、[三种底栏手势回放](docs/GESTURES.md)、[控件交互](docs/CONTROLS.md)、[组件清单](docs/COVERAGE.md)、[上游声明索引](docs/API_INDEX.md)、[图标改名表](docs/SYMBOLS.md)、[模块差异](docs/PORTING.md)、[性能测量](docs/PERFORMANCE.md)和[逐项复查记录](docs/ITERATIONS.md)。
+分别回放玻璃悬浮、普通悬浮和贴底导航栏的浅色与深色模式。常规单指手势的 9,024 个正文位置全部一致。急刹、反向和二次按下等五种补充手势中，首轮 3,282 帧有 128 帧位移不同，均在松手后，最大偏差 14 像素。另测 478 对控件交互帧、770 对选择器采样和 76 对边界关键帧。截图尚未逐像素一致。详见 [Kotlin 与 Rust 同帧对照](docs/DESKTOP.md)、[三种底栏手势回放](docs/GESTURES.md)、[控件交互](docs/CONTROLS.md)、[组件清单](docs/COVERAGE.md)、[上游声明索引](docs/API_INDEX.md)、[图标改名表](docs/SYMBOLS.md)、[模块差异](docs/PORTING.md)、[性能测量](docs/PERFORMANCE.md)和[逐项复查记录](docs/ITERATIONS.md)。
 
 ## 启动
 

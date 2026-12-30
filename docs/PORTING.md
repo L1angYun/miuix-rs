@@ -1,8 +1,8 @@
 # 迁移范围与实测记录
 
-B25 的源码基准是 [Miuix 41c8573](https://github.com/compose-miuix-ui/miuix/tree/41c857342915a4e418bf5b10509eb60c661af080)。组件库用 Rust 和 egui 实现交互与布局，桌面示例用 Tauri 2 创建原生窗口，wgpu 和 WGSL 负责绘制。运行时不创建 WebView，无需 JVM 或 Node.js。Rust 移植采用 [GPL-3.0-only](../LICENSE)，上游版权与改写说明见 [NOTICE](../NOTICE) 和 [Apache-2.0 原文](../licenses/Apache-2.0.txt)。
+B26 的源码基准是 [Miuix cc064ac](https://github.com/compose-miuix-ui/miuix/tree/cc064acc8e113b3d131ca4c9cef78c5b6bc223c2)。组件库用 Rust 和 egui 实现交互与布局，桌面示例用 Tauri 2 创建原生窗口，wgpu 和 WGSL 负责绘制。运行时不创建 WebView，无需 JVM 或 Node.js。Rust 移植采用 [GPL-3.0-only](../LICENSE)，上游版权与改写说明见 [NOTICE](../NOTICE) 和 [Apache-2.0 原文](../licenses/Apache-2.0.txt)。
 
-从 B23 升级时，先核对[接入和默认行为变化](#从-b23-升级)。[组件对照表](COVERAGE.md)列出 Kotlin 组件与 Rust 入口，[基础接口与平台差异](FOUNDATIONS.md)和[补充清单](ADDITIONAL.md)说明需要宿主接入的功能。[文本输入偏好行](#文本输入偏好行)提供表单焦点与键盘操作示例。
+从 B25 升级时，先核对[接入和默认行为变化](#从-b25-升级)。[组件对照表](COVERAGE.md)列出 Kotlin 组件与 Rust 入口，[基础接口与平台差异](FOUNDATIONS.md)和[补充清单](ADDITIONAL.md)说明需要宿主接入的功能。[文本输入偏好行](#文本输入偏好行)提供表单焦点与键盘操作示例。
 
 [手机截图比较](#截图比较)保留 B22 的测量结果。[桌面对照](DESKTOP.md)、[控件关键帧](CONTROLS.md)、[手势回放](GESTURES.md)和[性能记录](PERFORMANCE.md)分别说明各自的采样条件。复测时请核对上游提交、程序摘要和输入轨迹。版本变更见[迭代记录](ITERATIONS.md)。
 
@@ -72,6 +72,19 @@ B25 的源码基准是 [Miuix 41c8573](https://github.com/compose-miuix-ui/miuix
 | 嵌入 egui 应用 | [工作区](../Cargo.toml)默认构建 `miuix`。组件库采用 Rust 2024，直接使用[重新导出的 `miuix::egui`](../src/lib.rs) 即可。另行依赖 egui 时请与本库的 0.32.3 保持一致，避免不同版本的 `Ui` 和 `Response` 混用。宿主需在首帧前设置含目标语言字形的字体 |
 | 启动桌面示例 | 安装 Rust stable 和 [Tauri 桌面构建依赖](https://v2.tauri.app/start/prerequisites/)，用 `cargo run --release --locked -p miuix-desktop`。原生窗口通过 [`wry_plugin`](../desktop/src/host.rs) 接入渲染器。[桌面清单](../desktop/Cargo.toml)启用 `unstable` 接口并固定 `tauri` 与 `tauri-runtime` 为 2.13.1，`tauri-runtime-wry` 为 2.14.0。升级时一起核对这三项和锁文件 |
 | 检查移植 | [Windows CI](../.github/workflows/check.yml)单独构建库，用仅显式链接 `miuix` 的 rustdoc 检查库首页与 README 示例，再运行工作区测试和 Clippy。离屏 GPU 检查和 Compose 对照的命令见[复现](#复现) |
+
+### 从 B25 升级
+
+- [内容角标](../tools/compose-reference/BADGES.md)会把字体放大倍率限制在 1.2，按 1.3 倍字号设置行高。复查之前手工补过宽度或位置的角标，特别是窄槽位、末项及从右往左的布局。
+- 级联菜单处理返回预览时，下方的半屏面板保持原位。应用如果也在分发返回事件，应避免让同一次提交逐层关闭面板。
+- 数字选择器按物理像素定位。滚动区域在拖动中途改缩放、标题高度或滚动位置后，会以当前布局重新计算后续位移。可用[手势回放](GESTURES.md#b26-底栏回放)复查自定义页面。
+
+### 从 B24 升级
+
+- 在原生宿主中使用 [WGSL 画刷](SHADERS.md)，通过具名输入提供图片和子画刷。宿主支持的 WGSL 与上游 SkSL 使用不同的着色语言，需要改写源码。桌面组件仍可以单独关闭 `demo` 功能使用。
+- 需要注入可变图标时，可参考[自绘图标](../examples/variable_symbol.rs)。角度、字重与实际轮廓由调用者提供的绘制器解析。
+- 弹层打开和重开时，可按[首帧复测步骤](../tools/compose-reference/OVERLAY_OPENING.md)核对锚点与遮罩。嵌套输入框会向宿主报告候选框位置，跨屏和真实输入法仍需实机复核。
+- 滚动区域允许独立关闭弹性越界，保留下拉刷新。升级后建议检查原有的手势拦截和自定义刷新头。
 
 ### 从 B23 升级
 

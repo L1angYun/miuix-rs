@@ -73,6 +73,26 @@ fn runtime_shader_accepts_material_wgsl_and_separate_uniform_bindings() {
 }
 
 #[test]
+fn runtime_shader_color_does_not_overwrite_a_single_element_array() {
+    let mut shader = RuntimeShader::new(
+        "
+        struct Style { tint: vec4f, palette: array<vec4f, 1> }
+        @group(0) @binding(0) var<uniform> style: Style;
+        fn shade(uv: vec2f) -> vec4f { return mix(style.tint, style.palette[0], uv.x); }
+    ",
+    )
+    .unwrap();
+    shader.set_color("tint", Color32::BLUE).unwrap();
+    shader.set_float("palette", [0., 1., 0., 1.]).unwrap();
+    let before = shader.as_brush().unwrap();
+    assert!(matches!(
+        shader.set_color("palette", Color32::RED),
+        Err(ShaderError::Uniform(_))
+    ));
+    assert_eq!(shader.as_brush().unwrap().0.bytes, before.0.bytes);
+}
+
+#[test]
 fn runtime_shader_rejects_bad_sources_before_paint() {
     for source in [
         "bad wgsl",

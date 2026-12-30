@@ -459,11 +459,21 @@ fn compact_home_rounds_each_switch_and_checkbox_position_in_physical_pixels() {
         Shape::Path(p) if !p.closed && (p.stroke.width * scale - 4.14).abs() < 0.01 => Some(p),
         _ => None,
     });
+    let mut caps = checks.shapes.iter().filter_map(|s| match &s.shape {
+        Shape::Circle(c) if (c.radius * scale - 2.07).abs() < 0.01 => Some(c.center),
+        _ => None,
+    });
     for expected in [[179.173, 184.6, 194.961], [293.799, 302., 309.717]] {
         let tick = ticks.next().unwrap();
         assert_eq!(tick.points.len(), 3);
-        for (p, x) in tick.points.iter().zip(expected) {
+        let start = caps.next().unwrap();
+        let end = caps.next().unwrap();
+        for (p, x) in [start, tick.points[1], end].into_iter().zip(expected) {
             assert!((p.x * scale - x).abs() < 0.08);
+        }
+        for (cap, body) in [(start, tick.points[0]), (end, tick.points[2])] {
+            assert!((cap.distance(body) * scale - 1.).abs() < 0.01);
+            assert!(body.distance(tick.points[1]) < cap.distance(tick.points[1]));
         }
     }
 }

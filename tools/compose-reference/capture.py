@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 TARGET = ROOT / "target"
-REVISION = "41c857342915a4e418bf5b10509eb60c661af080"
+REVISION = "cc064acc8e113b3d131ca4c9cef78c5b6bc223c2"
 HARNESS = ("DesktopReference.kt", "ReferenceClock.kt", "GestureProbe.kt", "ControlProbe.kt", "runtime.gradle.kts")
 FINGERPRINT = hashlib.sha256(b"\0".join((HERE / path).read_bytes() for path in HARNESS))
 BUILD = TARGET / ("kotlin-" + REVISION[:8] + "-" + FINGERPRINT.hexdigest()[:8])
@@ -112,7 +112,14 @@ def prepare(source, build):
     if build.exists():
         raise FileExistsError(f"{build} already exists. Use --reuse for this prepared tree.")
     build.parent.mkdir(parents=True, exist_ok=True)
-    run("git", "-c", "core.longpaths=true", "clone", "--no-hardlinks", "--quiet",
+    # A shallow linked worktree shares its history boundary with the main
+    # checkout. A plain local clone may copy the commits but lose .git/shallow,
+    # breaking the version count used by the About page.
+    shallow = subprocess.check_output(
+        ["git", "-C", source, "rev-parse", "--is-shallow-repository"], text=True
+    ).strip() == "true"
+    clone = ["--no-local", "--single-branch"] if shallow else ["--no-hardlinks"]
+    run("git", "-c", "core.longpaths=true", "clone", *clone, "--no-checkout", "--quiet",
         "--", source, build)
     run("git", "checkout", "--quiet", "--detach", REVISION, cwd=build)
     app = build / "example/shared"

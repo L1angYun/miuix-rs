@@ -98,6 +98,9 @@ struct Scan {
     // None until a contour has extended in both dimensions.
     first_inclusive: Option<bool>,
     last_inclusive: bool,
+    // An acute terminal may straddle the contour seam.
+    first_line_end: Option<Vec2>,
+    last_bottom: bool,
     stride: usize,
     height: usize,
     deltas: Vec<i32>,
@@ -119,6 +122,8 @@ impl Scan {
             pending: None,
             first_inclusive: None,
             last_inclusive: false,
+            first_line_end: None,
+            last_bottom: false,
             stride: 0,
             height: 0,
             deltas: Vec::new(),
@@ -222,9 +227,13 @@ impl Scan {
         let starts = bottom || from.y < to.y;
         if self.first_inclusive.is_none() {
             self.first_inclusive = Some(starts);
+            self.first_line_end = control.is_none().then_some(to);
         } else if self.last_inclusive && starts {
             self.shared_sample(from);
+        } else if self.last_bottom && control.is_none() {
+            self.terminal(from, to);
         }
+        self.last_bottom = bottom;
         self.last_inclusive = bottom || (vertical && from.y > to.y);
         if horizontal && !bottom {
             return;
@@ -260,6 +269,43 @@ impl Scan {
         } else {
             let slope = (c.x - a.x) / (c.y - a.y);
             self.span(a.y, c.y, sign, |y| a.x + (y - a.y) * slope);
+        }
+    }
+
+    // A flat leftward bottom can end in a narrow point (7, 9, x, %).
+    // The desktop mask keeps the tip on the final sampled subrow. Restrict
+    // the adjustment to straight edges at least as steep as 45 degrees.
+    fn terminal(&mut self, from: Vec2, to: Vec2) {
+        let dx = to.x - from.x;
+        if dx <= 0. || dx > from.y - to.y {
+            return;
+        }
+        match self.grid {
+            Grid::Symmetric => self.include_tip::<4, 4>(from, to),
+            Grid::Horizontal => self.include_tip::<8, 1>(from, to),
+        }
+    }
+
+    fn include_tip<const NX: usize, const NY: usize>(&mut self, from: Vec2, to: Vec2) {
+        let last = from.y * NY as f32 - 0.5;
+        let i = last as usize;
+        // A bottom exactly on the scanline is already handled by axis.
+        if last <= i as f32 || i >= self.height * NY {
+            return;
+        }
+        let y = (i as f32 + 0.5) / NY as f32;
+        if y < to.y {
+            return;
+        }
+        // Replace just this crossing, including across a pixel boundary.
+        // Use the same top-down interpolation and rounding as crossings.
+        let slope = (from.x - to.x) / (from.y - to.y);
+        let x = to.x + (y - to.y) * slope;
+        let tip = (from.x * NX as f32 + 0.5) as usize;
+        let hit = (x * NX as f32 + 0.5) as usize;
+        if tip < hit {
+            self.delta::<NX>(i / NY, tip, -1);
+            self.delta::<NX>(i / NY, hit, 1);
         }
     }
 
@@ -390,6 +436,8 @@ impl OutlineBuilder for Scan {
         self.first = self.map(x, y);
         self.pen = self.first;
         self.first_inclusive = None;
+        self.first_line_end = None;
+        self.last_bottom = false;
     }
 
     fn line_to(&mut self, x: f32, y: f32) {
@@ -427,6 +475,10 @@ impl OutlineBuilder for Scan {
         }
         if self.last_inclusive && self.first_inclusive == Some(true) {
             self.shared_sample(self.first);
+        } else if self.last_bottom
+            && let Some(to) = self.first_line_end
+        {
+            self.terminal(self.first, to);
         }
     }
 }
@@ -623,6 +675,26 @@ mod tests {
                         rect.rotate_left(1);
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn acute_terminal_keeps_its_final_subrow_across_the_contour_seam() {
+        // On the last subrow x crosses at 63/64 (8x1) or 45/64
+        // (4x4). The flat base ends at 39/64 in both cases.
+        let mut points = [(87. / 64., 0.), (3., 0.), (2., 1.), (39. / 64., 1.)];
+        for (grid, level) in [(Grid::Horizontal, 6), (Grid::Symmetric, 2)] {
+            let mut scan = Scan::new(grid, 1.);
+            for _ in 0..4 {
+                scan.begin(Vec2::ZERO, 3, 1);
+                scan.move_to(points[0].0, -points[0].1);
+                for &(x, y) in &points[1..] {
+                    scan.line_to(x, -y);
+                }
+                scan.close();
+                assert_eq!(row(&scan)[0], COVERAGE[0][level]);
+                points.rotate_left(1);
             }
         }
     }

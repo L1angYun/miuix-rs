@@ -1026,10 +1026,9 @@ impl<'a> GlassPopup<'a> {
                         // A single-pass host may already have consumed the
                         // sizing pass. Keep visible rows and targets together.
                         replay = settled;
-                        ctx.set_transform_layer(
-                            layer,
-                            row_transform(r.response.rect, self.frame(settled, &state)),
-                        );
+                        let painted = row_transform(r.response.rect, self.frame(settled, &state));
+                        crate::input::transform::replay_ime(ctx, layer, transform, painted);
+                        ctx.set_transform_layer(layer, painted);
                         ctx.request_repaint();
                     }
                 }

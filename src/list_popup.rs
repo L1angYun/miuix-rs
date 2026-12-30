@@ -405,6 +405,11 @@ impl<'a> ListPopup<'a> {
         let allowed =
             self.anchor.enabled() && (has_room || (!host.window && host.bounds.is_positive()));
         let external_close = requested == Some(false) && !clicked;
+        let preview = host.preview(
+            ctx,
+            self.back,
+            allowed && !was_open && (clicked || (requested == Some(true) && !was_visible)),
+        );
         let mut dismiss_requested = false;
         let mut corner_tap = false;
         if !allowed || external_close || (was_open && clicked) {
@@ -425,7 +430,11 @@ impl<'a> ListPopup<'a> {
                 if corner_tap {
                     return !ctx.input(crate::controls::pointer_cancelled);
                 }
+                // The retained picture may predate a frame with no rows.
+                // A press on that backdrop stays outside on restoration.
                 !has_room
+                    || state.backdrop_only
+                    || state.backdrop_press
                     || state.picture.as_ref().is_some_and(|picture| {
                         !self.bounds.contains(p)
                             || !picture.layout.reveal(state.motion.values().0).1.contains(p)
@@ -455,7 +464,12 @@ impl<'a> ListPopup<'a> {
         let mut response = None;
         if host.is_open(ctx) {
             host.keep_open(ctx);
-            state.motion.update(now, true, self.back, animate);
+            state.motion.update(now, true, preview, animate);
+            state.backdrop_press = (state.backdrop_only || state.backdrop_press)
+                && ctx
+                    .read_response(id.with("dismiss"))
+                    .is_some_and(|hit| hit.is_pointer_button_down_on());
+            state.backdrop_only = !has_room;
             let mut measured = state.first_eight.take().filter(|_| limit_rows);
             if !has_room {
                 // The frame can temporarily cover a whole local scaffold.
@@ -532,7 +546,7 @@ impl<'a> ListPopup<'a> {
             {
                 dismiss();
             }
-            state.motion.update(now, false, self.back, animate);
+            state.motion.update(now, false, preview, animate);
         }
         if state.motion.finished() {
             if let Some(picture) = state.picture {
@@ -550,6 +564,7 @@ impl<'a> ListPopup<'a> {
             crate::menus::request_window(ctx);
         }
         if has_room
+            && !state.backdrop_only
             && response.is_none()
             && let Some(picture) = &mut state.picture
         {
@@ -620,7 +635,7 @@ impl<'a> ListPopup<'a> {
         };
         let progress = state.motion.values().0;
         let start = ctx.graphics_mut(|g| g.entry(layer).next_idx().0);
-        let output = popup
+        let mut output = popup
             // The host controls back priority. An egui memory-backed popup
             // would independently close every visible pane on Escape.
             .open(true)
@@ -684,6 +699,12 @@ impl<'a> ListPopup<'a> {
                 )
             })?;
         let (inner, scroll, surface, dim, close) = output.inner;
+        // Even an always-open egui Popup marks its response closed for any
+        // Escape still pending for a later host. Only forward ui.close().
+        output
+            .response
+            .flags
+            .set(egui::response::Flags::CLOSE, close);
         let area = output.response.rect;
         let requested = self.provider.map(|provider| {
             placement
@@ -719,10 +740,19 @@ impl<'a> ListPopup<'a> {
                 ctx.request_repaint();
             }
         }
+        let measured = MenuLayout::resolve(anchor, area);
+        if measured.pivot != layout.pivot && !ctx.will_discard() {
+            crate::input::transform::replay_ime(
+                ctx,
+                layer,
+                layout.reveal(progress).0,
+                measured.reveal(progress).0,
+            );
+        }
         let previous = state.picture.take().map(|p| p.rows);
         state.picture = Some(Picture {
             anchor,
-            layout: MenuLayout::resolve(anchor, area),
+            layout: measured,
             scroll,
             surface,
             dim,
@@ -742,6 +772,8 @@ impl<'a> ListPopup<'a> {
 struct State {
     motion: Motion,
     picture: Option<Picture>,
+    backdrop_only: bool,
+    backdrop_press: bool,
     first_eight: Option<Vec2>,
     custom_origin: Option<egui::Pos2>,
 }
@@ -817,7 +849,7 @@ impl State {
             painter.rect_filled(dim_bounds, 0., dim.gamma_multiply(dim_alpha));
         }
         let Some(picture) = &self.picture else { return };
-        if !bounds.is_positive() || progress <= 0. || alpha <= 0. {
+        if self.backdrop_only || !bounds.is_positive() || progress <= 0. || alpha <= 0. {
             return;
         }
         painter.shrink_clip_rect(bounds);

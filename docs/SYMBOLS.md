@@ -88,7 +88,7 @@ fn main() {
 
 ## B22 新增
 
-[上游 41c8573](https://github.com/compose-miuix-ui/miuix/tree/41c857342915a4e418bf5b10509eb60c661af080/miuix-icons-symbol) 增加 `Font`，原 919 个条目的轮廓记录没有变化。重新导入这批源码得到的二进制与目录均和仓库文件逐字节相同。
+[上游 cc064ac](https://github.com/compose-miuix-ui/miuix/tree/cc064acc8e113b3d131ca4c9cef78c5b6bc223c2/miuix-icons-symbol) 增加 `Font`，原 919 个条目的轮廓记录没有变化。重新导入这批源码得到的二进制与目录均和仓库文件逐字节相同。
 
 ## B21 改名
 

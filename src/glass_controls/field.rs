@@ -1277,13 +1277,13 @@ impl Widget for GlassTextField<'_> {
                 .min_scrolled_height(0.)
                 .max_height(height)
                 .vertical_scroll_offset(scroll);
-            let scrolled = area.show(&mut child, |ui| edit.show(ui));
+            let scrolled = area.show(&mut child, |ui| transform::show_editor(ui, id, edit));
             if let Some(y) = self.offset {
                 *y = scrolled.state.offset.y;
             }
             scrolled.inner
         } else {
-            edit.show(&mut child)
+            transform::show_editor(&mut child, id, edit)
         };
         if desktop
             && let Some(start) = start

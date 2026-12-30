@@ -1023,7 +1023,6 @@ impl Widget for NumberPicker<'_> {
         if visible {
             let colors = self.colors.unwrap_or_else(|| NumberPickerColors::of(ui));
             let painter = ui.painter_at(rect);
-            let center = rect.center();
             let enabled = ui.is_enabled() && !empty;
             if active && gesture.focus_visible(ui, &response) {
                 painter.rect_stroke(
@@ -1036,7 +1035,7 @@ impl Widget for NumberPicker<'_> {
 
             if empty {
                 painter.text(
-                    center,
+                    rect.center(),
                     Align2::CENTER_CENTER,
                     "—",
                     FontId::proportional(20.0),
@@ -1054,6 +1053,8 @@ impl Widget for NumberPicker<'_> {
                     title
                 }
             });
+            let rows = labels::Rows::new(ui, style, colors.sample(enabled, 0.), width);
+            let center = rows.wheel_center(rect);
             let clip = painter.clip_rect();
             let (first, last) = if clip.top() <= rect.top() && clip.bottom() >= rect.bottom() {
                 (-half - 1, half + 1)
@@ -1068,7 +1069,6 @@ impl Widget for NumberPicker<'_> {
                     (index(clip.bottom() + extent).ceil() as i32).min(half + 1),
                 )
             };
-            let rows = labels::Rows::new(ui, style, colors.sample(enabled, 0.), width);
             for index in first..=last {
                 let Some(number) = wheel.row(value, index) else {
                     continue;

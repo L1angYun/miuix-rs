@@ -11,6 +11,85 @@ fn field(ui: &mut Ui, id: Id, text: &mut String, glass: bool) -> Response {
 }
 
 #[test]
+fn pointer_transfer_routes_altgr_once_and_preserves_app_shortcuts_in_order() {
+    let altgr = Modifiers {
+        command: true,
+        ctrl: true,
+        alt: true,
+        ..Modifiers::NONE
+    };
+    for glass in [false, true] {
+        let ctx = Context::default();
+        let (a, b) = (Id::new("old"), Id::new("new"));
+        let mut first = String::from("old");
+        let mut second = String::new();
+        let mut draw = |events| {
+            frame(&ctx, events, |ui| {
+                // Shift has already been released. The press-time override
+                // belongs to the second editor only.
+                let map = |ch| {
+                    assert!(!ctx.input(|i| i.modifiers.shift));
+                    ch
+                };
+                if glass {
+                    ui.add(
+                        GlassTextField::new(&mut first)
+                            .id(a)
+                            .single_line(true)
+                            .output_transformation(map),
+                    );
+                } else {
+                    ui.add(
+                        TextField::new(&mut first)
+                            .id(a)
+                            .single_line(true)
+                            .output_transformation(map),
+                    );
+                }
+                field(ui, b, &mut second, !glass)
+            })
+            .0
+        };
+        draw(vec![]);
+        ctx.memory_mut(|m| m.request_focus(a));
+        let pos = draw(vec![]).rect.center();
+        assert!(ctx.memory(|m| m.has_focus(a)));
+        let mut events = vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::SHIFT,
+            },
+        ];
+        events.extend(key(Key::K, altgr));
+        let mut typed = key(Key::A, altgr);
+        typed.insert(1, Event::Text("ą".into()));
+        events.extend(typed);
+        events.extend(key(Key::N, altgr));
+        events.extend(key(Key::H, altgr));
+        let next = draw(events);
+        assert!(next.changed() && next.has_focus());
+        assert_eq!(first, "old");
+        assert_eq!(second, "ą");
+        let remaining = ctx.input(|i| {
+            assert!(!i.modifiers.shift);
+            i.events
+                .iter()
+                .filter_map(|e| match e {
+                    Event::Key {
+                        key, pressed: true, ..
+                    } => Some(*key),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(remaining, [Key::K, Key::N, Key::H]);
+    }
+}
+
+#[test]
 fn typing_and_selection_are_consumed_before_an_on_change_focus_transfer() {
     for glass in [false, true] {
         let ctx = Context::default();

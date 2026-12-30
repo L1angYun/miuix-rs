@@ -3,8 +3,13 @@
 // Adapted from IconPage.kt's search overlay and legacy results.
 
 use super::{Pages, icon_catalog, inset};
-use egui::{Context, Id, ScrollArea, TextEdit, TextureId, Ui, emath::GuiRounding};
+use egui::{
+    Context, Id, ScrollArea, TextEdit, TextureId, Ui,
+    emath::GuiRounding,
+    epaint::{TextureAtlas, mutex::Mutex},
+};
 use miuix::{Card, GlassSearchOverlay, Palette, Preference, Symbol};
+use std::sync::{Arc, Weak};
 
 const SUGGESTIONS: [&str; 3] = ["Alarm", "Search", "Settings"];
 const MATERIAL_THRESHOLD: f32 = GlassSearchOverlay::VERTICAL_PADDING + 4.;
@@ -21,6 +26,7 @@ pub(super) struct ResultRows {
     scroll: Option<Id>,
     block_press: bool,
     block_wheel_tail: bool,
+    atlas: Weak<Mutex<TextureAtlas>>,
     metrics: Option<(f32, f32, bool, miuix::typography::TextStyle)>,
     offsets: Vec<f32>,
 }
@@ -36,7 +42,13 @@ impl ResultRows {
         }
         .medium();
         let metrics = (ui.available_width(), density, native, title);
-        if self.metrics == Some(metrics) && self.offsets.len() == count + 1 {
+        // A replacement face can change wrapping without changing the text
+        // style. Offscreen rows won't be measured again until scrolled into view.
+        let atlas = ui.fonts(|fonts| fonts.texture_atlas());
+        if self.metrics == Some(metrics)
+            && self.offsets.len() == count + 1
+            && std::ptr::eq(self.atlas.as_ptr(), Arc::as_ptr(&atlas))
+        {
             return;
         }
         let dp = |v: f32| {
@@ -50,6 +62,7 @@ impl ResultRows {
         let height = (2. * dp(16.) + line).max(dp(56.)).round_ui() + 2. * RESULT_PADDING;
         self.offsets.clear();
         self.offsets.extend((0..=count).map(|i| i as f32 * height));
+        self.atlas = Arc::downgrade(&atlas);
         self.metrics = Some(metrics);
     }
 
@@ -803,6 +816,14 @@ mod tests {
         assert_eq!(wide_tail, tail);
         assert_eq!(resized, line * count as f32);
         assert_eq!(draw(500., 0.).1, resized);
+        assert_eq!(draw(400., 0.).1, extent);
+        // Replace the face under the same family while the wrapped row is
+        // offscreen. Its old half-line must not shift the last result.
+        let mut fonts = egui::FontDefinitions::default();
+        let mono = fonts.families[&egui::FontFamily::Monospace].clone();
+        fonts.families.insert(egui::FontFamily::Proportional, mono);
+        ctx.set_fonts(fonts);
+        assert_eq!(draw(400., resized - line), (tail, resized));
         assert_eq!(draw(400., 0.).1, extent);
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400., 2. * line))),

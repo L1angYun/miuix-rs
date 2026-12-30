@@ -216,6 +216,20 @@ fn valid_size(width: f64, height: f64) -> bool {
         .all(|n| n.is_finite() && n >= 1. && n <= i32::MAX as f64)
 }
 
+pub(super) fn run(
+    ctx: &egui::Context,
+    raw: egui::RawInput,
+    draw: impl FnMut(&egui::Context),
+) -> egui::FullOutput {
+    // egui 0.32 applies a pending set_zoom_factor by scaling the previous
+    // input rect, ignoring the new one. Supply the current client size at the
+    // committed zoom, including the first pass and concurrent DPI changes.
+    if let Some(rect) = raw.screen_rect {
+        ctx.input_mut_for(raw.viewport_id, |input| input.screen_rect = rect);
+    }
+    ctx.run(raw, draw)
+}
+
 pub(super) struct Attached {
     pub handle: Arc<OnceLock<NativeWake>>,
     pub timer: Option<super::timer::Timer>,
@@ -225,6 +239,45 @@ pub(super) struct Attached {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_zoom_uses_current_client_on_first_layout_and_monitor_changes() {
+        let ctx = egui::Context::default();
+        let family = egui::FontFamily::Name("custom".into());
+        let mut fonts = egui::FontDefinitions::default();
+        let names = fonts.families[&egui::FontFamily::Proportional].clone();
+        fonts.families.insert(family.clone(), names);
+        ctx.set_fonts(fonts);
+        let insets = miuix::WindowInsets::new([0, 36, 0, 0], [0; 4]);
+        let mut input = crate::Input::default();
+        let mut time = 0.;
+        for (size, native, zoom) in [
+            ([420, 740], 1., 1.25),
+            ([900, 1260], 1.5, 0.8),
+            ([420, 740], 1., 1.25),
+        ] {
+            ctx.set_zoom_factor(zoom);
+            // Check the transition frame as well as the settled frame.
+            for _ in 0..2 {
+                let raw = input.take_zoomed(&ctx, size, native, time, ctx.zoom_factor());
+                time += 0.016;
+                let _ = run(&ctx, raw, |ctx| {
+                    assert_eq!(ctx.pixels_per_point(), native * zoom);
+                    assert_eq!(
+                        (ctx.screen_rect().size() * ctx.pixels_per_point()).round(),
+                        egui::vec2(size[0] as f32, size[1] as f32)
+                    );
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        insets.scope(ui, |ui| {
+                            let top = miuix::WindowInsets::safe_insets(ui).top;
+                            assert!((top * ui.pixels_per_point() - 36.).abs() < 0.001);
+                            ui.label(egui::RichText::new("SDK").family(family.clone()));
+                        });
+                    });
+                });
+            }
+        }
+    }
 
     #[test]
     fn removing_the_owner_retires_the_waker_and_unused_error_handler() {

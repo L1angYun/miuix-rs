@@ -5,7 +5,7 @@ use crate::text::Text;
 use egui::{CentralPanel, Context, Event, PointerButton, RawInput};
 
 #[test]
-fn built_in_and_custom_text_merge_the_scoped_footnote_with_a_scaled_16sp_line() {
+fn built_in_and_custom_text_merge_the_scoped_footnote_with_capped_em_leading() {
     let ctx = Context::default();
     let mut colors = Colors::fixed(false);
     // A provided content color can equal the global egui ink. It should
@@ -22,27 +22,72 @@ fn built_in_and_custom_text_merge_the_scoped_footnote_with_a_scaled_16sp_line() 
                 ..outer
             };
             scoped.scope(ui, |ui| {
-                let badge = Badge::new("88").font_scale(1.5);
-                let prepared = badge.prepare(ui);
-                let text = prepared.text.unwrap();
-                let format = &text.job.sections[0].format;
-                assert_eq!(format.font_id.size, 19.5);
-                assert!((format.line_height.unwrap() - 24.).abs() < 0.001);
-                assert_eq!(format.color, colors.on_error);
-                badge.show(ui, vec2(60., 24.), |slot| {
-                    let styles = TextStyles::of(slot);
-                    assert_eq!(styles.main.font_weight, FontWeight::Bold);
-                    assert_eq!(styles.footnote2, scoped.footnote2);
-                    let label = Text::new("88").show(slot).layout;
-                    assert_eq!(label.font_size, 19.5);
-                    assert_eq!(label.line_count(), 1);
-                    assert_eq!(label.galley.job.sections[0].format, *format);
-                });
+                for scale in [0.8_f32, 1., 1.2, 1.5, 2.] {
+                    let badge = Badge::new("88").font_scale(scale);
+                    let prepared = badge.prepare(ui);
+                    let text = prepared.text.unwrap();
+                    let format = &text.job.sections[0].format;
+                    let expected_size = 13. * scale.min(1.2);
+                    assert_eq!(format.font_id.size, expected_size);
+                    assert_eq!(format.line_height, Some(expected_size * 1.3));
+                    assert_eq!(format.color, colors.on_error);
+                    badge.show(ui, vec2(60., 24.), |slot| {
+                        let styles = TextStyles::of(slot);
+                        assert_eq!(styles.main.font_weight, FontWeight::Bold);
+                        assert_eq!(styles.main.line_height_em, Some(1.3));
+                        assert_eq!(styles.footnote2, scoped.footnote2);
+                        let label = Text::new("88").show(slot).layout;
+                        assert_eq!(label.font_size, expected_size);
+                        assert_eq!(label.line_count(), 1);
+                        assert_eq!(label.galley.job.sections[0].format, *format);
+                    });
+                }
                 assert_eq!(TextStyles::of(ui), scoped);
                 assert_eq!(crate::text::content_color(ui), colors.on_background);
             });
             assert_eq!(TextStyles::of(ui), outer);
         });
+    });
+}
+
+#[test]
+fn tall_custom_content_is_centered_and_explicit_type_keeps_its_line_height() {
+    super::tests::scene(1., |ui| {
+        let styles = TextStyles {
+            main: TextStyle::new(17.).bold(),
+            footnote2: TextStyle::new(20.).medium(),
+            ..TextStyles::of(ui)
+        };
+        styles.scope(ui, |ui| {
+            let badge = Badge::new("1");
+            assert_eq!(badge.prepare(ui).size, Vec2::splat(26.));
+            let custom = badge.show(ui, vec2(16., 26.), |slot| TextStyles::of(slot).main);
+            assert_eq!(custom.inner, TextStyle::new(20.).medium().line_height(1.3));
+            assert_eq!(custom.response.rect.size(), Vec2::splat(26.));
+        });
+        let result = Badge::dot()
+            .font_scale(2.)
+            .show(ui, vec2(16., 26.), |slot| {
+                let center = slot.max_rect().center();
+                let label = Text::new("1").font_size(20.).show(slot).layout;
+                assert_eq!(label.font_size, 20.);
+                assert_eq!(label.line_count(), 1);
+                assert_eq!(label.galley.job.sections[0].format.line_height, Some(26.));
+                assert!(!label.has_visual_overflow());
+                center
+            });
+        assert_eq!(result.response.rect.size(), Vec2::splat(26.));
+        assert_eq!(result.inner, result.response.rect.center());
+
+        let anchor = Rect::from_min_size(pos2(100., 80.), Vec2::splat(25.));
+        let cursor = ui.cursor();
+        let row = Badge::dot().show_on(ui, anchor, vec2(4., 32.), |slot| slot.max_rect());
+        assert_eq!(row.response.rect.size(), Vec2::splat(32.));
+        assert_eq!(row.inner.size(), vec2(4., 32.));
+        assert_eq!(row.inner.center(), row.response.rect.center());
+        assert_eq!(row.response.rect.left(), anchor.right() - 12.);
+        assert_eq!(row.response.rect.bottom(), anchor.top() + 14.);
+        assert_eq!(ui.cursor(), cursor);
     });
 }
 

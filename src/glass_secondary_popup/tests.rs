@@ -204,6 +204,52 @@ fn cancellation_is_scoped_to_the_contact_that_pressed_the_backdrop() {
 }
 
 #[test]
+fn single_pass_reflow_moves_the_ime_with_the_scaled_submenu() {
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+    let editor = Id::new("submenu editor");
+    let row = anchor().translate(vec2(0., 346.));
+    let trigger = Rect::from_min_size(pos2(30., 40.), Vec2::splat(36.));
+    let mut open = true;
+    let mut text = String::from("a");
+    let mut frame = |expanded, events| {
+        let out = ctx.run(
+            RawInput {
+                screen_rect: Some(host()),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = GlassSecondaryPopup::new("editor", row)
+                    .primary(Id::new("primary"), trigger, 0.5)
+                    .show(ctx, &mut open, |ui| {
+                        ui.add(
+                            crate::GlassTextField::new(&mut text)
+                                .id(editor)
+                                .single_line(true),
+                        );
+                        if expanded {
+                            ui.allocate_space(vec2(80., 160.));
+                        }
+                    });
+            },
+        );
+        out.platform_output.ime
+    };
+    let _ = frame(false, vec![]);
+    let _ = frame(false, vec![]);
+    ctx.memory_mut(|m| m.request_focus(editor));
+    let old = frame(false, vec![]).unwrap();
+    let mark = Event::Ime(egui::ImeEvent::Preedit("mi".into()));
+    let moved = frame(true, vec![mark]).unwrap();
+    let settled = frame(true, vec![]).unwrap();
+    assert!(settled.rect.top() < old.rect.top() - 20.);
+    assert!(moved.rect.min.distance(settled.rect.min) < 0.05);
+    assert!(moved.cursor_rect.min.distance(settled.cursor_rect.min) < 0.05);
+}
+
+#[test]
 fn submenu_hit_layer_follows_the_trigger_while_both_levels_expand() {
     let ctx = Context::default();
     let trigger = Rect::from_min_size(pos2(30., 40.), Vec2::splat(36.));

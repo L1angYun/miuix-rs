@@ -348,6 +348,7 @@ pub(super) fn show_switch(
     }
     let expanded = if animated { effects.expanded } else { active };
     let scale = thumb_scale(ui, id.with("thumb_scale"), expanded);
+    let default_track = colors.is_none() && hit.enabled();
     let colors = colors.unwrap_or_else(|| SwitchColors::from_palette(palette));
     // Switch.kt animates both colors from the same composed binding. A drag
     // commits immediately, but the new colors arrive on the next composition.
@@ -357,7 +358,7 @@ pub(super) fn show_switch(
     );
     let bg = color_spring(ui, id.with("track_color"), track, 0.99, 438.6);
     let fg = color_spring(ui, id.with("thumb_color"), thumb, 1., 1500.);
-    Squircle::of(ui).fill_with_overlay(ui.painter(), rect, 14., bg, overlay);
+    paint_switch_track(ui, rect, bg, overlay, default_track);
     ui.painter()
         .circle_filled(center(position), diameter * 0.5 * scale, fg);
     focus(ui, &hit, colors.checked_track);
@@ -366,6 +367,126 @@ pub(super) fn show_switch(
     } else {
         hit
     }
+}
+
+// Compose Desktop's observed integer SrcOver for a fully covered, opaque
+// switch track. The indication has already been premultiplied and rounded.
+fn track_interior(base: Color32, tint: Color32) -> Color32 {
+    let scale = 256 - u16::from(tint.a());
+    let over = |c: u8, p: u8| p + (u16::from(c) * scale / 256) as u8;
+    Color32::from_rgb(
+        over(base.r(), tint.r()),
+        over(base.g(), tint.g()),
+        over(base.b(), tint.b()),
+    )
+}
+
+pub(super) fn paint_switch_track(
+    ui: &Ui,
+    rect: Rect,
+    base: Color32,
+    tint: Color32,
+    default_track: bool,
+) {
+    let painter = ui.painter();
+    let corners = Squircle::of(ui);
+    let a = tint.a();
+    // Keep custom colors, partially transparent tracks and fading subtrees
+    // on the existing independent-layer path, including additive tints.
+    if !default_track
+        || base.a() != 255
+        || painter.opacity() != 1.
+        || a == 0
+        || (tint != Color32::from_black_alpha(a) && tint != Color32::from_white_alpha(a))
+    {
+        corners.fill_with_overlay(painter, rect, 14., base, tint);
+        return;
+    }
+    let center = track_interior(base, tint);
+    let feather = ui.ctx().tessellation_options(|opts| {
+        if opts.feathering {
+            opts.feathering_size_in_pixels * (1. / painter.pixels_per_point())
+        } else {
+            0.
+        }
+    });
+    if feather <= 0. {
+        corners.fill(painter, rect, 14., center);
+        return;
+    }
+
+    // Tessellate the capsule once. Keep its interior triangles, but draw the
+    // original base and indication separately wherever coverage is partial.
+    let points = corners.points(rect, 14.);
+    if points.len() < 3 {
+        return;
+    }
+    let mut path = egui::epaint::tessellator::Path::default();
+    path.add_line_loop(&points);
+    let mut mesh = egui::Mesh::default();
+    mesh.reserve_vertices(4 * points.len());
+    mesh.reserve_triangles(5 * points.len());
+    path.fill(feather, center, &mut mesh);
+
+    if let Some(mesh) = split_switch_fringe(mesh, base, tint) {
+        painter.add(Shape::mesh(mesh));
+    } else {
+        corners.fill_with_overlay(painter, rect, 14., base, tint);
+    }
+}
+
+// Only the presence of transparent endpoints identifies the fringe. The
+// tessellator may reorder vertices or interleave edge and fill triangles.
+pub(super) fn split_switch_fringe(
+    mut mesh: egui::Mesh,
+    base: Color32,
+    tint: Color32,
+) -> Option<egui::Mesh> {
+    // At radius 14 both corner profiles currently use <= 104 AA vertices.
+    // Bound the stack map and fall back for a more detailed future profile.
+    // Zero denotes a transparent endpoint shared by both passes.
+    let mut edge = [0_u32; 128];
+    let n = mesh.vertices.len();
+    let len = mesh.indices.len();
+    if n > edge.len() || !len.is_multiple_of(3) || !mesh.is_valid() {
+        return None;
+    }
+    for (i, copy) in edge[..n].iter_mut().enumerate() {
+        let v = mesh.vertices[i];
+        if v.color == Color32::TRANSPARENT {
+            continue;
+        }
+        if v.color.a() != 255 {
+            return None;
+        }
+        *copy = mesh.vertices.len() as u32;
+        mesh.vertices
+            .push(egui::epaint::Vertex { color: base, ..v });
+        mesh.vertices
+            .push(egui::epaint::Vertex { color: tint, ..v });
+    }
+    let mut has_fill = false;
+    for i in (0..len).step_by(3) {
+        let tri = [mesh.indices[i], mesh.indices[i + 1], mesh.indices[i + 2]];
+        let copies = tri.map(|v| edge[v as usize]);
+        if !copies.contains(&0) {
+            has_fill = true;
+            continue;
+        }
+        if copies == [0; 3] {
+            return None;
+        }
+        // Replace base triangles in place, append the second layer in order.
+        for (j, copy) in copies.into_iter().enumerate() {
+            if copy == 0 {
+                mesh.indices.push(tri[j]);
+            } else {
+                mesh.indices[i + j] = copy;
+                mesh.indices.push(copy + 1);
+            }
+        }
+    }
+    (has_fill && mesh.indices.len() > len).then_some(mesh)
 }
 
 #[derive(Clone, Copy)]

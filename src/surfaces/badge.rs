@@ -7,6 +7,10 @@ use crate::typography::{FontWeight, TextStyles};
 use egui::{Painter, Vec2, emath::GuiRounding, epaint::Galley, pos2};
 use std::sync::Arc;
 
+const DOT_SIZE: f32 = 6.;
+const MAX_FONT_SCALE: f32 = 1.2;
+const LINE_HEIGHT_EM: f32 = 1.3;
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct BadgeStyle {
     container: Option<Color32>,
@@ -60,8 +64,8 @@ impl BadgeStyle {
         )
     }
 
-    // Badge.kt merges footnote2 into main, replacing the line height with
-    // 16sp. Only the font scale changes that line height, not the role size.
+    // Cap the inherited scale only. A row's explicit font size still gets
+    // proportional leading when it overrides the merged footnote2 role.
     fn label_style(self, styles: &TextStyles, scale: f32) -> TextStyle {
         let mut style = styles.footnote2;
         if style.font_weight == FontWeight::Normal {
@@ -70,9 +74,8 @@ impl BadgeStyle {
         if !style.font_size.is_finite() || style.font_size <= 0. {
             style.font_size = TextStyles::default().footnote2.font_size;
         }
-        let line_height = 16. / style.font_size;
-        style.font_size *= self.scale.unwrap_or(scale);
-        style.line_height(line_height)
+        style.font_size *= self.scale.unwrap_or(scale).min(MAX_FONT_SCALE);
+        style.line_height(LINE_HEIGHT_EM)
     }
 }
 
@@ -98,6 +101,8 @@ impl<'a> Badge<'a> {
         self.style.content = Some(color);
         self
     }
+    /// Set the font scale for the default label, capped at 1.2×.
+    /// This takes precedence over the surrounding bar's font scale.
     pub fn font_scale(mut self, scale: f32) -> Self {
         if scale.is_finite() && scale > 0. {
             self.style.scale = Some(scale);
@@ -114,6 +119,22 @@ impl<'a> Badge<'a> {
         self.bounds = Some(bounds);
         self
     }
+
+    // An enclosing badgeBounds modifier adds placement limits without
+    // replacing an explicit ruler or changing the painter's scissor.
+    pub(crate) fn within(self, bounds: Rect) -> Self {
+        self.bounds(self.bounds.map_or(bounds, |own| own.intersect(bounds)))
+    }
+
+    pub(crate) fn overlap(size: Vec2, density: f32) -> Vec2 {
+        let dot = DOT_SIZE.round_to_pixels(density);
+        if size.x > dot || size.y > dot {
+            vec2(12., 14.).round_to_pixels(density)
+        } else {
+            Vec2::splat(dot)
+        }
+    }
+
     pub(crate) fn text(self) -> Option<&'a str> {
         self.label
     }
@@ -137,10 +158,15 @@ impl<'a> Badge<'a> {
             if let Some(width) = style.single_line_width(ui, label) {
                 intrinsic.x = width;
             }
+            let (size, shift) = content_layout(ui, intrinsic);
             let offset = style.galley_offset(ui, &text) - text.rect.min.to_vec2() - intrinsic * 0.5;
-            (content_size(intrinsic, density), offset, Some(text))
+            (size, offset + shift, Some(text))
         } else {
-            (Vec2::splat(6.).round_to_pixels(density), Vec2::ZERO, None)
+            (
+                Vec2::splat(DOT_SIZE).round_to_pixels(density),
+                Vec2::ZERO,
+                None,
+            )
         };
         PreparedBadge {
             size,
@@ -170,10 +196,10 @@ impl<'a> Badge<'a> {
         item: Option<Rect>,
     ) -> Rect {
         let metrics = self.measure(ui, scale, squircle);
-        let bounds = match (self.bounds, item) {
-            (Some(a), Some(b)) => a.intersect(b),
-            _ => self.bounds.or(item).unwrap_or(Rect::EVERYTHING),
-        };
+        let bounds = item
+            .map_or(self, |rect| self.within(rect))
+            .bounds
+            .unwrap_or(Rect::EVERYTHING);
         let rect = position(ui, anchor, metrics.size, bounds);
         if item.is_none() && opacity == 1. {
             metrics.paint(ui, rect);
@@ -187,7 +213,8 @@ impl<'a> Badge<'a> {
 
     /// Center custom content of the supplied intrinsic size inside a badge.
     /// The row replaces any text. Its default text uses the badge's ink,
-    /// the surrounding footnote2 face, and a 16sp line height.
+    /// the surrounding footnote2 face, and a 1.3em line height. Tall rows
+    /// expand the capsule horizontally until it is at least as wide as tall.
     pub fn show<R>(
         self,
         ui: &mut Ui,
@@ -222,7 +249,7 @@ impl<'a> Badge<'a> {
         } else {
             Vec2::ZERO
         };
-        let outer = content_size(size, ui.pixels_per_point());
+        let (outer, shift) = content_layout(ui, size);
         let (rect, response) = if let Some(anchor) = anchor {
             let rect = position(ui, anchor, outer, self.bounds.unwrap_or(Rect::EVERYTHING));
             let id = ui.next_auto_id().with("badge.overlay");
@@ -239,14 +266,14 @@ impl<'a> Badge<'a> {
                 .squircle
                 .unwrap_or_else(|| crate::Squircle::of(ui).enabled()),
         );
-        let layout = if ui.layout().prefer_right_to_left() {
+        let layout = if crate::controls::reading_rtl(ui) {
             Layout::right_to_left(Align::Center)
         } else {
             Layout::left_to_right(Align::Center)
         };
         let mut child = ui.new_child(
             UiBuilder::new()
-                .max_rect(Rect::from_center_size(rect.center(), size))
+                .max_rect(Rect::from_center_size(rect.center() + shift, size))
                 .layout(layout)
                 .ui_stack_info(crate::text::content_scope()),
         );
@@ -261,20 +288,32 @@ impl<'a> Badge<'a> {
     }
 }
 
-fn content_size(text: Vec2, density: f32) -> Vec2 {
-    let minimum = Vec2::splat(16.).round_to_pixels(density);
-    let pad = 4.0_f32.round_to_pixels(density);
-    minimum.max(text.round_to_pixels(density) + vec2(2. * pad, 0.))
+// Return the capsule size and the content's displacement from its center.
+fn content_layout(ui: &Ui, text: Vec2) -> (Vec2, Vec2) {
+    let density = ui.pixels_per_point();
+    let minimum = Vec2::splat((16. * density).round());
+    let pad = (4. * density).round();
+    let text = (text * density).round();
+    let padded = minimum.max(text + vec2(2. * pad, 0.));
+    let width = padded.x.max(padded.y);
+
+    // Row centers inside its padded minimum, rounding half pixels up.
+    // BadgeContentModifier then centers that entire row with integer
+    // division and placeRelative. Only the outer offset mirrors in RTL.
+    let inner = ((padded.x - text.x) * 0.5).round();
+    let extra = width - padded.x;
+    let start = (extra * 0.5).floor();
+    let outer = if extra > 0. && crate::controls::reading_rtl(ui) {
+        extra - start
+    } else {
+        start
+    };
+    let shift = outer + inner - (width - text.x) * 0.5;
+    (vec2(width, padded.y) / density, vec2(shift / density, 0.))
 }
 
 fn position(ui: &Ui, anchor: Rect, size: Vec2, bounds: Rect) -> Rect {
-    let density = ui.pixels_per_point();
-    let delta = if size.x > 6.0_f32.round_to_pixels(density) {
-        vec2(12., 14.)
-    } else {
-        Vec2::splat(6.)
-    };
-    let overlap = delta.round_to_pixels(density);
+    let overlap = Badge::overlap(size, ui.pixels_per_point());
     let x = if crate::controls::reading_rtl(ui) {
         (anchor.left() + overlap.x - size.x).max(bounds.left())
     } else {
@@ -311,7 +350,7 @@ mod tests {
     use super::*;
     use egui::{CentralPanel, Context, RawInput};
 
-    fn scene(density: f32, mut test: impl FnMut(&mut Ui)) {
+    pub(super) fn scene(density: f32, mut test: impl FnMut(&mut Ui)) {
         let ctx = Context::default();
         let mut input = RawInput::default();
         input
@@ -325,6 +364,103 @@ mod tests {
         colors.apply(&ctx);
         let _ = ctx.run(input, |ctx| {
             CentralPanel::default().show(ctx, |ui| test(ui));
+        });
+    }
+
+    #[test]
+    fn font_scale_caps_single_digits_while_wide_labels_expand_horizontally() {
+        for density in [1., 1.25, 1.75, 2., 3.] {
+            scene(density, |ui| {
+                let anchor = Rect::from_min_size(pos2(100., 80.), Vec2::splat(25.));
+                let capped = Badge::new("1").font_scale(1.2).prepare(ui).size;
+                for scale in [1_f32, 1.2, 1.5, 2.] {
+                    let digit = Badge::new("1").measure(ui, scale, false);
+                    let font = 11. * scale.min(1.2);
+                    let expected = (font * 1.3 * density).round().max((16. * density).round());
+                    assert!((digit.size.y * density - expected).abs() < 0.001);
+                    assert!(digit.size.x >= digit.size.y && digit.size.y <= 20.);
+                    if scale >= 1.2 {
+                        assert_eq!(digit.size, capped);
+                    }
+                    let text = digit.text.unwrap();
+                    assert_eq!(text.job.sections[0].format.font_id.size, font);
+                    assert_eq!(text.job.sections[0].format.line_height, Some(font * 1.3));
+                    let pill = Badge::new("99+").font_scale(scale).paint_on(ui, anchor);
+                    assert!(pill.width() > pill.height());
+                    assert!((pill.height() - digit.size.y).abs() < 0.001);
+                    assert!(
+                        (anchor.right() - pill.left() - 12_f32.round_to_pixels(density)).abs()
+                            < 0.001
+                    );
+                    assert!(
+                        (pill.bottom() - anchor.top() - 14_f32.round_to_pixels(density)).abs()
+                            < 0.001
+                    );
+                }
+                // A caller may choose a smaller scale than the parent bar.
+                let small = Badge::new("1").font_scale(0.8).measure(ui, 2., true);
+                assert_eq!(
+                    small.text.unwrap().job.sections[0].format.font_id.size,
+                    11. * 0.8
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn tall_badges_place_the_padded_row_before_mirroring_the_outer_offset() {
+        // Density, physical row dimensions and expected physical left inset.
+        for (density, w, h, ltr, rtl) in [
+            (1., 6., 17., 5., 6.),
+            (1.75, 15., 30., 7., 8.),
+            (2., 17., 34., 8., 9.),
+            (1., 5., 17., 6., 7.),  // odd space inside and outside the row
+            (1., 5., 16., 6., 6.),  // inner rounding alone
+            (1., 15., 16., 4., 4.), // no extra space
+        ] {
+            scene(density, |ui| {
+                let anchor = Rect::from_min_size(pos2(100., 80.), Vec2::splat(25.));
+                for (reverse, expected) in [(false, ltr), (true, rtl)] {
+                    let mut layer = ui.new_child(
+                        UiBuilder::new().ui_stack_info(crate::menus::direction_info(reverse)),
+                    );
+                    let row = vec2(w, h) / density;
+                    let badge =
+                        Badge::dot().show_on(&mut layer, anchor, row, |slot| slot.max_rect());
+                    let left = (badge.inner.left() - badge.response.rect.left()) * density;
+                    assert!(
+                        (left - expected).abs() < 0.05,
+                        "{density} {row:?} {reverse}: {left}"
+                    );
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn either_dimension_beyond_the_rounded_dot_uses_content_offsets() {
+        for density in [1_f32, 1.25, 1.75, 2.] {
+            let dot = Vec2::splat(6.).round_to_pixels(density);
+            let content = vec2(12., 14.).round_to_pixels(density);
+            let pixel = 1. / density;
+            assert_eq!(Badge::overlap(dot, density), dot);
+            assert_eq!(Badge::overlap(dot + vec2(pixel, 0.), density), content);
+            assert_eq!(Badge::overlap(dot + vec2(0., pixel), density), content);
+        }
+    }
+
+    #[test]
+    fn enclosing_rulers_keep_stricter_user_limits_without_cropping_the_badge() {
+        scene(1., |ui| {
+            let anchor = Rect::from_min_size(pos2(100., 50.), Vec2::splat(25.));
+            let own = Rect::from_min_max(pos2(0., 53.), pos2(130., 90.));
+            let parent = Rect::from_min_max(pos2(100., 48.), pos2(118., 59.));
+            let badge = Badge::new("99+").bounds(own).within(parent);
+            let rect = badge.paint_on(ui, anchor);
+            assert_eq!(rect.top(), own.top());
+            assert_eq!(rect.right(), parent.right());
+            assert_eq!(rect.size(), badge.prepare(ui).size);
+            assert!(rect.bottom() > parent.bottom());
         });
     }
 
@@ -368,9 +504,12 @@ mod tests {
                 .font_scale(2.)
                 .prepare(ui);
             assert_eq!((large.fill, large.ink), (Color32::RED, Color32::GREEN));
-            assert!(large.size.x > base.size.x && large.size.y == 32.);
+            assert!(large.size.x > base.size.x);
+            assert_eq!(large.size.y, 17.);
+            assert_eq!(large.size, badge.font_scale(1.2).prepare(ui).size);
             let g = large.text.unwrap();
             assert_eq!(g.job.sections[0].format.color, Color32::GREEN);
+            assert_eq!(g.job.sections[0].format.font_id.size, 11. * 1.2);
             assert_eq!(g.rows.len(), 1);
         });
     }

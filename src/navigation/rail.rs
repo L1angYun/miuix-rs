@@ -548,7 +548,7 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
             self.rail
                 .progress(ui.ctx(), ui.next_auto_id(), ui.style().animation_time > 0.)
         });
-        let rtl = ui.layout().prefer_right_to_left();
+        let rtl = crate::controls::reading_rtl(ui);
         let desktop =
             self.rail.panel_progress.is_some() || crate::typography::uses_platform_metrics(ui);
         let m = Metrics::new(desktop.then(|| ui.pixels_per_point()));
@@ -647,12 +647,16 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
         if !column.is_positive() {
             return response;
         }
-        let mut child = ui.new_child(
-            UiBuilder::new()
-                .id_salt(response.id)
-                .max_rect(column)
-                .layout(egui::Layout::top_down(Align::Center)),
-        );
+        // Centering the scroll column must not reset the reading direction
+        // used by BadgedBox for the item's trailing edge.
+        let mut builder = UiBuilder::new()
+            .id_salt(response.id)
+            .max_rect(column)
+            .layout(egui::Layout::top_down(Align::Center));
+        if rtl {
+            builder = builder.ui_stack_info(crate::menus::direction_info(true));
+        }
+        let mut child = ui.new_child(builder);
         child.shrink_clip_rect(column);
         child.spacing_mut().item_spacing = Vec2::ZERO;
         let mut area = egui::ScrollArea::vertical()
@@ -744,11 +748,18 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
             }
         }
         let (label, origin) = if has_icon {
+            // Only the fixed rail installs badgeBounds inside the item's
+            // vertical padding. Expandable items use the entire cell.
+            let mut badge_bounds = cell;
+            if !expandable {
+                badge_bounds.min.y += m.margin;
+            }
             self.paint_icon(
                 ui,
                 tab,
                 Rect::from_center_size(at, Vec2::splat(m.icon)),
                 p.on_surface_container,
+                badge_bounds,
             );
             let mut size = row.label_size;
             if row.caption.platform && (!expandable || t == 1.) {

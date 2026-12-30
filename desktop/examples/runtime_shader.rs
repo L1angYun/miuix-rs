@@ -4,10 +4,11 @@
 //! Only the example's wallpaper decoder and Tauri app setup require demo.
 
 use miuix_tauri::{
-    NativeWindow, RuntimeShader, egui,
-    miuix::{Slider, ThemeController},
+    NativeWindow, RuntimeShader, ShaderError, egui,
+    miuix::{RenderCapabilities, Slider, ThemeController},
     tauri,
 };
+use std::sync::Arc;
 
 const SOURCE: &str = "
     struct Style { amount: f32, shadow: vec4f, light: vec4f }
@@ -24,6 +25,14 @@ const SOURCE: &str = "
     }
 ";
 
+fn duotone(image: Arc<egui::ColorImage>) -> Result<RuntimeShader, ShaderError> {
+    let mut shader = RuntimeShader::new(SOURCE)?;
+    shader.set_image("wallpaper", image)?;
+    shader.set_color("shadow", egui::Color32::from_rgb(20, 28, 89))?;
+    shader.set_color("light", egui::Color32::from_rgb(255, 207, 128))?;
+    Ok(shader)
+}
+
 fn setup(app: &mut tauri::App) -> miuix_tauri::Result<()> {
     let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(include_bytes!(
         "../assets/blur_test.webp"
@@ -37,17 +46,45 @@ fn setup(app: &mut tauri::App) -> miuix_tauri::Result<()> {
     } else {
         egui::ColorImage::from_rgb(size, &pixels)
     };
-    let mut shader = RuntimeShader::new(SOURCE)?;
-    shader.set_image("wallpaper", image)?;
-    shader.set_color("shadow", egui::Color32::from_rgb(20, 28, 89))?;
-    shader.set_color("light", egui::Color32::from_rgb(255, 207, 128))?;
+    let image = Arc::new(image);
+    let mut effect = duotone(image.clone());
+    let mut original = None;
     let mut amount = 0.85;
+    let handle = app.handle().clone();
     NativeWindow::new("双色壁纸预览")
         .inner_size(576., 500.)
+        .on_error(move |error| {
+            eprintln!("壁纸预览窗口停止绘制。{error}");
+            handle.exit(1);
+        })
         .attach(app, move |ctx, _| {
             let palette = ThemeController::default().apply(ctx);
             let frame = egui::Frame::NONE.fill(palette.background).inner_margin(20);
             egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
+                let shader = match &mut effect {
+                    Ok(shader) => shader,
+                    Err(error) => {
+                        ui.heading("双色效果不可用");
+                        ui.collapsing("查看错误详情", |ui| ui.label(error.to_string()));
+                        // Backend failures include out-of-memory errors. Do not
+                        // attempt a fresh wallpaper upload after such a failure.
+                        if !matches!(error, ShaderError::Backend(_))
+                            && RenderCapabilities::current(ctx)
+                                .is_some_and(|c| c.texture_fits([w, h]))
+                            && size[0].max(size[1]) <= ctx.input(|i| i.max_texture_side)
+                        {
+                            let texture = original.get_or_insert_with(|| {
+                                ctx.load_texture(
+                                    "原图",
+                                    image.clone(),
+                                    egui::TextureOptions::LINEAR,
+                                )
+                            });
+                            ui.add(egui::Image::new(&*texture).max_size(ui.available_size()));
+                        }
+                        return;
+                    }
+                };
                 ui.horizontal(|ui| {
                     ui.heading("原图");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -70,7 +107,10 @@ fn setup(app: &mut tauri::App) -> miuix_tauri::Result<()> {
                     .and_then(|_| shader.as_brush())
                     .and_then(|brush| brush.paint(ui.painter(), rect));
                 if let Err(error) = draw {
-                    ui.label(error.to_string());
+                    // The first visible paint can still fail on this device.
+                    // Keep the diagnostic instead of recompiling on every redraw.
+                    effect = Err(error);
+                    ctx.request_repaint();
                     return;
                 }
                 ui.painter().vline(
@@ -85,6 +125,12 @@ fn setup(app: &mut tauri::App) -> miuix_tauri::Result<()> {
 
 fn main() -> tauri::Result<()> {
     tauri::Builder::default()
-        .setup(setup)
+        .setup(|app| {
+            if let Err(error) = setup(app) {
+                eprintln!("无法启动双色壁纸预览。{error}");
+                app.handle().exit(1);
+            }
+            Ok(())
+        })
         .run(tauri::generate_context!())
 }

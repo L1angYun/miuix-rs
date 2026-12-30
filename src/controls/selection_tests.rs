@@ -747,6 +747,51 @@ fn checkbox_layers(shapes: &[Shape]) -> (Color32, f32, Color32) {
 }
 
 #[test]
+fn checkbox_entry_paints_a_single_translucent_capsule_even_below_one_pixel() {
+    let ink = Color32::from_white_alpha(128);
+    for density in [1., 2., 4.] {
+        for feather in [false, true] {
+            let ctx = Context::default();
+            ctx.set_pixels_per_point(density);
+            ctx.tessellation_options_mut(|opts| opts.feathering = feather);
+            for len in [0., 0.0625, 4.] {
+                let a = pos2(10., 10.);
+                let b = a + vec2(len, 0.);
+                let (_, shapes) = run(&ctx, 0., vec![], |ui| {
+                    checkbox_line(ui.painter(), vec![a, b], Stroke::new(2_f32, ink));
+                    ui.allocate_response(vec2(20., 20.), Sense::hover())
+                });
+                let mut marks = shapes
+                    .iter()
+                    .filter(|s| matches!(s, Shape::Mesh(_) | Shape::Path(_) | Shape::Circle(_)));
+                let mark = marks.next().unwrap();
+                assert!(marks.next().is_none());
+                if len == 0. {
+                    assert!(
+                        matches!(mark,Shape::Circle(c) if c.center == a && c.radius == 1. && c.fill == ink)
+                    );
+                    continue;
+                }
+                let Shape::Mesh(mesh) = mark else {
+                    panic!("expected one capsule")
+                };
+                assert!(mesh.is_valid());
+                let edge = 1. + if feather { 0.5 / density } else { 0. };
+                let bounds = mesh.calc_bounds();
+                assert!((bounds.left() - (a.x - edge)).abs() < 1e-4);
+                assert!((bounds.right() - (b.x + edge)).abs() < 1e-4);
+                assert!(mesh.vertices.iter().any(|v| v.color == ink));
+                assert!(
+                    mesh.vertices
+                        .iter()
+                        .all(|v| v.color == ink || (feather && v.color == Color32::TRANSPARENT))
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn checkbox_activation_samples_the_new_selection_on_the_next_composition() {
     let ctx = Context::default();
     let p = Palette::LIGHT;
@@ -1001,12 +1046,34 @@ fn switch_colors_are_local_and_follow_commit_instead_of_drag_position() {
     );
 }
 
+fn switch_mesh(shapes: &[Shape]) -> Option<&egui::Mesh> {
+    shapes.iter().find_map(|shape| match shape {
+        Shape::Mesh(mesh) => Some(mesh.as_ref()),
+        _ => None,
+    })
+}
+
+// Read the two actual edge passes, independent of vertex placement.
+fn switch_edge_colors(mesh: &egui::Mesh) -> (Color32, Color32) {
+    let mut fringe = mesh.indices.as_chunks::<3>().0.iter().filter_map(|t| {
+        let colors = t.map(|i| mesh.vertices[i as usize].color);
+        if !colors.contains(&Color32::TRANSPARENT) {
+            return None;
+        }
+        colors.into_iter().find(|c| *c != Color32::TRANSPARENT)
+    });
+    let base = fringe.next().unwrap();
+    let tint = fringe.find(|c| *c != base).unwrap();
+    (base, tint)
+}
+
 fn switch_fills(shapes: &[Shape]) -> [Color32; 2] {
     // The indication, if present, sits between the track and the thumb.
     let mut layers = shapes.iter();
     let bg = layers
         .find_map(|s| match s {
             Shape::Path(p) if p.closed => Some(p.fill),
+            Shape::Mesh(m) => Some(switch_edge_colors(m).0),
             Shape::Circle(c) => Some(c.fill),
             _ => None,
         })
@@ -1025,11 +1092,16 @@ fn switch_paint(shapes: &[Shape]) -> (Color32, Color32, f32, f32) {
         Shape::Path(path) if path.closed => Some(path),
         _ => None,
     });
-    let track = layers.next().unwrap();
-    let tint = layers.next().map_or(Color32::TRANSPARENT, |overlay| {
-        assert_eq!(overlay.points, track.points);
-        overlay.fill
-    });
+    let (track, tint) = if let Some(mesh) = switch_mesh(shapes) {
+        switch_edge_colors(mesh)
+    } else {
+        let track = layers.next().unwrap();
+        let tint = layers.next().map_or(Color32::TRANSPARENT, |overlay| {
+            assert_eq!(overlay.points, track.points);
+            overlay.fill
+        });
+        (track.fill, tint)
+    };
     assert!(layers.next().is_none());
     let thumb = shapes
         .iter()
@@ -1038,7 +1110,188 @@ fn switch_paint(shapes: &[Shape]) -> (Color32, Color32, f32, f32) {
             _ => None,
         })
         .unwrap();
-    (track.fill, tint, thumb.center.x, thumb.radius)
+    (track, tint, thumb.center.x, thumb.radius)
+}
+
+// Compare ordered triangles, including transparent endpoints, against
+// tessellating the two original layers independently.
+fn assert_switch_fringe(
+    mesh: &egui::Mesh,
+    points: &[Pos2],
+    feather: f32,
+    base: Color32,
+    tint: Color32,
+) {
+    let mut path = egui::epaint::tessellator::Path::default();
+    path.add_line_loop(points);
+    let mut reference = egui::Mesh::default();
+    path.fill(feather, base, &mut reference);
+    path.fill(feather, tint, &mut reference);
+    let fringe = |m: &egui::Mesh| {
+        m.indices
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|t| t.map(|i| m.vertices[i as usize]))
+            .filter(|tri| tri.iter().any(|v| v.color == Color32::TRANSPARENT))
+            .collect::<Vec<_>>()
+    };
+    assert!(mesh.is_valid());
+    assert_eq!(fringe(mesh), fringe(&reference));
+    assert_eq!(mesh.vertices.len(), reference.vertices.len());
+    assert_eq!(
+        reference.indices.len() - mesh.indices.len(),
+        3 * (points.len() - 2)
+    );
+}
+
+#[test]
+fn switch_track_rounds_only_the_opaque_interior() {
+    let ctx = Context::default();
+    for density in [1., 1.25, 1.75, 2.] {
+        ctx.set_pixels_per_point(density);
+        for (base, tint, center) in [
+            (
+                Color32::from_gray(80),
+                Color32::from_white_alpha(11),
+                Color32::from_gray(87),
+            ),
+            (
+                Color32::from_rgb(55, 114, 208),
+                Color32::from_white_alpha(14),
+                Color32::from_rgb(65, 121, 210),
+            ),
+            (
+                Color32::from_rgb(52, 130, 255),
+                Color32::from_black_alpha(20),
+                Color32::from_rgb(47, 119, 235),
+            ),
+        ] {
+            let (hit, shapes) = run(&ctx, 0., vec![], |ui| {
+                let (rect, hit) = ui.allocate_exact_size(vec2(49., 28.), Sense::hover());
+                selection::paint_switch_track(ui, rect, base, tint, true);
+                hit
+            });
+            let mesh = switch_mesh(&shapes).unwrap();
+            let points = Squircle::default().points(hit.rect, 14.);
+            assert_switch_fringe(mesh, &points, 1. / ctx.pixels_per_point(), base, tint);
+            let mut count = 0;
+            for tri in mesh.indices.as_chunks::<3>().0 {
+                let colors = tri.map(|i| mesh.vertices[i as usize].color);
+                if !colors.contains(&Color32::TRANSPARENT) {
+                    assert_eq!(colors, [center; 3]);
+                    count += 1;
+                }
+            }
+            assert_eq!(count, points.len() - 2);
+        }
+    }
+}
+
+#[test]
+fn switch_edge_colors_survive_reordered_vertices_and_varying_indication_alpha() {
+    let rect = Rect::from_min_size(pos2(3.5, 1.75), vec2(49., 28.));
+    let points = Squircle::default().points(rect, 14.);
+    let mut path = egui::epaint::tessellator::Path::default();
+    path.add_line_loop(&points);
+    let mut mesh = egui::Mesh::default();
+    let feather = 1. / 1.75;
+    path.fill(feather, Color32::WHITE, &mut mesh);
+
+    // Renumber the same geometry so an index's parity conveys no coverage.
+    let n = mesh.vertices.len() as u32;
+    mesh.vertices.swap(0, 1);
+    for index in &mut mesh.indices {
+        if *index < 2 {
+            *index = 1 - *index;
+        }
+    }
+    for tint in [
+        Color32::from_white_alpha(1),
+        Color32::from_white_alpha(14),
+        Color32::from_black_alpha(20),
+    ] {
+        let base = Color32::from_rgb(55, 114, 208);
+        let split = selection::split_switch_fringe(mesh.clone(), base, tint).unwrap();
+        assert_eq!(switch_edge_colors(&split), (base, tint));
+        assert_switch_fringe(&split, &points, feather, base, tint);
+    }
+
+    let unsupported =
+        |mesh| selection::split_switch_fringe(mesh, Color32::BLACK, Color32::WHITE).is_none();
+    assert!(unsupported(egui::Mesh::default()));
+    let mut oversized = mesh.clone();
+    oversized.vertices.resize(129, mesh.vertices[0]);
+    assert!(unsupported(oversized));
+    let mut corrupt = mesh.clone();
+    corrupt.indices[0] = n;
+    assert!(unsupported(corrupt));
+    mesh.vertices[0].color = Color32::from_white_alpha(128);
+    assert!(unsupported(mesh));
+}
+
+#[test]
+fn switch_hover_without_feathering_paints_one_opaque_track() {
+    let ctx = Context::default();
+    Palette::DARK.apply(&ctx);
+    ctx.style_mut(|style| style.animation_time = 0.);
+    ctx.tessellation_options_mut(|opts| opts.feathering = false);
+    let mut checked = false;
+    let mut draw = |time, events| run(&ctx, time, events, |ui| ui.add(Switch::new(&mut checked)));
+    let point = draw(0., vec![]).0.rect.center();
+    let (_, shapes) = draw(0.1, vec![Event::PointerMoved(point)]);
+    let tracks = shapes
+        .iter()
+        .filter_map(|shape| match shape {
+            Shape::Path(path) if path.closed => Some(path.fill),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(tracks, [Color32::from_gray(89)]);
+}
+
+#[test]
+fn switch_track_preserves_translucency_and_explicit_colors() {
+    let ctx = Context::default();
+    let off = Color32::from_gray(80);
+    let hover = Color32::from_white_alpha(14);
+    for (base, tint, default_track, opacity) in [
+        (Color32::TRANSPARENT, Color32::TRANSPARENT, true, 1.),
+        (Color32::TRANSPARENT, hover, true, 1.),
+        (off, Color32::TRANSPARENT, true, 1.),
+        (
+            off,
+            Color32::from_rgba_premultiplied(12, 12, 12, 0),
+            true,
+            1.,
+        ),
+        (Color32::from_white_alpha(125), hover, true, 1.),
+        (off, hover, true, 0.5),
+        (off, hover, false, 1.),
+        (
+            off,
+            Color32::from_rgba_premultiplied(3, 6, 12, 15),
+            true,
+            1.,
+        ),
+    ] {
+        let draw = |old| {
+            run(&ctx, 0., vec![], |ui| {
+                ui.set_opacity(opacity);
+                let (rect, hit) = ui.allocate_exact_size(vec2(49., 28.), Sense::hover());
+                if old {
+                    Squircle::of(ui).fill_with_overlay(ui.painter(), rect, 14., base, tint);
+                } else {
+                    selection::paint_switch_track(ui, rect, base, tint, default_track);
+                }
+                hit
+            })
+            .1
+        };
+        let shapes = draw(false);
+        assert!(switch_mesh(&shapes).is_none());
+        assert_eq!(shapes, draw(true));
+    }
 }
 
 #[test]
@@ -1076,11 +1329,15 @@ fn changing_corners_mid_press_keeps_the_switch_tint_thumb_and_click_timeline() {
                 },
             );
             let paint = switch_paint(&shapes);
-            assert!(
-                shapes
-                    .iter()
-                    .any(|s| matches!(s, Shape::Path(p) if p.points == expected))
-            );
+            if let Some(mesh) = switch_mesh(&shapes) {
+                assert_switch_fringe(mesh, &expected, 1., paint.0, paint.1);
+            } else {
+                assert!(
+                    shapes
+                        .iter()
+                        .any(|s| matches!(s, Shape::Path(p) if p.points == expected))
+                );
+            }
             if frame == 3 {
                 assert!(paint.1.a() > 0);
             }
@@ -1368,6 +1625,9 @@ fn switch_holds_only_a_completed_press_and_never_tints_a_disabled_or_passive_tra
             };
             ui.add_enabled(enabled, switch)
         });
+        if !enabled || passive {
+            assert!(switch_mesh(&shapes).is_none());
+        }
         (hit, switch_paint(&shapes))
     };
     let (hit, (_, _, left, radius)) = draw(0., vec![], true, false);

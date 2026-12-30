@@ -1078,7 +1078,7 @@ fn halfway_labels_icons_and_badges_fly_from_the_unexpanded_slot() {
             (16., 0.5, 30., 50.25, 8.),
         ] {
             let (at, icon, bounds) = row_content(
-                row,
+                (row, row.width()),
                 lead,
                 0.5,
                 vec2(60., 18.),

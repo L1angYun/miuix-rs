@@ -102,8 +102,12 @@ fn shape(font: &FontData, text: &str) -> Option<Run> {
     let face = rustybuzz::Face::from_slice(&font.font, font.index)?;
     let units = face.units_per_em();
     let mut advance = 0;
-    let mut positions = Vec::with_capacity(text.len());
+    let mut positions = Vec::new();
     for (paragraph, part) in text.split('\n').enumerate() {
+        if paragraph == 0 && part.len() != text.len() {
+            // Keep a single reservation for multiple paragraphs, even all breaks.
+            positions.reserve_exact(text.len());
+        }
         if paragraph != 0 {
             // Also keep the pen at a hard break for centering that row.
             positions.push(Placed {
@@ -113,12 +117,22 @@ fn shape(font: &FontData, text: &str) -> Option<Run> {
             });
         }
         if part.is_empty() {
+            advance = 0;
             continue;
         }
         let mut buffer = rustybuzz::UnicodeBuffer::new();
         buffer.push_str(part);
+        let count = buffer.len();
         buffer.guess_segment_properties();
         let run = rustybuzz::shape(&face, &[], buffer);
+        if run.len() != count {
+            return None;
+        }
+        if part.len() == text.len() {
+            // The buffer already counted scalars, so a single run can
+            // reserve exactly one position per ideograph.
+            positions.reserve_exact(count);
+        }
         let mut x = 0;
         let mut chars = part.char_indices();
         for (glyph, pos) in run.glyph_infos().iter().zip(run.glyph_positions()) {
@@ -241,6 +255,7 @@ pub(super) fn single_line_width(ui: &Ui, font: &egui::FontId, text: &str) -> Opt
     if !font.size.is_finite()
         || font.size <= 0.
         || text.is_empty()
+        || text.len() > MAX_SHAPED_BYTES
         || text
             .chars()
             .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
@@ -335,6 +350,75 @@ pub(super) fn append(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_paragraphs_do_not_inherit_the_previous_advance() {
+        let fonts = egui::FontDefinitions::default();
+        let face = &fonts.font_data["Hack"];
+        let run = shape(face, "m\n\nm\n").unwrap();
+        assert_eq!(run.positions.len(), 5);
+        assert!(run.positions[1].em > 0.);
+        assert_eq!(run.positions[2].em, 0.);
+        assert_eq!(run.positions[3].em, 0.);
+        assert_eq!(run.positions[4].em, run.positions[1].em);
+        assert_eq!(run.advance_pixels(17.), 0.);
+    }
+
+    #[test]
+    fn editor_keeps_fractional_advances_and_declines_unsupported_runs() {
+        let ctx = egui::Context::default();
+        let font = egui::FontId::monospace(17.);
+        let long = "m".repeat(MAX_SHAPED_BYTES);
+        let over = format!("{long}m");
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let one = editor_advance(ui, &font, "m").unwrap();
+                assert_eq!(
+                    editor_advance(ui, &font, &long),
+                    Some(one * MAX_SHAPED_BYTES as f32)
+                );
+                assert!(single_line_width(ui, &font, &over).is_none());
+                for text in [over.as_str(), "1\u{fe0f}", "سلام", "m\n"] {
+                    assert!(editor_advance(ui, &font, text).is_none());
+                }
+            });
+        });
+        let fonts = egui::FontDefinitions::default();
+        assert!(shape(&fonts.font_data["NotoEmoji-Regular"], "❤\u{fe0f}").is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reordered_arabic_declines_per_character_advances_even_with_glyph_coverage() {
+        let Ok(bytes) = std::fs::read("C:/Windows/Fonts/arial.ttf") else {
+            return;
+        };
+        let data = FontData::from_owned(bytes);
+        let face = rustybuzz::ttf_parser::Face::parse(&data.font, data.index).unwrap();
+        let text = "عرب";
+        if text.chars().all(|ch| face.glyph_index(ch).is_some()) {
+            assert!(shape(&data, text).is_none());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn repeated_misans_ideographs_match_the_fonts_horizontal_metrics() {
+        let Ok(bytes) = std::fs::read("C:/Windows/Fonts/MiSans-Medium.ttf") else {
+            return;
+        };
+        let data = FontData::from_owned(bytes);
+        let face = rustybuzz::ttf_parser::Face::parse(&data.font, data.index).unwrap();
+        let step = face
+            .glyph_hor_advance(face.glyph_index('米').unwrap())
+            .unwrap();
+        let count = MAX_SHAPED_BYTES / '米'.len_utf8();
+        let run = shape(&data, &"米".repeat(count)).unwrap();
+        assert_eq!(run.positions.len(), count);
+        assert!(run.positions.iter().all(|p| p.step == step));
+        let expected = count as f64 * f64::from(step) * 17. / f64::from(face.units_per_em());
+        assert_eq!(run.advance_pixels(17.), expected as f32);
+    }
 
     fn steps(widths: &[u16]) -> Run {
         let mut advance = 0;

@@ -127,25 +127,6 @@ impl<'a> Badges<'a> {
     pub(crate) fn get(&self, index: usize) -> Option<Badge<'a>> {
         self.0.get(index).copied().flatten()
     }
-
-    pub(crate) fn overlap(width: f32, density: f32) -> Vec2 {
-        use egui::emath::GuiRounding;
-
-        // Badge::size has already rounded the dot to physical pixels.
-        let delta = if width > 6.0_f32.round_to_pixels(density) {
-            vec2(12., 14.)
-        } else {
-            Vec2::splat(6.)
-        };
-        delta.round_to_pixels(density)
-    }
-
-    // GlassBarItemContent uses BadgedBox without the docked bar's
-    // badgeBounds rulers. Anchor the measured badge to the icon itself,
-    // independently of the slot and of any clipping by the parent.
-    fn paint(ui: &Ui, badge: Badge<'_>, icon: Rect, scale: f32, opacity: f32, squircle: bool) {
-        badge.overlay(ui, icon, scale, opacity, squircle, None);
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -256,6 +237,7 @@ impl<'a> GlassNavigationBar<'a> {
     }
 
     /// Overlay a dot or short count on an icon without widening its slot.
+    /// Placement respects the top and trailing edges of the weighted item.
     pub fn badge(mut self, index: usize, badge: Badge<'a>) -> Self {
         self.badges.set(index, self.labels.len(), badge);
         self
@@ -433,7 +415,7 @@ impl<'a> GlassNavigationBar<'a> {
     }
 
     /// System text scale, independent of egui's global zoom. Badge labels
-    /// scale continuously, while captions use the large style from 1.6.
+    /// scale up to 1.2, while captions use the large style from 1.6.
     pub fn font_scale(mut self, scale: f32) -> Self {
         if scale.is_finite() && scale > 0. {
             self.font_scale = scale;
@@ -1719,12 +1701,15 @@ impl GlassNavigationBar<'_> {
             let column = start + centered(width - column_width, ppp);
             let side = measured_icon.min(column_width);
             let x = column + centered(column_width - side, ppp) + side * 0.5;
+            // The weighted heightIn Box supplies badgeBounds before padding.
+            // End destinations have wider hit targets extending into the inset.
+            let bounds = if actions {
+                item.rect
+            } else {
+                let cell = Rect::from_min_size(pos2(start, bar.top()), vec2(width, height));
+                measured.item_bounds(cell, item_min, ppp)
+            };
             let center = if platform || (!tracked_caption && caption.is_some()) {
-                let bounds = if actions {
-                    item.rect
-                } else {
-                    measured.item_bounds(bar, item_min, ppp)
-                };
                 let top = layout::icon_top(ui, bounds, icon_height, caption.as_deref());
                 pos2(x, top + icon_height / 2.)
             } else {
@@ -1754,11 +1739,13 @@ impl GlassNavigationBar<'_> {
             if icon_height > 0.
                 && let Some(badge) = self.badges.get(i)
             {
-                // BadgedBox is inside the pressed graphics layer. Its own
-                // error color is independent of the animated icon tint.
+                // GlassActionBar shares the content but supplies no rulers.
+                // Keep clipping at the capsule, independent of placement.
+                let badge = if actions { badge } else { badge.within(bounds) };
                 let icon = Rect::from_center_size(center, vec2(side, icon_height));
-                let paint =
-                    || Badges::paint(ui, badge, icon, self.font_scale, press_alpha, self.squircle);
+                let paint = || {
+                    badge.overlay(ui, icon, self.font_scale, press_alpha, self.squircle, None);
+                };
                 if let Some(mask) = uniform {
                     mask.badge(ui, paint);
                 } else {

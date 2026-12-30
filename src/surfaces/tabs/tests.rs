@@ -13,6 +13,8 @@ struct Scene {
     width: f32,
     selected: usize,
     contour: bool,
+    indication: Option<bool>,
+    style: Option<crate::MiuixIndication>,
     rtl: bool,
 }
 
@@ -29,6 +31,8 @@ impl Default for Scene {
             width: 300.,
             selected: 0,
             contour: true,
+            indication: None,
+            style: None,
             rtl: false,
         }
     }
@@ -50,7 +54,12 @@ impl Scene {
                         Layout::left_to_right(Align::Min)
                     };
                     ui.with_layout(dir, |ui| {
-                        let mut row = TabRow::new(&mut self.selected, &LABELS).width(self.width);
+                        let mut row = TabRow::new(&mut self.selected, &LABELS)
+                            .width(self.width)
+                            .indication_style(self.style);
+                        if let Some(visible) = self.indication {
+                            row = row.indication(visible);
+                        }
                         if !self.contour {
                             row = row.plain();
                         }
@@ -74,6 +83,48 @@ impl Scene {
         let hit = response.unwrap();
         let state = State::load(&self.ctx, hit.id).unwrap();
         (hit, state)
+    }
+}
+
+#[test]
+fn custom_tab_tint_respects_the_visibility_switch_on_both_layouts() {
+    let style = crate::MiuixIndication {
+        color: Color32::RED,
+        hover_alpha: 0.125,
+        focus_alpha: 0.25,
+        ..Default::default()
+    };
+    let count = |scene: &Scene, alpha| {
+        let ink = style.color.gamma_multiply(alpha);
+        scene
+            .output
+            .shapes
+            .iter()
+            .filter(|s| matches!(&s.shape, Shape::Path(p) if p.fill == ink))
+            .count()
+    };
+    for contour in [true, false] {
+        let mut scene = Scene {
+            contour,
+            width: 720.,
+            style: Some(style),
+            ..Default::default()
+        };
+        scene.ctx.style_mut(|s| s.animation_time = 0.);
+        scene.frame(0., vec![]);
+        let pos = scene.selected_hit.as_ref().unwrap().rect.center();
+        scene.frame(0.1, vec![Event::PointerMoved(pos)]);
+        assert_eq!(count(&scene, 0.125), 0);
+        scene.indication = Some(true);
+        scene.frame(0.2, vec![]);
+        assert_eq!(count(&scene, 0.125), 1);
+        scene.selected_hit.as_ref().unwrap().request_focus();
+        scene.frame(0.3, vec![]);
+        assert_eq!(count(&scene, 0.375), 1);
+        scene.style = None;
+        scene.frame(0.4, vec![]);
+        assert_eq!(count(&scene, 0.375), 0);
+        assert_eq!(scene.selected, 0);
     }
 }
 
@@ -219,11 +270,11 @@ fn cancelled_or_disabled_tabs_never_replay_the_pointer_release() {
                                     .width(240.)
                                     .on_select(|i| calls.push(i));
                                 let response = ui.add(if plain { row.plain() } else { row });
-                                center = ctx
-                                    .read_response(response.id.with(1usize))
-                                    .unwrap()
-                                    .rect
-                                    .center();
+                                let tab = ctx.read_response(response.id.with(1usize)).unwrap();
+                                assert_eq!(tab.enabled(), enabled);
+                                assert_eq!(tab.sense.senses_click(), enabled);
+                                assert_eq!(tab.sense.is_focusable(), enabled);
+                                center = tab.rect.center();
                                 clicked = response.clicked() || response.changed();
                             });
                         });

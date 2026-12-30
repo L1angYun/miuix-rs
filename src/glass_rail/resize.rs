@@ -87,7 +87,7 @@ impl Capsule {
         )
     }
 
-    pub(super) fn label(&self, i: usize, item: f32, t: f32, now: f64) -> (f32, f32) {
+    pub(super) fn label(&self, i: usize, item: f32, t: f32, now: f64) -> (f32, f32, f32) {
         let row = &self.rows[i];
         let pad = self.px(CONTENT_PADDING * self.scale);
         let column = self.px((LABEL_START - CONTENT_PADDING) * self.scale);
@@ -97,8 +97,14 @@ impl Capsule {
         if row.clipped {
             min = min.min(row.width.target);
         }
-        let text = (self.px(width) - pad * 2. - column).max(min);
-        (lead / self.scale, (text / self.scale).max(1.))
+        // Text may measure against a wider minimum to avoid premature
+        // ellipsis, but its wrapper still reports the current row constraint.
+        let available = (self.px(width) - pad * 2. - column).max(0.);
+        (
+            lead / self.scale,
+            (available.max(min) / self.scale).max(1.),
+            available / self.scale,
+        )
     }
 
     pub(super) fn update(

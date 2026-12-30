@@ -903,7 +903,7 @@ impl<'a> Dialog<'a> {
             && !Popup::is_any_open(ctx)
             && handler.owns_back(ctx)
         {
-            self.back
+            crate::menus::host::claim_preview(ctx, layer, self.back)
         } else {
             0.
         };
@@ -1091,6 +1091,10 @@ impl Picture {
         painter.rect_filled(screen, 0., scrim);
         if !show {
             return visible;
+        }
+        if m.is_open() && trans != TSTransform::IDENTITY {
+            let global = ctx.layer_transform_to_global(layer).unwrap_or_default();
+            crate::input::transform::replay_ime(ctx, layer, global, global * trans);
         }
         // GlassSurface already clips child meshes to its own outline.
         let filter = if self.glass.is_some() {

@@ -16,10 +16,10 @@ from collections import Counter
 from functools import cache
 from pathlib import Path
 
-REV = "41c857342915a4e418bf5b10509eb60c661af080"
+REV = "cc064acc8e113b3d131ca4c9cef78c5b6bc223c2"
 URL = "https://github.com/compose-miuix-ui/miuix"
 BASE = f"{URL}/blob/{REV}/"
-DIGEST = "ebe68a9e7bbfad7aa872d7abba70568b59cde848b7e7c90c77b6ae42bc4f71f4"
+DIGEST = "97471dcd36f871ffde20deab4a93f24f768ba5d9fbda5f559e82345ccaf22c48"
 INDEX = Path(__file__).with_name("coverage.tsv")
 DECL = re.compile(
     r"^(?:(?:public|open|const|data|enum|value|sealed|inline|annotation|operator|expect|"
@@ -71,7 +71,7 @@ def inventory(root, upstream, rows):
     check((len(rows), len(f), len(a), len(i), len(f | a | i)) == (76, 62, 11, 3, 76), "Index rows")
     check(f | a == set(public) - covered, "Public index mismatch " + str((f | a) ^ (set(public) - covered)))
     check(i == set(internal) - covered - f - a, "Internal expect index mismatch")
-    check(stats(public.values()) == (167, 530, 470) and sum(len(internal[p]) for p in i) == 7,
+    check(stats(public.values()) == (167, 531, 471) and sum(len(internal[p]) for p in i) == 7,
           "Review declaration extraction")
     return public, internal
 
@@ -243,7 +243,7 @@ RECOUNT = """## 如何复算
 
 仅按表格首列的上游路径计数。组件表 100 个文件中有 2 个位于 `desktopMain`，4 个属于已排除的偏好组件，计入 94 个。基础表另有 62 个，两表无交集。余下 63 个文件中，11 个含公开声明，3 个含内部平台约定，49 个均无上述声明。导航模块 `miuix-nav` 的 39 个文件中，7 个在组件表、13 个在基础表，其余 19 个均属内部实现。`miuix-material` 的 22 个文件依次为 7、12、3 个。
 
-在上述 219 个文件中，**167 个文件共声明 530 项公开顶层接口，按文件和名称去重为 470 个**。计入默认公开的顶层声明、重载和需显式启用的接口。复核时在仓库根目录运行 `python tools/generate-coverage.py --upstream ../miuix --check`，将 `../miuix` 替换为指定版本的上游源码目录。"""
+在上述 219 个文件中，**167 个文件共声明 531 项公开顶层接口，按文件和名称去重为 471 个**。计入默认公开的顶层声明、重载和需显式启用的接口。复核时在仓库根目录运行 `python tools/generate-coverage.py --upstream ../miuix --check`，将 `../miuix` 替换为指定版本的上游源码目录。"""
 
 
 def main():

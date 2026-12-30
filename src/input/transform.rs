@@ -287,6 +287,32 @@ pub(crate) fn remembered_offset(ui: &Ui, id: Id) -> f32 {
     })
 }
 
+/// TextEdit publishes viewport points during layout. A recorded overlay can
+/// still move its rows before painting. Adjust only the layer that owns the
+/// editor: an inner popup already has its own viewport transform.
+pub(crate) fn replay_ime(
+    ctx: &egui::Context,
+    layer: egui::LayerId,
+    recorded: egui::emath::TSTransform,
+    painted: egui::emath::TSTransform,
+) {
+    if recorded != painted
+        && recorded.is_valid()
+        && painted.is_valid()
+        && ctx.output(|o| o.ime.is_some())
+        && let Some(id) = ctx.memory(|m| m.focused())
+        && ctx.read_response(id).is_some_and(|r| r.layer_id == layer)
+    {
+        let delta = painted * recorded.inverse();
+        ctx.output_mut(|o| {
+            if let Some(ime) = &mut o.ime {
+                ime.rect = delta * ime.rect;
+                ime.cursor_rect = delta * ime.cursor_rect;
+            }
+        });
+    }
+}
+
 fn editing_key(event: &Event) -> bool {
     matches!(
         event,
@@ -321,12 +347,13 @@ fn editor_event(event: &Event) -> bool {
 }
 
 // An AltGr character can arrive as a Ctrl+Alt physical fallback key followed
-// by Text. egui also treats these letters as Select All or Emacs deletions.
+// by Text. egui also treats these letters as Select All, undo/redo or Emacs
+// deletions. Its logical command matcher accepts extra Alt and Shift keys.
 fn altgr_edit_key(event: &Event) -> bool {
     matches!(
         event,
         Event::Key {
-            key: Key::A | Key::H | Key::K | Key::U | Key::W,
+            key: Key::A | Key::H | Key::K | Key::U | Key::W | Key::Y | Key::Z,
             modifiers,
             pressed: true,
             ..
@@ -379,6 +406,57 @@ fn candidate_key(event: &Event) -> bool {
     )
 }
 
+// egui's pointer_interaction checks the frame's final Shift state. The
+// native host can receive a Shift release between the press and the redraw.
+// Use the press snapshot only while resolving the editor's selection.
+struct PressShift(egui::Context, bool);
+
+impl Drop for PressShift {
+    fn drop(&mut self) {
+        self.0.input_mut(|i| i.modifiers.shift = self.1);
+    }
+}
+
+fn press_shift(ui: &Ui, id: Id) -> Option<PressShift> {
+    let shift = ui.input(|i| {
+        if !i.pointer.primary_pressed() {
+            return None;
+        }
+        i.events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                Event::PointerButton {
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => Some(modifiers.shift),
+                _ => None,
+            })
+            .filter(|shift| *shift != i.modifiers.shift)
+    })?;
+    // A sibling's layouter can read the current modifiers. Only the hovered
+    // editor will take egui's press-to-select branch.
+    if !ui
+        .ctx()
+        .interaction_snapshot(|hits| hits.hovered.contains(&id))
+    {
+        return None;
+    }
+    let previous = ui.input_mut(|i| std::mem::replace(&mut i.modifiers.shift, shift));
+    Some(PressShift(ui.ctx().clone(), previous))
+}
+
+pub(crate) fn show_editor(
+    ui: &mut Ui,
+    id: Id,
+    editor: TextEdit<'_>,
+) -> egui::text_edit::TextEditOutput {
+    let _shift = press_shift(ui, id);
+    editor.show(ui)
+}
+
 /// Temporarily filter this editor's events and return those to restore.
 pub(crate) fn filter(
     ui: &Ui,
@@ -396,7 +474,7 @@ pub(crate) fn filter(
         return None;
     }
     let mut state = TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
-    let mut focused = ui.memory(|m| m.has_focus(id));
+    let mut pointer_focus = false;
     // TextEdit updates focus and selection *before* dispatching keyboard
     // events. Use the same hit result and native cursor logic for this batch.
     if let Some(response) = ui.ctx().read_response(id)
@@ -406,6 +484,7 @@ pub(crate) fn filter(
         let origin = (response.rect - rules.margin).min + egui::vec2(x, 0.);
         let galley = layout(text);
         let hit = galley.cursor_from_pos(pos - origin);
+        let _shift = press_shift(ui, id);
         let interacted = state.cursor.pointer_interaction(
             ui,
             &response,
@@ -413,9 +492,11 @@ pub(crate) fn filter(
             &galley,
             ui.ctx().is_being_dragged(id),
         );
-        focused |= response.clicked() || interacted;
+        pointer_focus = response.clicked() || interacted;
     }
-    if !focused {
+    // read_response can surrender focus on a press in another editor.
+    // Leave this batch intact for that editor, even if it renders later.
+    if !pointer_focus && !ui.memory(|m| m.has_focus(id)) {
         return None;
     }
     // egui suppresses copying a password to the clipboard but still deletes
@@ -457,6 +538,7 @@ pub(crate) fn filter(
     let mut submit = false;
     let mut clears_text = false;
     let mut filtered = Vec::with_capacity(events.len());
+    let mut app_shortcuts = Vec::new();
     // The shadow selection over a phonetic mark is for rendering only.
     // Never let clipboard commands, arrows or deletes act on it.
     if !rules.pending {
@@ -642,11 +724,12 @@ pub(crate) fn filter(
         };
         let mut events = events.into_iter();
         while let Some(mut event) = events.next() {
-            // Leave ordinary shortcuts intact. Only skip the physical half
-            // of a text-producing pair, before simulating any deletion.
-            if altgr_edit_key(&event)
-                && matches!(events.as_slice().first(), Some(Event::Text(s)) if !s.is_empty())
-            {
+            // Neither an AltGr fallback nor an app's Ctrl+Alt shortcut may
+            // delete text. Restore only unpaired presses in their old slots.
+            if altgr_edit_key(&event) {
+                let printable =
+                    matches!(events.as_slice().first(), Some(Event::Text(s)) if !s.is_empty());
+                app_shortcuts.push(!printable);
                 continue;
             }
             if keep(&mut event, &mut filtered) {
@@ -668,7 +751,11 @@ pub(crate) fn filter(
         }
     }
     let mut original = ui.input_mut(|i| std::mem::replace(&mut i.events, filtered));
+    let mut app_shortcuts = app_shortcuts.into_iter();
     original.retain(|event| {
+        if altgr_edit_key(event) {
+            return app_shortcuts.next().unwrap_or(false);
+        }
         if editor_event(event) || (ime && candidate_key(event)) {
             return false;
         }
@@ -697,6 +784,9 @@ fn history_action(event: &Event) -> Option<bool> {
     else {
         return None;
     };
+    if modifiers.ctrl && modifiers.alt {
+        return None;
+    }
     match key {
         Key::Y if modifiers.matches_logically(Modifiers::COMMAND) => Some(true),
         Key::Z if modifiers.matches_logically(Modifiers::SHIFT | Modifiers::COMMAND) => Some(true),

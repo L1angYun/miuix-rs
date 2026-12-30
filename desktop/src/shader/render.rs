@@ -46,17 +46,26 @@ struct Images<V>(Vec<(Weak<ColorImage>, usize, V)>);
 impl<V: Clone> Images<V> {
     // A single image larger than the whole budget will never survive trim.
     // Reuse it across child bindings without displacing a resident entry.
-    fn for_draw<'a>(
-        &'a mut self,
-        transient: &'a mut Self,
-        image: &ColorImage,
+    fn for_draw(
+        &mut self,
+        transient: &mut Self,
+        image: &Arc<ColorImage>,
         budget: usize,
-    ) -> &'a mut Self {
+        resident_upload: &mut bool,
+        upload: impl FnOnce() -> Result<V, ShaderError>,
+    ) -> Result<V, ShaderError> {
         if image.as_raw().len() > budget {
-            transient
-        } else {
-            self
+            return transient.get_or_upload(image, upload);
         }
+        self.get_or_upload(image, || {
+            let view = upload()?;
+            *resident_upload = true;
+            Ok(view)
+        })
+    }
+
+    fn remove_expired(&mut self) {
+        self.0.retain(|(source, _, _)| source.strong_count() != 0);
     }
 
     fn get_or_upload(
@@ -69,12 +78,14 @@ impl<V: Clone> Images<V> {
             .iter()
             .position(|(source, _, _)| std::ptr::eq(source.as_ptr(), Arc::as_ptr(image)))
         {
-            self.0[..=i].rotate_right(1);
+            if i != 0 {
+                self.0[..=i].rotate_right(1);
+            }
             return Ok(self.0[0].2.clone());
         }
         let view = upload()?;
         if self.0.len() == IMAGE_LIMIT {
-            self.0.retain(|(source, _, _)| source.strong_count() != 0);
+            self.remove_expired();
             self.0.truncate(IMAGE_LIMIT - 1);
         }
         self.0.insert(
@@ -111,7 +122,7 @@ impl egui::cache::CacheTrait for ImageSweep {
             return;
         };
         if let Some(cache) = cache.as_mut() {
-            cache.images.trim(IMAGE_BYTES);
+            cache.images.remove_expired();
             if !cache.images.0.is_empty() {
                 return;
             }
@@ -206,12 +217,16 @@ impl Target {
             generation: &generation,
             cache,
             transient: Images(Vec::new()),
+            resident_upload: false,
             children: Vec::new(),
         };
         let draw = frame.build(brush, self.format, uv, painter.opacity());
         let children = frame.children;
-        // Also trim partial uploads when another binding or compilation fails.
-        frame.cache.images.trim(IMAGE_BYTES);
+        // Only new resident uploads can increase the byte total. Include
+        // partial uploads if another binding or compilation failed later.
+        if frame.resident_upload {
+            frame.cache.images.trim(IMAGE_BYTES);
+        }
         let watch = !frame.cache.images.0.is_empty();
         drop(guard);
         if watch {
@@ -286,6 +301,7 @@ struct Frame<'a> {
     generation: &'a Arc<RenderDevice>,
     cache: &'a mut Cache,
     transient: Images<TextureView>,
+    resident_upload: bool,
     children: Vec<Child>,
 }
 
@@ -299,13 +315,13 @@ struct Child {
 impl Frame<'_> {
     fn input(&mut self, input: &Input) -> Result<TextureView, ShaderError> {
         match input {
-            Input::Image(image) => self
-                .cache
-                .images
-                .for_draw(&mut self.transient, image, IMAGE_BYTES)
-                .get_or_upload(image, || {
-                    self.host.texture(image.size.map(|n| n as u32), Some(image))
-                }),
+            Input::Image(image) => self.cache.images.for_draw(
+                &mut self.transient,
+                image,
+                IMAGE_BYTES,
+                &mut self.resident_upload,
+                || self.host.texture(image.size.map(|n| n as u32), Some(image)),
+            ),
             Input::Brush(brush, size) => {
                 // A shared child at the same resolution only needs one pass.
                 if let Some(child) = self
@@ -513,14 +529,44 @@ mod tests {
         let poster = image(IMAGE_LIMIT + 1);
         for id in [IMAGE_LIMIT, IMAGE_LIMIT + 1] {
             let mut transient = Images(Vec::new());
-            let uploads = cache.for_draw(&mut transient, &poster, budget);
-            assert_eq!(uploads.get_or_upload(&poster, || Ok(id)), Ok(id));
-            assert_eq!(uploads.get_or_upload(&poster, || unreachable!()), Ok(id));
-            cache.trim(budget);
+            let mut changed = false;
+            let mut bind = |image: &Arc<ColorImage>, result| {
+                cache.for_draw(&mut transient, image, budget, &mut changed, || result)
+            };
+            assert_eq!(bind(&poster, Ok(id)), Ok(id));
+            assert_eq!(bind(&poster, Err(ShaderError::Unavailable)), Ok(id));
+            assert_eq!(bind(&icons[0], Err(ShaderError::Unavailable)), Ok(0));
             assert_eq!(cache.0.len(), IMAGE_LIMIT);
-            let resident = cache.for_draw(&mut transient, &icons[0], budget);
-            assert_eq!(resident.get_or_upload(&icons[0], || unreachable!()), Ok(0));
+            assert!(!changed);
         }
+    }
+
+    #[test]
+    fn only_new_resident_uploads_require_a_budget_scan() {
+        let mut cache = Images(Vec::new());
+        let mut transient = Images(Vec::new());
+        let mut changed = false;
+        let a = image(1);
+        let b = image(1);
+        cache.get_or_upload(&a, || Ok(1)).unwrap();
+        let mut bind = |image: &Arc<ColorImage>, changed: &mut bool, result| {
+            cache.for_draw(&mut transient, image, 4, changed, || result)
+        };
+        let failed = Err(ShaderError::Unavailable);
+        assert!(bind(&b, &mut changed, failed.clone()).is_err());
+        for _ in 0..32 {
+            assert_eq!(bind(&a, &mut changed, failed.clone()), Ok(1));
+        }
+        assert!(!changed);
+        assert_eq!(bind(&b, &mut changed, Ok(2)), Ok(2));
+        assert_eq!(bind(&b, &mut changed, failed), Ok(2));
+        assert!(changed);
+        cache.trim(4);
+        assert_eq!(cache.0.len(), 1);
+        assert_eq!(cache.0[0].2, 2);
+        drop(b);
+        cache.remove_expired();
+        assert!(cache.0.is_empty());
     }
 
     #[test]

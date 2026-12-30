@@ -232,6 +232,60 @@ fn first_upward_scroll_during_entry_belongs_to_the_body() {
 }
 
 #[test]
+fn reversing_a_close_cannot_resume_the_previous_list_drag() {
+    for back in [false, true] {
+        let mut s = Scene::new(1200.);
+        let start = pos2(160., 350.);
+        s.frame(vec![Event::PointerMoved(start), button(start, true)]);
+        s.frame(vec![Event::PointerMoved(start - vec2(0., 40.))]);
+        s.frame(vec![Event::PointerMoved(start - vec2(0., 60.))]);
+        let list = s.state().scroll_drag().unwrap();
+        assert_eq!(s.ctx.dragged_id(), Some(list));
+        assert!(s.state().drag.is_none());
+        let offset = s.state().scroll_y;
+        assert!(offset > 0.);
+
+        s.ctx.style_mut(|style| style.animation_time = 0.2);
+        let closing = if back {
+            s.frame(vec![Event::Key {
+                key: egui::Key::BrowserBack,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }])
+        } else {
+            s.open = false;
+            s.frame(vec![])
+        };
+        assert_eq!(closing.dismiss_requested, back);
+        assert!(!s.open && !closing.finished);
+        assert_eq!(s.ctx.dragged_id(), None);
+
+        s.open = true;
+        let end = start - vec2(0., 120.);
+        let reopened = s.frame(vec![Event::PointerMoved(end)]);
+        assert!(!reopened.dismiss_requested && !reopened.finished);
+        s.frame(vec![button(end, false)]);
+        s.frame(vec![]);
+        assert_eq!(s.state().scroll_y, offset);
+        assert!(s.open);
+    }
+}
+
+#[test]
+fn an_external_close_leaves_another_drag_owner_alone() {
+    let mut s = Scene::new(1200.);
+    let start = pos2(160., 350.);
+    s.frame(vec![Event::PointerMoved(start), button(start, true)]);
+    let other = Id::new("other pane");
+    s.ctx.set_dragged_id(other);
+    s.open = false;
+    assert!(s.frame(vec![]).finished);
+    assert_eq!(s.ctx.dragged_id(), Some(other));
+}
+
+#[test]
 fn a_new_vertical_drag_can_catch_a_released_sheet_before_it_clears_the_screen() {
     for body in [false, true] {
         let mut s = Scene::new(1200.);

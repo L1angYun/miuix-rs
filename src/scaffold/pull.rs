@@ -10,6 +10,15 @@ use crate::haptic::{HapticFeedbackType, perform_haptic_feedback};
 use crate::nav::GestureVelocity;
 use egui::{Event, Id, Pos2};
 
+// The child may keep more precision than the combined scroll offset. A
+// host scroll, a range clamp or a scale change invalidates this sample.
+#[derive(Clone, Copy, Debug)]
+struct BodySample {
+    pixels: f32,
+    offset: f32,
+    density: f32,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Gesture {
     last: Pos2,
@@ -19,6 +28,7 @@ pub(super) struct Gesture {
     touch_slop: f32,
     finger: bool,
     header: f32,
+    body: Option<BodySample>,
     refresh: bool,
     // Keep finger distances while held. The inverse loses precision near
     // full stretch, so use it only when catching a running spring.
@@ -32,17 +42,19 @@ fn touch(offset: f32, range: f32) -> f32 {
 }
 
 impl Gesture {
-    fn drag_delta(&mut self, pointer: Pos2, axis: usize, free_pan: bool) -> f32 {
-        let movement = pointer - self.last;
+    fn drag_delta(&mut self, pointer: Pos2, axis: usize, free_pan: bool, scale: f32) -> f32 {
+        // For a nested title subtract physical endpoints, not scaled deltas.
+        let movement = pointer * scale - self.last * scale;
+        let slop = self.touch_slop * scale;
         let mut delta = movement[axis];
         if self.claimed.is_none() && free_pan {
             // A canvas has one touch threshold along the drag vector, not
             // a second dead zone when the finger changes direction.
             let distance = movement.length();
-            if distance <= self.touch_slop {
+            if distance <= slop {
                 return 0.;
             }
-            delta -= self.touch_slop * (delta / distance);
+            delta -= slop * (delta / distance);
             self.touch_slop = 0.;
             // Leave a returning spring alone until this axis actually moves.
             if delta == 0. {
@@ -55,18 +67,50 @@ impl Gesture {
             let cross = movement[1 - axis].abs();
             // egui still accepts a click at exactly max_click_dist. Do not
             // start a fling when there is no post-slop movement to consume.
-            if delta.abs() == cross || delta.abs().max(cross) <= self.touch_slop {
+            if delta.abs() == cross || delta.abs().max(cross) <= slop {
                 return 0.;
             }
             self.claimed = Some(delta.abs() > cross);
             // Compose TouchSlopDetector starts with the post-slop distance.
-            delta -= self.touch_slop.copysign(delta);
+            delta -= slop.copysign(delta);
         }
         if self.claimed != Some(true) {
             return 0.;
         }
         self.last = pointer;
         delta
+    }
+
+    // LazyListState consumes through the first row, then TopAppBar reports
+    // the difference of two Float heights. The outer modifier sees even a
+    // negative rounding remainder, which can reverse the first spring step.
+    fn return_to_title(&mut self, dy_px: f32, offset: &mut f32, density: f32, range: f32) {
+        let title = self.header * density;
+        let body = self
+            .body
+            .take()
+            .filter(|s| s.offset == *offset && s.density == density)
+            .map_or(*offset * density - title, |s| s.pixels);
+        let next = body - dy_px;
+        if next > 0.5 {
+            *offset -= dy_px / density;
+            self.body = Some(BodySample {
+                pixels: next,
+                offset: *offset,
+                density,
+            });
+            return;
+        }
+        if body > 0. && next.abs() <= 0.5 {
+            // The list keeps subpixel travel when its first row reaches 0.
+            *offset = self.header;
+            return;
+        }
+        let available = -next;
+        let height = (title - available).max(0.);
+        let residual = available - (title - height);
+        *offset = height / density;
+        self.edge = (residual / density).clamp(-range, range);
     }
 
     // Return the list's movement and the part still available at an edge.
@@ -164,6 +208,15 @@ impl Edge {
                 *self = Self::default();
             }
         }
+    }
+
+    fn during_touch_fling(&mut self, dt: f32, density: f32, returning_to_title: bool) {
+        // A subpixel drag remainder is dormant until post-fling.
+        // Stepping it now would erase its sign before contact.
+        if returning_to_title && self.velocity == 0. && self.offset.abs() * density <= 1. {
+            return;
+        }
+        self.advance(dt, density);
     }
 }
 
@@ -340,6 +393,15 @@ impl PullToRefreshState {
                     touch_slop,
                     finger,
                     header: input.header,
+                    body: self.spline.take().and_then(|fling| {
+                        let pixels =
+                            fling.interrupted_body_px(self.offset, input.header, density)?;
+                        Some(BodySample {
+                            pixels,
+                            offset: self.offset,
+                            density,
+                        })
+                    }),
                     refresh: trigger.is_some(),
                     pull: touch(self.drag_offset, range),
                     edge: touch(self.edge.offset, range),
@@ -351,7 +413,12 @@ impl PullToRefreshState {
                 // at primary UP even when a hover move shares its input batch.
                 let deciding = gesture.claimed.is_none();
                 let finger = gesture.finger;
+                if gesture.header != input.header {
+                    gesture.body = None;
+                }
                 gesture.header = input.header;
+                let nested_title = finger && gesture.header > 0. && !gesture.refresh;
+                let scale = if nested_title { density } else { 1. };
                 let old_header = self.offset.min(gesture.header);
                 let first = if finger && drag.drag_started() {
                     ui.input(|i| i.pointer.press_start_time())
@@ -388,13 +455,31 @@ impl PullToRefreshState {
                         };
                         if pos.is_finite() {
                             let pos = local(pos);
-                            let delta = gesture.drag_delta(pos, axis, input.free_pan);
+                            let packet = gesture.drag_delta(pos, axis, input.free_pan, scale);
+                            let delta = packet / scale;
                             if delta != 0. {
-                                if input.overscroll_disabled {
-                                    // A reversal in this same batch immediately moves the list.
-                                    gesture.scroll(delta, &mut self.offset, max);
+                                let returning = nested_title
+                                    && delta > 0.
+                                    && self.offset >= gesture.header
+                                    && gesture.edge == 0.;
+                                if returning {
+                                    gesture.return_to_title(
+                                        packet,
+                                        &mut self.offset,
+                                        density,
+                                        range,
+                                    );
+                                    if input.overscroll_disabled {
+                                        gesture.edge = 0.;
+                                    }
                                 } else {
-                                    gesture.shift(delta, &mut self.offset, max, range, density);
+                                    gesture.body = None;
+                                    if input.overscroll_disabled {
+                                        // A reversal in this same batch immediately moves the list.
+                                        gesture.scroll(delta, &mut self.offset, max);
+                                    } else {
+                                        gesture.shift(delta, &mut self.offset, max, range, density);
+                                    }
                                 }
                             }
                             if !HORIZONTAL {
@@ -493,7 +578,7 @@ impl PullToRefreshState {
                         }
                         self.spline = None;
                         if finger {
-                            self.launch_touch(now, input.header, previous_padding);
+                            self.launch_touch(now, input.header, previous_padding, density);
                         }
                         // The optional vertical list haptic is separate
                         // from the theme's two-axis overscroll effect.
@@ -524,7 +609,11 @@ impl PullToRefreshState {
             } else if animate && !cancelled {
                 let moving = self.velocity != 0.;
                 let remaining = if moving && self.spline.is_some() {
-                    self.edge.advance(dt, density);
+                    self.edge.during_touch_fling(
+                        dt,
+                        density,
+                        input.header > 0. && self.velocity > 0.,
+                    );
                     self.coast_touch(now, max, density, input.header)
                 } else {
                     self.coast(dt, max, density)
@@ -561,6 +650,97 @@ impl PullToRefreshState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_held_finger_uses_the_current_scroll_target_and_scale() {
+        let mut gesture = Gesture {
+            last: Pos2::ZERO,
+            claimed: Some(true),
+            touch_slop: 0.,
+            finger: true,
+            header: 74.,
+            body: None,
+            refresh: false,
+            pull: 0.,
+            edge: 0.,
+        };
+        let mut offset = 94.;
+        gesture.return_to_title(15., &mut offset, 1., 600.);
+        assert_eq!(offset, 79.);
+        // Five body pixels remain. A host jump or zoom between events
+        // must replace that distance before applying the next six pixels.
+        for (mut target, density, expected) in [
+            (79., 1., 73.),
+            (374., 1., 368.),
+            (79., 2., 76.),
+            (75., 1., 69.),
+        ] {
+            let mut held = gesture;
+            held.return_to_title(6., &mut target, density, 600.);
+            assert_eq!(target, expected);
+            assert_eq!(held.edge, 0.);
+        }
+    }
+
+    #[test]
+    fn signed_title_remainder_survives_until_the_first_post_fling_step() {
+        // Instrumented Home trace. The first decay has left 35 pixels of
+        // body scroll with +0.18410873 pending, independent of title height.
+        let density = 1.75;
+        let header = 74. / density;
+        let body = 35. - 0.184_108_73;
+        let range = 1563. / density;
+        for (shift, height, residual) in [
+            (8., 64.815_89, -2_f32.powi(-18)),
+            (9., 63.815_89, 0.),
+            (11., 62., 0.),
+        ] {
+            let mut offset = (74. + body) / density;
+            let mut gesture = Gesture {
+                last: egui::pos2(0., (703.35 - shift) / density),
+                claimed: None,
+                touch_slop: 0.,
+                finger: true,
+                header,
+                body: Some(BodySample {
+                    pixels: body,
+                    offset,
+                    density,
+                }),
+                refresh: false,
+                pull: 0.,
+                edge: 0.,
+            };
+            for y in [715.35, 727.35, 739.35] {
+                let dy = gesture.drag_delta(egui::pos2(0., y / density), 1, false, density);
+                gesture.return_to_title(dy, &mut offset, density, range);
+            }
+            assert_eq!(offset, height / density);
+            assert_eq!(gesture.edge, residual / density);
+
+            let mut state = PullToRefreshState {
+                offset,
+                ..Default::default()
+            };
+            state.edge.offset = gesture.edge.signum() * damping(gesture.edge.abs(), range);
+            state.release(771.32 / density, density, false);
+            state.launch_touch(0., header, 0., density);
+            for frame in 1..=20 {
+                state.edge.during_touch_fling(0.016, density, true);
+                if state
+                    .coast_touch(f64::from(frame) / 60., 600., density, header)
+                    .is_some()
+                {
+                    break;
+                }
+            }
+            assert!(state.edge.velocity > 0.);
+            state.edge.advance(0.016, density);
+            state.edge.advance(0.016, density);
+            assert_eq!(state.edge.offset > 0., residual == 0.);
+            assert_eq!(state.edge.active(), residual == 0.);
+        }
+    }
 
     #[test]
     fn a_touch_impact_waits_for_the_first_spring_frame() {
@@ -688,6 +868,7 @@ mod tests {
             touch_slop: 0.,
             finger: false,
             header: 0.,
+            body: None,
             refresh: true,
             edge: touch(-damping(60., 600.), 600.),
             pull: 0.,
@@ -717,6 +898,7 @@ mod tests {
                 touch_slop: 0.,
                 finger: false,
                 header: 0.,
+                body: None,
                 refresh: false,
                 edge: -0.75,
                 pull: 0.,

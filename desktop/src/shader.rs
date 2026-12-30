@@ -121,8 +121,21 @@ impl RuntimeShader {
         self.write(name, ScalarKind::Sint, values.as_ref(), i32::to_le_bytes)
     }
 
-    /// Sets a premultiplied sRGB vec4f.
+    /// Sets a premultiplied sRGB vec4f. Use [Self::set_float] for arrays.
     pub fn set_color(&mut self, name: &str, color: Color32) -> Result<(), ShaderError> {
+        // A one-element array of vec4f has the same component count and
+        // scalar type as a single color. Only arrays carry a stride.
+        if self
+            .0
+            .program
+            .fields
+            .iter()
+            .any(|f| f.stride != 0 && f.name == name)
+        {
+            return Err(ShaderError::Uniform(format!(
+                "{name} is an array, set_color requires a vec4f"
+            )));
+        }
         self.set_float(name, color.to_array().map(|v| f32::from(v) / 255.))
     }
 

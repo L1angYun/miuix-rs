@@ -141,7 +141,7 @@ fn fractional_density_centers_labels_in_pixel_slots_from_the_logical_start() {
                     let row =
                         Rect::from_min_size(pos2(edge, 0.), vec2(egui::lerp(slot..=item, t), ROW));
                     let (at, _, _) = row_content(
-                        row,
+                        (row, row.width()),
                         lead,
                         t,
                         vec2(label, 18.),
@@ -171,8 +171,9 @@ fn label_offsets_round_in_the_inner_row_before_rtl_mirroring() {
     let row = Rect::from_min_size(pos2(30., 50.), vec2(180., ROW));
     let text = vec2(32., 18.);
     for rtl in [false, true] {
+        let slot = (row, row.width());
         let measure = |scale, primary, lead, t, badge| {
-            let (at, _, _) = row_content(row, lead, t, text, badge, rtl, (scale, true, primary));
+            let (at, _, _) = row_content(slot, lead, t, text, badge, rtl, (scale, true, primary));
             (if rtl {
                 row.right() - at.x - text.x
             } else {
@@ -197,15 +198,70 @@ fn label_offsets_round_in_the_inner_row_before_rtl_mirroring() {
 }
 
 #[test]
+fn badge_anchor_follows_the_label_wrapper_when_text_can_measure_wider() {
+    let mut capsule = resize::Capsule::default();
+    capsule.update((0., 98.), &[0., 98.], &[32.], (1., true), 0., false);
+    capsule.update((0., 130.), &[0., 130.], &[64.], (1., true), 1., true);
+    // New text can measure all 64 pixels immediately. The width reported
+    // to the enclosing row still animates from 32 to 64.
+    assert_eq!(capsule.label(0, 226., 0., 1.), (33., 166., 32.));
+    assert_eq!(capsule.label(0, 226., 0., 1.5), (33., 166., 64.));
+    let scale = 1.375;
+    capsule.update((0., 130.), &[0., 130.], &[64.], (scale, true), 2., false);
+    let (_, measure, available) = capsule.label(0, 226., 1., 2.);
+    assert_eq!((measure * scale).round(), 228.);
+    assert_eq!((available * scale).round(), 227.);
+}
+
+#[test]
+fn measured_label_and_badge_round_inside_the_moving_content_row() {
+    for rtl in [false, true] {
+        // A 32 px caption gets a 98 px slot including the badge reservation.
+        // Halfway, the inner offset rounds from -7.5 to -7 and the badge's
+        // local x from 41.5 to 42. Rounding their sum loses one pixel.
+        for (t, caption, count) in [(0., 23., 59.), (0.5, 36., 47.), (1., 48., 28.)] {
+            let row = Rect::from_min_size(pos2(30., 50.), vec2(egui::lerp(98.0..=226., t), ROW));
+            let text = vec2(32., 18.);
+            let (at, _, badge) = row_content(
+                (row, row.width()),
+                33.,
+                t,
+                text,
+                (Vec2::splat(16.), 1.),
+                rtl,
+                (1., true, true),
+            );
+            let start = |r: Rect| {
+                if rtl {
+                    row.right() - r.right()
+                } else {
+                    r.left() - row.left()
+                }
+            };
+            assert_eq!(start(Rect::from_min_size(at, text)), caption);
+            assert_eq!(start(badge), count);
+        }
+    }
+}
+
+#[test]
 fn rounded_dots_and_counts_use_their_own_icon_overlaps_in_both_directions() {
-    for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.] {
+    for scale in [1.0_f32, 1.25, 1.375, 1.5, 1.625, 1.75, 2.] {
         let px = |dp: f32| (dp * scale).round();
         let row = Rect::from_min_size(pos2(0., 76.), vec2(220., px(ROW) / scale));
         for rtl in [false, true] {
-            for (size, horizontal, vertical) in [(6., 6., 6.), (16., 12., 14.)] {
-                let badge = Vec2::splat(px(size) / scale);
+            let dot = px(6.);
+            for (size_px, horizontal, vertical) in [
+                (Vec2::splat(dot), 6., 6.),
+                (Vec2::splat(px(16.)), 12., 14.),
+                // A custom badge can be as narrow as the dot. One physical
+                // pixel of extra height already selects the content offsets.
+                (vec2(dot, dot + 1.), 12., 14.),
+                (vec2(px(4.), px(18.)), 12., 14.),
+            ] {
+                let badge = size_px / scale;
                 let (_, _, bounds) = row_content(
-                    row,
+                    (row, row.width()),
                     12.,
                     1.,
                     vec2(44., 20.),
@@ -220,8 +276,54 @@ fn rounded_dots_and_counts_use_their_own_icon_overlaps_in_both_directions() {
                 };
                 let end = px(CONTENT_PADDING) + px(28.);
                 assert_eq!(px(start), end - px(horizontal));
-                let top = (px(ROW) - px(28.)) * 0.5 - px(size) + px(vertical);
+                let top = (px(ROW) - px(28.)) * 0.5 - size_px.y + px(vertical);
                 assert_eq!(px(bounds.top() - row.top()), top.round());
+            }
+        }
+    }
+}
+
+#[test]
+fn tall_custom_badge_clamps_to_the_animated_slot_in_both_directions() {
+    let row = Rect::from_min_size(pos2(30., 50.), vec2(32., ROW));
+    for rtl in [false, true] {
+        // An animated slot is clipped at 33 px but limits the badge using
+        // the unrounded 32.75 px. Rounding early moves it one pixel out.
+        let clip = Rect::from_min_size(row.min, vec2(33., ROW));
+        let (_, _, clamped) = row_content(
+            (clip, 32.75),
+            4.5,
+            0.,
+            vec2(24., 18.),
+            (vec2(5., 24.), 1.),
+            rtl,
+            (1., true, true),
+        );
+        let start = if rtl {
+            clip.right() - clamped.right()
+        } else {
+            clamped.left() - clip.left()
+        };
+        assert_eq!(start, 24.);
+        for t in [0., 0.5, 1.] {
+            let (_, _, badge) = row_content(
+                (row, row.width()),
+                4.,
+                t,
+                vec2(24., 18.),
+                (vec2(5., 24.), 1.),
+                rtl,
+                (1., true, true),
+            );
+            let gap = if rtl {
+                badge.left() - row.left()
+            } else {
+                row.right() - badge.right()
+            };
+            assert_eq!(gap, BADGE_SPACING);
+            assert_eq!(badge.size(), vec2(5., 24.));
+            if t == 1. {
+                assert_eq!(badge.top(), row.top());
             }
         }
     }

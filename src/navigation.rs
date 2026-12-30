@@ -309,7 +309,7 @@ impl<'a, const V: bool, const F: bool> Navigation<'a, V, F> {
         if self.divider { DIVIDER } else { 0. }
     }
 
-    fn paint_icon(&self, ui: &mut Ui, tab: &Tab, bounds: Rect, tint: Color32) {
+    fn paint_icon(&self, ui: &mut Ui, tab: &Tab, bounds: Rect, tint: Color32, badge_bounds: Rect) {
         let side = bounds.width().min(bounds.height());
         if side > 0. {
             let ink = Rect::from_center_size(bounds.center(), Vec2::splat(side));
@@ -355,7 +355,7 @@ impl<'a, const V: bool, const F: bool> Navigation<'a, V, F> {
                 self.font_scale,
                 1.,
                 self.bar.squircle,
-                Some(tab.hit.rect),
+                Some(badge_bounds),
             );
         }
     }
