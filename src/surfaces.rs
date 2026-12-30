@@ -46,7 +46,14 @@ fn line(ui: &Ui, rect: Rect, text: &str, font: FontId, color: Color32, anchor: A
 
 // The Compose Box centers the measured IntSize of the text. Round each
 // axis independently before applying the font baseline.
-fn measured_label(ui: &Ui, rect: Rect, label: &str, style: TextStyle, color: Color32) -> bool {
+fn measured_label(
+    ui: &Ui,
+    rect: Rect,
+    label: &str,
+    style: TextStyle,
+    color: Color32,
+    advance: Option<f32>,
+) -> bool {
     let mut job = style.layout_job(ui, label, color, rect.width().max(0.));
     job.wrap = TextWrapping::truncate_at_width(rect.width().max(0.));
     let g = ui.painter().layout_job(job);
@@ -55,7 +62,8 @@ fn measured_label(ui: &Ui, rect: Rect, label: &str, style: TextStyle, color: Col
     let width = if g.elided {
         None
     } else {
-        style.single_line_width(ui, label)
+        // Buttons may have already measured this run to decide wrapping.
+        advance.or_else(|| style.single_line_width(ui, label))
     }
     .unwrap_or_else(|| (g.size().x * d - 0.001).ceil() / d);
     let center = |outer: f32, inner: f32| {
@@ -159,7 +167,14 @@ impl Widget for SmallTitle<'_> {
             let available = ui.available_width();
             let max_width = (available - 2. * inset).max(1.);
             let g = style.layout_galley(ui, self.0, p.on_background_variant, max_width);
-            let height = g.size().y.max(style.line_height_for(ui)) + 2. * top;
+            // Every section of this single-style title has the resolved line height.
+            let line = g
+                .job
+                .sections
+                .first()
+                .and_then(|s| s.format.line_height)
+                .unwrap_or_else(|| style.line_height_for(ui));
+            let height = g.size().y.max(line) + 2. * top;
             let (rect, response) = ui.allocate_exact_size(vec2(available, height), Sense::hover());
             if ui.is_rect_visible(rect) {
                 let left = if ui.layout().prefer_right_to_left() {

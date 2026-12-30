@@ -385,6 +385,9 @@ impl Bounds {
     }
 }
 impl<'a> Dialog<'a> {
+    /// The default identity includes the title. When the title can change
+    /// while opening or visible, set a stable [Self::id] from the first frame
+    /// so changing the text preserves the animation and the body's state.
     pub fn new(title: &'a str) -> Self {
         Self {
             title,

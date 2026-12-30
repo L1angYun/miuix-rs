@@ -165,6 +165,12 @@ fn shaped(ui: &Ui, font: &egui::FontId, text: &str) -> Option<Run> {
     cached(ui.ctx(), &face, text)
 }
 
+// The final cursor stop needs the exact pen, not the ceiled intrinsic width.
+pub(crate) fn editor_advance(ui: &Ui, font: &egui::FontId, text: &str) -> Option<f32> {
+    let run = shaped(ui, font, text)?;
+    (run.positions.last()?.step != 0).then(|| run.advance_pixels(font.size))
+}
+
 pub(super) fn cached(ctx: &egui::Context, face: &Arc<FontData>, text: &str) -> Option<Run> {
     crate::presented::get::<Layout, Shaper, _>(ctx, Key { font: face, text }).run
 }

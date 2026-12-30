@@ -424,7 +424,7 @@ impl View {
         }
         let mut gpu = pollster::block_on(Gpu::new(Some(window.clone())))?;
         gpu.attach_dialog(dialog.window.clone())?;
-        gpu.generation.install(&ctx);
+        gpu.install(&ctx);
         let mut ui = ui;
         let input = match &mut ui {
             #[cfg(feature = "demo")]
@@ -581,6 +581,13 @@ impl View {
                 if dispatch::update_viewport(dialog, event, &mut self.size, &mut self.scale) {
                     self.repaint.invalidate_layout();
                 }
+                #[cfg(target_os = "linux")]
+                if matches!(event, WindowEvent::Resized(_))
+                    && let Ok(observed) = self.window.scale_factor()
+                    && dispatch::sync_gtk_scale(&mut self.input, &mut self.scale, observed)
+                {
+                    self.repaint.invalidate_layout();
+                }
                 self.visibility.checked = false;
             }
             WindowEvent::ThemeChanged(_) if !dialog => {}
@@ -618,7 +625,9 @@ impl View {
                 .demo
                 .as_ref()
                 .map_or(1., crate::demo::Demo::density_scale),
-            Content::Native(_) => 1.,
+            // The SDK callback owns egui's zoom. Use its committed value for
+            // the client rect and pointer batch, just as egui does for paint.
+            Content::Native(_) => self.ctx.zoom_factor(),
         };
         let mut raw = self.input.take_zoomed(
             &self.ctx,

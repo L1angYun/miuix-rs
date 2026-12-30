@@ -715,6 +715,44 @@ fn default_body_releases_its_scroll_state_after_both_immediate_and_animated_exit
 }
 
 #[test]
+fn hiding_on_a_keyed_page_releases_only_the_default_scroll() {
+    use egui::scroll_area::State as ScrollState;
+
+    for unmount in [false, true] {
+        let mut scene = Scene::new(1200.);
+        let default = scene.state().scroll_area.unwrap();
+        let mut saved = ScrollState::load(&scene.ctx, default).unwrap();
+        saved.offset.y = 120.;
+        saved.store(&scene.ctx, default);
+        scene.frame(vec![]);
+        assert_eq!(scene.state().scroll_y, 120.);
+
+        let _ = scene.ctx.run(RawInput::default(), |ctx| {
+            BottomSheet::new("probe")
+                .body_scroll_id("details")
+                .show(ctx, &mut scene.open, |ui| ui.add_space(1200.));
+        });
+        let keyed = scene.state().scroll_area.unwrap();
+        assert_ne!(keyed, default);
+        let mut saved = ScrollState::load(&scene.ctx, keyed).unwrap();
+        saved.offset.y = 70.;
+        saved.store(&scene.ctx, keyed);
+        if unmount {
+            let _ = scene.ctx.run(RawInput::default(), |_| {});
+        } else {
+            // Closing without a page key must not erase the last keyed page.
+            scene.open = false;
+            assert!(scene.frame(vec![]).finished);
+        }
+        assert!(ScrollState::load(&scene.ctx, default).is_none());
+        assert_eq!(ScrollState::load(&scene.ctx, keyed).unwrap().offset.y, 70.);
+        scene.open = true;
+        scene.frame(vec![]);
+        assert_eq!(scene.state().scroll_y, 0.);
+    }
+}
+
+#[test]
 fn nested_pre_scroll_can_restore_a_locked_sheet_but_cannot_pull_it_down() {
     let mut s = Scene::new(1200.);
     s.allow = false;

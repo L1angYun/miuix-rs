@@ -15,13 +15,14 @@
 mod grid;
 mod sliders;
 
-pub use sliders::{ColorSlider, ColorSpace, HsvChannel, OkLabChannel, OkLchChannel};
+pub use sliders::{Checkerboard, ColorSlider, ColorSpace, HsvChannel, OkLabChannel, OkLchChannel};
 
 use crate::{color_space::Hsv, controls::SliderHapticEffect, motion::spring, theme::Palette};
 use egui::{
     Color32, CursorIcon, EventFilter, Key, Mesh, PointerButton, Pos2, Rect, Response, Sense,
     Stroke, StrokeKind, Ui, Vec2, Widget, WidgetInfo, WidgetType, pos2, vec2,
 };
+use std::sync::{Arc, Weak};
 
 /// Circular presets with [`Self::new`], or a continuous grid of tints and
 /// shades with [`Self::grid`]. Swatch selection preserves opacity.
@@ -373,12 +374,50 @@ fn edit(ui: &Ui, part: &Response, hsv: &mut Hsv, hue: bool) {
     }
 }
 
+#[derive(Default)]
+struct SvFields {
+    // Keep a short history for interleaved pickers scrolling together.
+    // Weak references let the frame cache release hidden fields immediately.
+    recent: [(Vec2, f32, Weak<Mesh>); 4],
+}
+
+impl SvFields {
+    fn source(&self, size: Vec2, hue: f32) -> Option<Arc<Mesh>> {
+        self.recent
+            .iter()
+            .filter(|(old_size, old_hue, _)| *old_size == size && *old_hue == hue)
+            .find_map(|(_, _, mesh)| mesh.upgrade())
+    }
+}
+
+impl egui::cache::ComputerMut<[u32; 5], Arc<Mesh>> for SvFields {
+    fn compute(&mut self, key: [u32; 5]) -> Arc<Mesh> {
+        let [left, top, right, bottom, hue] = key.map(f32::from_bits);
+        let rect = Rect::from_min_max(pos2(left, top), pos2(right, bottom));
+        let source = self.source(rect.size(), hue);
+        let mesh = Arc::new(field_mesh(rect, hue, source.as_deref()));
+        self.recent.rotate_right(1);
+        self.recent[0] = (rect.size(), hue, Arc::downgrade(&mesh));
+        mesh
+    }
+}
+
+fn field(ui: &Ui, rect: Rect, hue: f32) {
+    // Dragging the SV ring leaves the field unchanged. Vertices are in
+    // absolute points, so scrolling must invalidate even a same-size field.
+    let key = [rect.left(), rect.top(), rect.right(), rect.bottom(), hue].map(f32::to_bits);
+    let mesh = crate::presented::get::<Arc<Mesh>, SvFields, _>(ui.ctx(), key);
+    ui.painter().add(egui::Shape::Mesh(mesh));
+}
+
 // A single pair of triangles would interpolate the two diagonals differently.
 // Sample the bilinear SV field in small quads and round the four corners.
-fn field(ui: &Ui, rect: Rect, hue: f32) {
+fn field_mesh(rect: Rect, hue: f32, source: Option<&Mesh>) -> Mesh {
     let mut mesh = Mesh::default();
     const COLS: u32 = 16;
     const ROWS: u32 = 24;
+    mesh.reserve_vertices(((COLS + 1) * (ROWS + 1)) as usize);
+    mesh.reserve_triangles((2 * COLS * ROWS) as usize);
     let radius = 14.0_f32;
     for row in 0..=ROWS {
         let t = row as f32 / ROWS as f32;
@@ -387,9 +426,14 @@ fn field(ui: &Ui, rect: Rect, hue: f32) {
         let inset = radius - (radius * radius - dy * dy).sqrt();
         for col in 0..=COLS {
             let x = inset + (rect.width() - 2.0 * inset) * col as f32 / COLS as f32;
-            let color = Hsv::new(hue, 100. * x / rect.width(), 100. * (1.0 - y)).to_color();
+            // Recompute absolute positions directly. Translating old positions
+            // by a delta would accumulate rounding at fractional offsets.
+            let color = match source {
+                Some(old) => old.vertices[mesh.vertices.len()].color,
+                None => Hsv::new(hue, 100. * x / rect.width(), 100. * (1.0 - y)).to_color(),
+            };
             mesh.colored_vertex(rect.min + vec2(x, rect.height() * y), color);
-            if row > 0 && col > 0 {
+            if source.is_none() && row > 0 && col > 0 {
                 let bottom = row * (COLS + 1) + col;
                 let top = bottom - COLS - 1;
                 mesh.add_triangle(top - 1, top, bottom);
@@ -397,7 +441,10 @@ fn field(ui: &Ui, rect: Rect, hue: f32) {
             }
         }
     }
-    ui.painter().add(mesh);
+    if let Some(old) = source {
+        mesh.indices.extend_from_slice(&old.indices);
+    }
+    mesh
 }
 
 fn strip(ui: &Ui, rect: Rect) {
@@ -466,11 +513,13 @@ impl Widget for ColorPicker<'_> {
             WidgetInfo::labeled(WidgetType::ColorButton, sv.enabled(), "Saturation / value")
         });
         hue.widget_info(|| WidgetInfo::slider(hue.enabled(), f64::from(hsv.h), "Hue"));
-        if ui.is_rect_visible(rect) {
+        if ui.is_rect_visible(area) {
             field(ui, area, hsv.h);
-            strip(ui, bar);
             let center = area.min + vec2(width * hsv.s / 100., height * (1.0 - hsv.v / 100.));
             ring(ui, area.shrink(11.0).clamp(center));
+        }
+        if ui.is_rect_visible(bar) {
+            strip(ui, bar);
             ring(
                 ui,
                 pos2(
@@ -527,6 +576,147 @@ mod tests {
         assert!(draw(Some(second)).changed());
         assert!(!draw(Some(second)).changed());
         assert_eq!(color, Color32::from_rgba_unmultiplied(0, 0, 255, 121));
+    }
+
+    #[test]
+    fn sv_field_reuses_mesh_until_hue_or_bounds_change_and_evicts_when_hidden() {
+        let ctx = Context::default();
+        let draw = |mut color: Color32, width, offset| {
+            let out = ctx.run(Default::default(), |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    ui.add_space(offset);
+                    ui.add(ColorPicker::new(&mut color).width(width));
+                });
+            });
+            out.shapes
+                .into_iter()
+                .find_map(|entry| match entry.shape {
+                    egui::Shape::Mesh(mesh) if mesh.vertices.len() == 17 * 25 => Some(mesh),
+                    _ => None,
+                })
+                .expect("SV field")
+        };
+        let red = draw(Color32::RED, 200., 0.);
+        assert_eq!(red.indices.len(), 16 * 24 * 6);
+        let darker = draw(Color32::from_rgb(128, 64, 64), 200., 0.);
+        assert!(Arc::ptr_eq(&red, &darker));
+        let blue = draw(Color32::BLUE, 200., 0.);
+        assert_ne!(red.vertices[16].color, blue.vertices[16].color);
+        let moved = draw(Color32::BLUE, 200., 9.);
+        assert!(moved.vertices[0].pos.y > blue.vertices[0].pos.y);
+        let wider = draw(Color32::BLUE, 240., 9.);
+        assert!(wider.vertices[16].pos.x > moved.vertices[16].pos.x);
+        let saved = Arc::downgrade(&wider);
+        drop(wider);
+        assert!(saved.upgrade().is_some());
+        let _ = ctx.run(Default::default(), |_| {});
+        assert!(saved.upgrade().is_none());
+    }
+
+    #[test]
+    fn translated_sv_samples_match_fresh_meshes_without_owning_the_source() {
+        use egui::cache::ComputerMut;
+        let mut fields = SvFields::default();
+        let size = vec2(209.75, 125.5);
+        let hue = 227.25;
+        let mut previous = None;
+        for n in 0..32 {
+            let rect = Rect::from_min_size(pos2(7.625, n as f32 * 0.375), size);
+            if let Some(ref last) = previous {
+                assert!(Arc::ptr_eq(last, &fields.source(size, hue).unwrap()));
+                assert!(fields.source(size, hue + 1.).is_none());
+                assert!(fields.source(size + vec2(0., 0.25), hue).is_none());
+            }
+            let key = [rect.left(), rect.top(), rect.right(), rect.bottom(), hue].map(f32::to_bits);
+            let actual = fields.compute(key);
+            assert_eq!(*actual, field_mesh(rect, hue, None));
+            previous = Some(actual);
+        }
+        drop(previous);
+        assert!(fields.source(size, hue).is_none());
+    }
+
+    #[test]
+    fn scrolling_interleaved_sv_fields_reuse_their_own_samples() {
+        use egui::cache::ComputerMut;
+        let mut fields = SvFields::default();
+        let size = vec2(200., 120.);
+        let mut previous = [None, None];
+        for n in 0..8 {
+            for (i, hue) in [12., 212.].into_iter().enumerate() {
+                if let Some(last) = &previous[i] {
+                    assert!(Arc::ptr_eq(last, &fields.source(size, hue).unwrap()));
+                }
+                let top = i as f32 * 160. + n as f32 * 0.375;
+                let rect = Rect::from_min_size(pos2(8., top), size);
+                let key =
+                    [rect.left(), rect.top(), rect.right(), rect.bottom(), hue].map(f32::to_bits);
+                let mesh = fields.compute(key);
+                assert_eq!(*mesh, field_mesh(rect, hue, None));
+                previous[i] = Some(mesh);
+            }
+        }
+    }
+
+    #[test]
+    fn clipped_picker_skips_the_hidden_field_or_hue_strip() {
+        let ctx = Context::default();
+        let meshes = |top| {
+            let out = ctx.run(Default::default(), |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let origin = ui.next_widget_position() + vec2(0., top);
+                    ui.set_clip_rect(Rect::from_min_size(origin, vec2(200., 6.)));
+                    let mut color = Color32::RED;
+                    ui.add(ColorPicker::new(&mut color).width(200.));
+                });
+            });
+            out.shapes
+                .iter()
+                .filter_map(|entry| match &entry.shape {
+                    egui::Shape::Mesh(mesh) => Some(mesh.vertices.len()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        // At this width the field ends at 120 and the strip starts at 132.
+        assert_eq!(meshes(50.), [17 * 25]);
+        assert!(meshes(123.).is_empty());
+        assert_eq!(meshes(140.), [14]);
+    }
+
+    #[test]
+    fn sv_fields_follow_visible_bounds_across_widget_ids_and_drop_with_the_context() {
+        let ctx = Context::default();
+        let mut previous: Vec<Weak<Mesh>> = Vec::new();
+        for generation in 0..16 {
+            let out = ctx.run(Default::default(), |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    ui.push_id(generation, |ui| {
+                        let mut color = Color32::RED;
+                        ui.add(ColorPicker::new(&mut color).width(200.));
+                        ui.add_space(generation as f32);
+                        ui.add(ColorPicker::new(&mut color).width(200.));
+                    });
+                });
+            });
+            let meshes: Vec<_> = out
+                .shapes
+                .into_iter()
+                .filter_map(|entry| match entry.shape {
+                    egui::Shape::Mesh(mesh) if mesh.vertices.len() == 17 * 25 => Some(mesh),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(meshes.len(), 2);
+            if generation > 0 {
+                assert!(Weak::ptr_eq(&previous[0], &Arc::downgrade(&meshes[0])));
+                assert!(previous[1].upgrade().is_none());
+            }
+            previous = meshes.iter().map(Arc::downgrade).collect();
+        }
+        assert!(previous.iter().all(|mesh| mesh.upgrade().is_some()));
+        drop(ctx);
+        assert!(previous.iter().all(|mesh| mesh.upgrade().is_none()));
     }
 
     #[test]

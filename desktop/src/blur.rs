@@ -1453,7 +1453,7 @@ impl Blur {
                         &self.pipeline,
                         encoder,
                         &passes[0].bind,
-                        scratch,
+                        (scratch, t.size),
                         [filter.horizontal_scissor(layer.region, t.size)],
                         work::Filter::Screen,
                         recorder,
@@ -1462,7 +1462,7 @@ impl Blur {
                         &self.pipeline,
                         encoder,
                         &passes[1].bind,
-                        &layer.output,
+                        (&layer.output, layer.size),
                         [[0, 0, layer.size[0], layer.size[1]]],
                         work::Filter::Screen,
                         recorder,
@@ -1494,13 +1494,14 @@ impl Blur {
         let Some(bands) = shared.bands.active() else {
             return;
         };
+        let reduced = t.size.map(|side| side.div_ceil(2));
         for (i, (bind, target)) in shared.passes.iter().enumerate() {
             let padding = if i == 0 { shared.padding() } else { 0 };
             Self::draw_pass(
                 &self.pipeline,
                 encoder,
                 bind,
-                target,
+                (target, reduced),
                 bands.scissors(padding),
                 work::Filter::Shared,
                 recorder,
@@ -1512,7 +1513,7 @@ impl Blur {
         pipeline: &wgpu::RenderPipeline,
         encoder: &mut wgpu::CommandEncoder,
         bind: &wgpu::BindGroup,
-        target: &TextureView,
+        (target, size): (&TextureView, [u32; 2]),
         scissors: impl IntoIterator<Item = [u32; 4]>,
         filter: work::Filter,
         recorder: &mut impl work::Recorder,
@@ -1530,12 +1531,28 @@ impl Blur {
         pass.set_bind_group(0, bind, &[]);
         // Keep all bands in a single pass. A new render pass would clear the
         // previous bands, and a viewport change would rebase the screen UVs.
-        for [x, y, w, h] in scissors {
-            pass.set_scissor_rect(x, y, w, h);
+        for ([x, y, w, h], changed) in scissor_changes(size, scissors) {
+            if changed {
+                pass.set_scissor_rect(x, y, w, h);
+            }
             pass.draw(0..3, 0..1);
             recorder.draw(filter, [w, h]);
         }
     }
+}
+
+// Each new wgpu pass starts with the full attachment scissor. Preserve every
+// draw, including a return to full coverage after a narrower band.
+fn scissor_changes(
+    [w, h]: [u32; 2],
+    scissors: impl IntoIterator<Item = [u32; 4]>,
+) -> impl Iterator<Item = ([u32; 4], bool)> {
+    let mut current = [0, 0, w, h];
+    scissors.into_iter().map(move |rect| {
+        let changed = current != rect;
+        current = rect;
+        (rect, changed)
+    })
 }
 
 // A foreground capture replays the ordinary meshes onto opaque white. A
@@ -1714,6 +1731,22 @@ mod tests {
     use super::*;
     use crate::gpu::Gpu;
     use egui::{Color32, Pos2, pos2, vec2};
+
+    #[test]
+    fn scissor_commands_follow_attachment_state_without_skipping_draws() {
+        let size = [719_u32, 1563].map(|n| n.div_ceil(2));
+        let full = [0, 0, 360, 782];
+        let top = [0, 0, 360, 40];
+        let bottom = [0, 742, 360, 40];
+        let bands = [full, top, top, bottom, full];
+        assert!(
+            scissor_changes(size, bands)
+                .eq(bands.into_iter().zip([false, true, false, true, true]))
+        );
+        // A fresh pass starts from its own attachment size, never the old band.
+        assert!(scissor_changes(size, [top]).eq([(top, true)]));
+        assert!(scissor_changes([360, 40], [top]).eq([(top, false)]));
+    }
 
     #[test]
     fn split_regions_keep_first_buffers_and_preserve_neighboring_draws() {

@@ -36,7 +36,7 @@ use std::hash::Hash;
 pub type GlassBottomSheetResponse<R> = BottomSheetResponse<R>;
 
 /// Pinned title and actions above a vertically scrolling body. In progressive
-/// mode the header is overlaid and the scrollable body includes its top inset.
+/// mode the header is overlaid and the body includes its top inset by default.
 #[must_use = "Call show each frame, including the exit animation"]
 pub struct GlassBottomSheet<'a> {
     sheet: BottomSheet<'a>,
@@ -134,7 +134,8 @@ impl<'a> GlassBottomSheet<'a> {
         self
     }
 
-    /// Enable the floating header. The first body item is padded automatically.
+    /// Enable the floating header. [Self::show] pads the first body item
+    /// automatically. [Self::show_with_padding] passes the inset to the body.
     pub fn progressive_blur(mut self, enabled: bool) -> Self {
         self.sheet = self.sheet.overlay_header(enabled);
         self
@@ -236,6 +237,18 @@ impl<'a> GlassBottomSheet<'a> {
         self.show(ui.ctx(), open, content)
     }
 
+    /// Inherit the owner and scaffold while letting the body place the
+    /// floating header inset. See [Self::show_with_padding].
+    pub fn show_in_ui_with_padding<R>(
+        mut self,
+        ui: &Ui,
+        open: &mut bool,
+        content: impl FnOnce(&mut Ui, f32) -> R,
+    ) -> GlassBottomSheetResponse<R> {
+        self.sheet = self.sheet.in_owner(ui);
+        self.show_with_padding(ui.ctx(), open, content)
+    }
+
     /// Apply automatic keyboard padding. The top safe area remains independent.
     pub fn default_window_insets_padding(mut self, enabled: bool) -> Self {
         self.sheet = self.sheet.default_window_insets_padding(enabled);
@@ -271,9 +284,26 @@ impl<'a> GlassBottomSheet<'a> {
         content: impl FnOnce(&mut Ui) -> R,
     ) -> GlassBottomSheetResponse<R> {
         let blurred = self.paint.surface.texture.is_some();
-        self.sheet.show_with(ctx, open, Some(&self.paint), |ui| {
-            crate::material::GlassCard::sheet_content(ui, blurred, content)
-        })
+        self.sheet
+            .show_with(ctx, open, Some(&self.paint), true, |ui, _| {
+                crate::material::GlassCard::sheet_content(ui, blurred, content)
+            })
+    }
+
+    /// Supply the measured top padding to the body, in points. This is zero
+    /// unless [Self::progressive_blur] is enabled. Apply it inside each page
+    /// of a pager as needed. See [BottomSheet::show_with_padding].
+    pub fn show_with_padding<R>(
+        self,
+        ctx: &Context,
+        open: &mut bool,
+        content: impl FnOnce(&mut Ui, f32) -> R,
+    ) -> GlassBottomSheetResponse<R> {
+        let blurred = self.paint.surface.texture.is_some();
+        self.sheet
+            .show_with(ctx, open, Some(&self.paint), false, |ui, top| {
+                crate::material::GlassCard::sheet_content(ui, blurred, |ui| content(ui, top))
+            })
     }
 }
 

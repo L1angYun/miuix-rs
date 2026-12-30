@@ -136,6 +136,7 @@ pub struct OverscrollArea<const HORIZONTAL: bool> {
     touch_slop: Option<f32>,
     header: f32,
     line_wheel: bool,
+    overscroll_disabled: bool,
     allow_cross_axis_overflow: bool,
 }
 
@@ -220,6 +221,14 @@ impl<const HORIZONTAL: bool> OverscrollArea<HORIZONTAL> {
         self
     }
 
+    /// Allow content to stretch and spring back at either edge (default on).
+    /// Turning this off clears any stretch immediately. The list keeps its
+    /// position, ongoing drag, in-range momentum and wheel handling.
+    pub fn overscroll_enabled(mut self, enabled: bool) -> Self {
+        self.overscroll_disabled = !enabled;
+        self
+    }
+
     /// Clip the translated layer to its bounds (the default). Disable this
     /// to let shadows and other decorations extend across the non-scrolling
     /// axis. The scrolling axis and any ancestor clip still apply.
@@ -257,6 +266,7 @@ impl<const HORIZONTAL: bool> OverscrollArea<HORIZONTAL> {
             state.set_offset(offset);
         }
         let mut input = ScrollInput::new::<HORIZONTAL>(ui, id, rect, false);
+        input.overscroll_disabled = self.overscroll_disabled;
         input.allow_cross_axis_overflow = self.allow_cross_axis_overflow;
         input.touch_slop = self.touch_slop;
         input.header = self.header;
@@ -296,6 +306,7 @@ impl ScrollScope {
 
 pub(super) struct ScrollInput {
     pub(super) free_pan: bool,
+    pub(super) overscroll_disabled: bool,
     pub(super) touch_slop: Option<f32>,
     pub(super) header: f32,
     pub(super) id: Id,
@@ -351,6 +362,7 @@ impl ScrollInput {
             rect,
             drag,
             free_pan: false,
+            overscroll_disabled: false,
             direction,
             scope,
             line_wheel: None,
@@ -682,6 +694,7 @@ impl OverscrollEffect {
             touch_slop: None,
             header: 0.,
             free_pan: true,
+            overscroll_disabled: false,
         };
         input.scope.locked |= !drag.enabled();
         let mut out = Self::default();

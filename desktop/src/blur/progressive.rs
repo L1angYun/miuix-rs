@@ -521,7 +521,7 @@ impl Progressive {
                 pipeline,
                 encoder,
                 &image.pass.bind,
-                &image.output,
+                (&image.output, image.size),
                 [if full_region {
                     [0, 0, w, h]
                 } else {
@@ -537,7 +537,7 @@ impl Progressive {
             pipeline,
             encoder,
             &resolve.bind,
-            &layer.output,
+            (&layer.output, layer.size),
             [[0, 0, w, h]],
             super::work::Filter::Progressive,
             recorder,

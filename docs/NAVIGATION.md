@@ -90,7 +90,7 @@ fn main() {
 
 ### 玻璃栏的宽度与选中请求
 
-[上游组件](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-glass/src/commonMain/kotlin/top/yukonga/miuix/kmp/glass/GlassNavigationBar.kt#L246)和 Rust 的 `GlassNavigationBar` **默认铺满可用宽度**。要复现[上游首页](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/example/shared/src/commonMain/kotlin/AppContent.kt#L810)，请像[桌面示例](../desktop/src/demo/bottom.rs)一样显式加上 `.horizontal_margin(24.0)`。从旧版升级且想保留原来的两侧留白时，也需要加这一行。
+[上游组件](https://github.com/compose-miuix-ui/miuix/blob/41c857342915a4e418bf5b10509eb60c661af080/miuix-glass/src/commonMain/kotlin/top/yukonga/miuix/kmp/glass/GlassNavigationBar.kt#L244)和 Rust 的 `GlassNavigationBar` **默认铺满可用宽度**。要复现[上游首页](https://github.com/compose-miuix-ui/miuix/blob/41c857342915a4e418bf5b10509eb60c661af080/example/shared/src/commonMain/kotlin/AppContent.kt#L810)，请像[桌面示例](../desktop/src/demo/bottom.rs)一样显式加上 `.horizontal_margin(24.0)`。从旧版升级且想保留原来的两侧留白时，也需要加这一行。
 
 下例使用受控模式，只在宿主接受切换后更新索引。把 `has_edits` 换成当前页面的未保存状态即可。
 

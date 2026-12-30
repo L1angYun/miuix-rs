@@ -97,7 +97,16 @@ fn glass_accelerates_to_the_cap_or_a_shorter_drag_interrupted_exit() {
     s.close(true);
     // The frozen 90 dp drag leaves 339 dp of a 430 dp slide, 161 ms.
     s.advance(0.0805, 860., SheetMotion::Glass, true);
-    near(s.dim, initial * 0.875);
+    near(s.opacity(true), initial * 0.875);
+    let mut reopening = s;
+    let slide = s.y - 90.;
+    reopening.begin(Phase::Opening);
+    near(reopening.opacity(true), 0.875);
+    near(reopening.y, slide);
+    // Only the slide scales if the reopened sheet is a different height.
+    reopening.resize_entry(215.);
+    near(reopening.y, slide * 0.5);
+    near(reopening.opacity(true), 0.875);
     s.advance(0.0805, 860., SheetMotion::Glass, true);
     assert!(s.y >= s.exit_limit(860.));
     near(s.dim, 0.);

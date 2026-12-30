@@ -183,6 +183,7 @@ pub struct Text<'a> {
     line_height: Option<LineHeight>,
     overflow: TextOverflow,
     soft_wrap: bool,
+    selectable: bool,
     min_lines: usize,
     max_lines: usize,
     auto_size: Option<(f32, f32, f32)>,
@@ -215,6 +216,7 @@ impl<'a> Text<'a> {
             line_height: None,
             overflow: TextOverflow::Clip,
             soft_wrap: true,
+            selectable: false,
             min_lines: 1,
             max_lines: usize::MAX,
             auto_size: None,
@@ -353,6 +355,27 @@ impl<'a> Text<'a> {
         self
     }
 
+    /// Opt in to mouse drag selection and copying within this paragraph.
+    /// Defaults to false.
+    ///
+    /// Selection uses the measured Miuix layout with egui's text painter.
+    /// Links keep their own click targets. Touch, scrolling and other widgets'
+    /// drag gestures take priority. Only a nonempty range is copied.
+    /// Paragraphs with inline widgets skip selection because the
+    /// layout contains placeholder glyphs instead of their accessible labels.
+    /// Text inside the widget can have its own selection. Copying a range
+    /// that includes an ellipsis preserves the visible marker.
+    ///
+    /// ```
+    /// # fn example(ui: &mut egui::Ui) {
+    /// ui.add(miuix::Text::new("Build 42").selectable(true));
+    /// # }
+    /// ```
+    pub fn selectable(mut self, selectable: bool) -> Self {
+        self.selectable = selectable;
+        self
+    }
+
     /// Append more text with the paragraph's style.
     pub fn append(mut self, text: impl Into<Cow<'a, str>>) -> Self {
         self.runs.push(Run {
@@ -426,6 +449,12 @@ impl<'a> Text<'a> {
         } else {
             Sense::hover()
         };
+        let selectable = self.selectable
+            && ui.is_enabled()
+            && !self
+                .runs
+                .iter()
+                .any(|run| matches!(run.action, Action::Inline(..)));
         let mut response = ui.allocate_response(layout.size, sense);
         response.intrinsic_size = Some(layout.galley.intrinsic_size());
         response.widget_info(|| {
@@ -447,12 +476,20 @@ impl<'a> Text<'a> {
             _ => ui.clip_rect().intersect(response.rect),
         };
         let painter = ui.painter().with_clip_rect(clip);
-        crate::typography::paint_galley(
-            &painter,
-            origin,
-            layout.galley.clone(),
-            ui.visuals().text_color(),
-        );
+        if selectable {
+            if clip.is_positive() {
+                let mut galley = layout.galley.clone();
+                select_text(ui, &response, origin, &mut galley);
+                painter.galley(origin, galley, ui.visuals().text_color());
+            }
+        } else {
+            crate::typography::paint_galley(
+                &painter,
+                origin,
+                layout.galley.clone(),
+                ui.visuals().text_color(),
+            );
+        }
         if self.runs.len() > 1 {
             self.actions(ui, &mut response, &layout, origin, clip);
         }
@@ -522,6 +559,93 @@ impl<'a> Text<'a> {
             }
         }
     }
+}
+
+// Observe mouse motion without claiming the parent's click or pager gestures.
+// The shared egui label selection would copy a whole label on an empty click
+// and append that command after the host's own copy at the end of the pass.
+fn select_text(ui: &Ui, response: &Response, origin: Pos2, galley: &mut Arc<Galley>) {
+    use egui::text_selection::{CCursorRange, visuals::paint_text_selection};
+
+    let ctx = ui.ctx();
+    if response.hovered() {
+        ctx.set_cursor_icon(CursorIcon::Text);
+    }
+    let key = response
+        .id
+        .with(("miuix.text.selection", ctx.viewport_id()));
+    let last = ui.data_mut(|d| d.remove_temp::<(u64, u64, CCursorRange)>(key));
+    let pressed = ui.input(|i| i.pointer.primary_pressed()) && response.contains_pointer();
+    if (!pressed && last.is_none()) || ctx.dragged_id().is_some() {
+        return;
+    }
+    let frame = ctx.cumulative_frame_nr();
+    // A narrower slot can change the visible range without changing the job text.
+    let truncation = galley
+        .elided
+        .then(|| (galley.end().index, galley.job.wrap.overflow_character));
+    let text = egui::Id::new((galley.text(), truncation)).value();
+    let from_global = ctx
+        .layer_transform_from_global(response.layer_id)
+        .unwrap_or_default();
+    let cursor = |pos: Pos2| galley.cursor_from_pos(from_global * pos - origin);
+    let range = ui.input(|i| {
+        if !i.focused || i.any_touches() || i.key_pressed(egui::Key::Escape) {
+            return None;
+        }
+        if i.pointer.any_pressed() {
+            return (pressed && i.pointer.primary_down())
+                .then_some(CCursorRange::one(cursor(i.pointer.press_origin()?)));
+        }
+        let (previous, content, mut range) = last?;
+        if frame.wrapping_sub(previous) > 1 || content != text {
+            return None;
+        }
+        if (i.pointer.primary_down() || i.pointer.primary_released())
+            && i.pointer.is_decidedly_dragging()
+        {
+            range.primary = cursor(i.pointer.interact_pos()?);
+        }
+        (!range.is_empty() || i.pointer.primary_down()).then_some(range)
+    });
+    let Some(range) = range else { return };
+    ui.data_mut(|d| d.insert_temp(key, (frame, text, range)));
+    if range.is_empty() {
+        return;
+    }
+    if ui.input(|i| i.events.contains(&egui::Event::Copy))
+        && ui.memory(|m| m.focused().is_none_or(|id| id == response.id))
+        && !ui.output(|o| {
+            o.commands.iter().any(|c| {
+                matches!(
+                    c,
+                    egui::OutputCommand::CopyText(_) | egui::OutputCommand::CopyImage(_)
+                )
+            })
+        })
+    {
+        // End elision replaces a glyph in the row but leaves the original
+        // source in the job. Cursor indices count visible glyphs and hard breaks.
+        let selected = if galley.elided {
+            let chars = range.as_sorted_char_range();
+            galley
+                .rows
+                .iter()
+                .flat_map(|row| {
+                    row.glyphs
+                        .iter()
+                        .map(|g| g.chr)
+                        .chain(row.ends_with_newline.then_some('\n'))
+                })
+                .skip(chars.start)
+                .take(chars.len())
+                .collect()
+        } else {
+            range.slice_str(galley.text()).to_owned()
+        };
+        ctx.copy_text(selected);
+    }
+    paint_text_selection(galley, ui.visuals(), &range, None);
 }
 
 impl Widget for Text<'_> {

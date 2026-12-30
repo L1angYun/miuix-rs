@@ -3,7 +3,7 @@
 // Adapted from utils/Pressable.kt (Apache-2.0).
 
 use super::PressInput;
-use egui::{Id, PointerButton, Pos2, Response, ViewportId};
+use egui::{Id, PointerButton, Pos2, Response, ViewportId, WidgetInfo};
 use std::time::Duration;
 
 /// The original down, reused by the matching release or cancellation.
@@ -120,11 +120,14 @@ impl Pressable {
             return;
         }
         let input = PressInput::read(hit);
-        let (now, down, released) = ctx.input(|i| {
+        let (now, down, released, moved) = ctx.input(|i| {
             (
                 i.time,
                 i.pointer.press_origin(),
                 i.pointer.primary_released(),
+                i.events
+                    .iter()
+                    .any(|e| matches!(e, egui::Event::PointerMoved(_))),
             )
         });
         let up = released
@@ -132,6 +135,7 @@ impl Pressable {
             && Self::valid_release(hit, self.active.as_ref().and_then(|s| s.down));
         if hit.dragged()
             || hit.drag_stopped()
+            || (moved && Self::mouse_left_while_down(hit, self.active.is_some()))
             || (!up && (!hit.contains_pointer() || !input.pointer_down))
         {
             self.cancel(&mut emit);
@@ -164,6 +168,45 @@ impl Pressable {
             self.active = None;
             emit(PressInteraction::Release(origin));
         }
+    }
+
+    // waitForUpOrCancellation observes every movement. A short excursion
+    // across an edge and back can fit within egui's click slop and one frame.
+    fn mouse_left_while_down(hit: &Response, mut down: bool) -> bool {
+        let bounds = hit
+            .ctx
+            .layer_transform_to_global(hit.layer_id)
+            .map_or(hit.interact_rect, |t| t * hit.interact_rect);
+        hit.ctx.input(|input| {
+            // Touch uses the host's expanded target, not exact mouse bounds.
+            if input.any_touches()
+                || input
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, egui::Event::Touch { .. }))
+            {
+                return false;
+            }
+            for event in &input.events {
+                match event {
+                    egui::Event::PointerButton {
+                        button: PointerButton::Primary,
+                        pressed,
+                        ..
+                    } => {
+                        if !pressed {
+                            break;
+                        }
+                        down = true;
+                    }
+                    egui::Event::PointerMoved(pos) if down && !bounds.contains(*pos) => {
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            false
+        })
     }
 
     // A hold may outlive egui's click timeout. Conversely, egui may report
@@ -209,6 +252,50 @@ impl Pressable {
             .layer_transform_from_global(hit.layer_id)
             .map_or(pos, |t| t * pos);
         hit.interact_rect.contains(local)
+    }
+
+    /// Publish accessibility information for a custom target, then call [Self::observe].
+    /// The response supplies the enabled state and actions. `info` supplies the role,
+    /// value, selection and optional label. Nonempty child labels are appended in
+    /// reading order, one per line. This does not hide or merge child nodes in egui.
+    ///
+    /// Call once per pass with a fresh response. Pass `None` if only a frozen
+    /// drawing remains. Controls such as [crate::Switch] already publish their
+    /// own [Response::widget_info]. Use [Self::observe] alone for those controls
+    /// to avoid duplicate click announcements.
+    ///
+    /// ```
+    /// # fn example(press: &mut miuix::Pressable, hit: &egui::Response) {
+    /// let info = egui::WidgetInfo::new(egui::WidgetType::Button);
+    /// press.observe_with_info(Some(hit), &info, &["Network", "Home Wi-Fi"], |_| {});
+    /// # }
+    /// ```
+    pub fn observe_with_info(
+        &mut self,
+        hit: Option<&Response>,
+        info: &WidgetInfo,
+        child_labels: &[&str],
+        emit: impl FnMut(PressInteraction),
+    ) {
+        if let Some(hit) = hit {
+            hit.widget_info(|| {
+                let mut merged = info.clone();
+                merged.enabled = hit.enabled();
+                for child in child_labels
+                    .iter()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                {
+                    let label = merged.label.get_or_insert_with(String::new);
+                    if !label.is_empty() {
+                        label.push('\n');
+                    }
+                    label.push_str(child);
+                }
+                merged
+            });
+        }
+        self.observe(hit, emit);
     }
 }
 
@@ -397,6 +484,31 @@ mod tests {
     }
 
     #[test]
+    fn a_batched_mouse_excursion_under_click_slop_cancels_once() {
+        for release_in_batch in [false, true] {
+            let ctx = Context::default();
+            ctx.options_mut(|o| o.input_options.max_click_dist = 24.);
+            let mut press = Pressable::new().delay(Duration::ZERO);
+            let mut frame = |t, events| draw(&ctx, &mut press, t, events, "preview");
+            frame(0., vec![]);
+            assert_eq!(frame(0.01, down()), [Press(origin())]);
+            // Left edge is x=8. The final position is back at the origin.
+            let mut events = vec![
+                Event::PointerMoved(pos2(7., 28.)),
+                Event::PointerMoved(pos2(24., 28.)),
+            ];
+            if release_in_batch {
+                events.push(button(false));
+            }
+            assert_eq!(frame(0.02, events), [Cancel(origin())]);
+            if !release_in_batch {
+                assert!(frame(0.03, vec![button(false)]).is_empty());
+            }
+            assert!(!press.is_pressed());
+        }
+    }
+
+    #[test]
     fn a_hold_obeys_the_host_slop_and_cannot_resume_after_an_excursion() {
         for (limit, expected) in [(10., Release(origin())), (3., Cancel(origin()))] {
             let ctx = Context::default();
@@ -414,6 +526,151 @@ mod tests {
             end.extend(frame(1.1, vec![button(false)]));
             assert_eq!(end, [expected]);
             assert!(!press.is_pressed());
+        }
+    }
+
+    #[test]
+    fn custom_target_announces_its_role_and_labels_without_extra_actions() {
+        use egui::{WidgetType, output::OutputEvent};
+
+        let ctx = Context::default();
+        let mut press = Pressable::new().delay(Duration::ZERO);
+        let mut frame = |events, enabled: bool| {
+            let mut sent = Vec::new();
+            let out = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        if !enabled {
+                            ui.disable();
+                        }
+                        let mut hit = ui.interact(
+                            Rect::from_min_size(pos2(8., 10.), vec2(100., 64.)),
+                            origin().widget,
+                            Sense::click(),
+                        );
+                        if enabled {
+                            hit.request_focus();
+                        } else {
+                            // A programmatic update can still announce a disabled control.
+                            hit.mark_changed();
+                        }
+                        let info = WidgetInfo::selected(WidgetType::Checkbox, true, true, "Wi-Fi");
+                        press.observe_with_info(
+                            Some(&hit),
+                            &info,
+                            &[" Home ", "", "Connected"],
+                            |e| sent.push(e),
+                        );
+                    });
+                },
+            );
+            (out.platform_output.events, sent)
+        };
+        let (events, sent) = frame(vec![], true);
+        let [OutputEvent::FocusGained(info)] = events.as_slice() else {
+            panic!("expected a single focus announcement");
+        };
+        assert!(info.enabled && sent.is_empty());
+        assert_eq!(info.typ, WidgetType::Checkbox);
+        assert_eq!(info.selected, Some(true));
+        assert_eq!(info.label.as_deref(), Some("Wi-Fi\nHome\nConnected"));
+
+        let enter = Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let (events, sent) = frame(vec![enter], true);
+        assert!(matches!(events.as_slice(), [OutputEvent::Clicked(i)] if i == info));
+        assert!(sent.is_empty());
+
+        let mut tap = down();
+        tap.push(button(false));
+        let (events, sent) = frame(tap, true);
+        assert!(matches!(events.as_slice(), [OutputEvent::Clicked(i)] if i == info));
+        assert_eq!(sent, [Press(origin()), Release(origin())]);
+
+        let (events, sent) = frame(vec![], false);
+        let [OutputEvent::ValueChanged(disabled)] = events.as_slice() else {
+            panic!("expected only a disabled state update");
+        };
+        assert!(!disabled.enabled);
+        assert!(disabled.description().contains("Wi-Fi\nHome\nConnected"));
+        assert!(disabled.description().contains("disabled"));
+        assert!(sent.is_empty());
+
+        // Replaying a frozen drawing has no response or accessibility target.
+        frame(vec![], true);
+        assert_eq!(frame(down(), true).1, [Press(origin())]);
+        let mut sent = Vec::new();
+        let out = ctx.run(RawInput::default(), |_| {
+            press.observe_with_info(None, info, &[], |event| sent.push(event));
+        });
+        assert_eq!(sent, [Cancel(origin())]);
+        assert!(out.platform_output.events.is_empty());
+    }
+
+    #[test]
+    fn existing_switch_owns_its_click_and_respects_input_blocking() {
+        use egui::{UiBuilder, WidgetType, output::OutputEvent};
+
+        for (enabled, covered) in [(true, false), (false, false), (true, true), (false, true)] {
+            let ctx = Context::default();
+            let mut press = Pressable::new();
+            let mut checked = false;
+            let mut draw = |events| {
+                let mut sent = Vec::new();
+                let out = ctx.run(
+                    RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                            let mut page = ui.new_child(
+                                UiBuilder::new()
+                                    .ui_stack_info(crate::nav::page_stack_info(ui, !covered)),
+                            );
+                            if covered {
+                                page.disable();
+                                page.set_opacity(ui.opacity());
+                            }
+                            let hit = page.add(crate::Switch::new(&mut checked).enabled(enabled));
+                            assert_eq!(hit.enabled(), enabled && !covered);
+                            press.observe(Some(&hit), |event| sent.push(event));
+                        });
+                    },
+                );
+                (out.platform_output.events, sent)
+            };
+            draw(vec![]);
+            let pos = pos2(38., 14.);
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            let (events, sent) = draw(vec![Event::PointerMoved(pos), button(true), button(false)]);
+            assert_eq!(checked, enabled && !covered);
+            if checked {
+                let [OutputEvent::Clicked(info)] = events.as_slice() else {
+                    panic!("expected one switch click");
+                };
+                assert_eq!(
+                    (info.typ, info.selected, info.enabled),
+                    (WidgetType::Checkbox, Some(true), true)
+                );
+                assert!(matches!(sent.as_slice(), [Press(a), Release(b)] if a == b));
+            } else {
+                assert!(events.is_empty() && sent.is_empty());
+            }
         }
     }
 

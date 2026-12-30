@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from DrawBackdropModifier.kt (Apache-2.0).
 
-use super::{BackdropSample, BlurBlendMode, blend::composite_content, software::PixelGrid};
+use super::{
+    BackdropSample, BlurBlendMode, blend::composite_content, chain::Plan, software::PixelGrid,
+};
 use egui::{Color32, ColorImage, Rect, TextureId, emath::TSTransform, epaint::ClippedShape};
 
 /// Commands surrounding the filtered backdrop, in consumer layer points.
@@ -81,13 +83,19 @@ impl BackdropSample<'_> {
         pipeline: &BackdropPipeline<'_>,
         texture: impl FnMut(TextureId) -> Option<&'a ColorImage>,
     ) -> Option<BackdropRegion> {
-        self.render_layers(pipeline, TSTransform::IDENTITY, texture)
+        self.render_layers(
+            pipeline,
+            TSTransform::IDENTITY,
+            self.effects.plan(),
+            texture,
+        )
     }
 
     pub(super) fn render_layers<'a>(
         &self,
         pipeline: &BackdropPipeline<'_>,
         consumer: TSTransform,
+        plan: Plan<'_>,
         mut texture: impl FnMut(TextureId) -> Option<&'a ColorImage>,
     ) -> Option<BackdropRegion> {
         if !pipeline.clip_rect.is_positive()
@@ -139,7 +147,7 @@ impl BackdropSample<'_> {
         let input = if discard_surface {
             None
         } else {
-            self.filter_bounds(&grid, visible)
+            self.filter_bounds(&grid, visible, plan)
         };
         let mut image = if discard_surface {
             clear()
@@ -148,12 +156,12 @@ impl BackdropSample<'_> {
             && input.0 == bounds
         {
             // Reuse the filtered allocation when no padding needs trimming.
-            self.filtered(&grid, input, mode == SrcOver, &mut texture)?
+            self.filtered(&grid, input, plan, mode == SrcOver, &mut texture)?
         } else {
             let mut image = clear();
             paint(&mut image, pipeline.behind, &mut texture)?;
             if let Some(input) = input {
-                let source = self.filtered(&grid, input, mode == SrcOver, &mut texture)?;
+                let source = self.filtered(&grid, input, plan, mode == SrcOver, &mut texture)?;
                 overlay(
                     &mut image,
                     bounds,

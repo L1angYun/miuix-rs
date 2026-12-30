@@ -567,7 +567,7 @@ fn aligned_label(
     alignment: Align2,
 ) -> bool {
     if alignment == Align2::CENTER_CENTER {
-        return measured_label(ui, rect, label, style, color);
+        return measured_label(ui, rect, label, style, color, None);
     }
     let mut job = style.layout_job(ui, label, color, rect.width());
     job.wrap = TextWrapping::truncate_at_width(rect.width());

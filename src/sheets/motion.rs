@@ -71,7 +71,8 @@ impl Spring {
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Exit {
-    held: f32,
+    pub(super) held: f32,
+    pub(super) drag_alpha: f32,
     target: f32,
     limit: f32,
     glass: bool,
@@ -81,9 +82,10 @@ pub(super) struct Exit {
 }
 
 impl Exit {
-    pub(super) fn new(held: f32) -> Self {
+    pub(super) fn new(held: f32, drag_alpha: f32) -> Self {
         Self {
             held,
+            drag_alpha,
             ..Self::default()
         }
     }

@@ -38,6 +38,20 @@ fn main() {
 
 从右向左阅读时，`IconButton::symbol` 和 `GlassIconButton::new` 会[镜像返回符号](../src/symbols.rs) `Back` 与 `ChevronBackward`。直接使用 `Icon`、`symbol.widget()` 或 `symbol.paint_weighted(...)` 保留目录中的朝向。
 
+## 从自绘轮廓创建可变图标
+
+在仓库根目录运行 `cargo run --locked --example variable_symbol`。[完整示例](../examples/variable_symbol.rs) 只依赖 `miuix` 及其导出的 `egui`，无需窗口或 GPU。程序将常规字重的 SVG 输出到标准输出，并在标准错误流打印两次离屏绘制的覆盖率。
+
+示例的三角形位于 8 × 8 设计框中。轮廓坐标向上为正，三个顶点是 (4, 7)、(6, 1)、(2, 1)。转为向下为正的 SVG 后，路径为 `M4 1L6 7L2 7Z`。最细和最粗字重把底边分别变为 2 和 6，高度始终为 6。程序从实际提交的网格找到对应的纹理，检查遮罩的平均不透明度是否接近 6/64 和 18/64。
+
+调用 [`VariableSymbol::from_encoded_with_metrics`](../src/symbols/variable.rs) 时，传入上游 `encodedData` 格式的 Base91 字符串和 `SymbolMetrics`。编码包含轮廓点、曲线标记和两端字重的坐标变化量。使用默认度量时可调用 `VariableSymbol::from_encoded`。构造失败返回 `SymbolError`。自定义符号由应用保存，不会加入 `Symbol::ALL`。
+
+示例沿用默认字重轴。轮廓点坐标和前进宽度都按 150–330、330–700 两段线性插值。例如字重 515 位于后一段的中点，三角形底边长为 5。超出范围的字重取最近端点，`NaN` 取默认字重。
+
+自定义字重轴须满足 `0 ≤ min_weight ≤ default_weight ≤ max_weight`，三者均须有限。轮廓不能为空，单点轮廓不绘制，总点数不超过 32,767。基础坐标和两端增量须能用 `i16` 表示。默认字重及两端的前进宽度和设计框高度均须为正。轮廓点（含控制点）向任一侧伸出设计框的距离不能超过一个 em，即 `ascent - descent`。
+
+初始化时解码一次，绘制时用 `Icon::from_variable(&peak).weight(430.)` 借用符号。默认继承内容色，追加 `.tint(None)` 可以使用 `peak.default_color`。需要跨帧保留画笔时，用 `VariableSymbolPainter::from_variable(&peak)`。
+
 ## 导出 SVG 与跨帧复用画笔
 
 下面把搜索图标的 SVG 写到标准输出，再用同一支画笔离屏绘制两帧。导出本身无需 egui 上下文。
@@ -74,7 +88,7 @@ fn main() {
 
 ## B22 新增
 
-[上游 2cbbe81](https://github.com/compose-miuix-ui/miuix/tree/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-icons-symbol) 增加 `Font`，原 919 个条目的轮廓记录没有变化。重新导入这批源码得到的二进制与目录均和仓库文件逐字节相同。
+[上游 41c8573](https://github.com/compose-miuix-ui/miuix/tree/41c857342915a4e418bf5b10509eb60c661af080/miuix-icons-symbol) 增加 `Font`，原 919 个条目的轮廓记录没有变化。重新导入这批源码得到的二进制与目录均和仓库文件逐字节相同。
 
 ## B21 改名
 

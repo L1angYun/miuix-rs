@@ -10,6 +10,8 @@ use ab_glyph_rasterizer::{Point, Rasterizer, point};
 use egui::{Color32, ColorImage, Painter, Pos2, Rect, Vec2, emath::GuiRounding, pos2, vec2};
 
 mod cache;
+mod variable;
+pub use variable::{SymbolCategory, SymbolError, SymbolMetrics, VariableSymbol};
 pub mod painter;
 pub mod vector;
 
@@ -78,24 +80,6 @@ const REGULAR: f32 = SymbolWeights::REGULAR;
 const EM_HEIGHT: f32 = 1330.0;
 const ASCENT: f32 = 1040.0;
 
-fn clamp_weight(weight: f32) -> f32 {
-    if weight.is_nan() {
-        REGULAR
-    } else {
-        weight.clamp(SymbolWeights::MIN, SymbolWeights::MAX)
-    }
-}
-
-// Byte offset of the chosen advance delta, then its interpolation factor.
-fn variation(weight: f32) -> (usize, f32) {
-    let weight = clamp_weight(weight);
-    if weight < REGULAR {
-        (2, (REGULAR - weight) / (REGULAR - SymbolWeights::MIN))
-    } else {
-        (4, (weight - REGULAR) / (SymbolWeights::MAX - REGULAR))
-    }
-}
-
 fn short(bytes: &[u8], at: usize) -> i16 {
     i16::from_le_bytes([bytes[at], bytes[at + 1]])
 }
@@ -134,18 +118,65 @@ enum Placement {
     Mirror,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum SymbolRef<'a> {
+    Catalog(Symbol),
+    Custom(&'a VariableSymbol),
+}
+
+impl<'a> SymbolRef<'a> {
+    fn bytes(self) -> &'a [u8] {
+        match self {
+            Self::Catalog(s) => &OUTLINES[s.offset()..],
+            Self::Custom(s) => &s.bytes,
+        }
+    }
+
+    fn name(self) -> &'a str {
+        match self {
+            Self::Catalog(s) => s.name(),
+            Self::Custom(s) => &s.name,
+        }
+    }
+
+    pub(crate) fn default_color(self) -> Option<Color32> {
+        match self {
+            Self::Catalog(s) => s.default_color(),
+            Self::Custom(s) => s.default_color,
+        }
+    }
+
+    pub(crate) fn metrics(self) -> SymbolMetrics {
+        match self {
+            Self::Custom(s) => s.metrics(),
+            Self::Catalog(_) => {
+                let b = self.bytes();
+                SymbolMetrics {
+                    advance_width: short(b, 0),
+                    advance_width_delta_min: short(b, 2),
+                    advance_width_delta_max: short(b, 4),
+                    ..Default::default()
+                }
+            }
+        }
+    }
+
+    pub(crate) fn width_ratio(self) -> f32 {
+        let m = self.metrics();
+        f32::from(m.advance_width) / m.em_height()
+    }
+}
+
 impl Symbol {
     /// Intrinsic width divided by height at the regular weight. The painter's
     /// layout remains stable as the outline weight changes.
     pub fn width_ratio(self) -> f32 {
-        f32::from(short(OUTLINES, self.offset())) / EM_HEIGHT
+        SymbolRef::Catalog(self).width_ratio()
     }
 
     /// Interpolated horizontal advance in font design units (1330 per em).
     pub fn advance_width_at(self, weight: f32) -> f32 {
-        let bytes = &OUTLINES[self.offset()..];
-        let (delta, factor) = variation(weight);
-        f32::from(short(bytes, 0)) + f32::from(short(bytes, delta)) * factor
+        SymbolRef::Catalog(self).metrics().advance_width_at(weight)
     }
 
     /// Center the Regular (330) symbol in `rect`, preserving native padding.
@@ -157,7 +188,7 @@ impl Symbol {
     // hit area and material. Direct Symbol painting keeps the catalog outline.
     pub(crate) fn paint_button(self, ui: &egui::Ui, painter: &Painter, rect: Rect, tint: Color32) {
         if matches!(self, Self::Back | Self::ChevronBackward) && crate::controls::reading_rtl(ui) {
-            self.paint_with_coverage(
+            SymbolRef::Catalog(self).paint_with_coverage(
                 painter,
                 rect,
                 tint,
@@ -173,7 +204,7 @@ impl Symbol {
     /// Paint a regular symbol with approximate desktop ImageVector coverage
     /// for small UI icons. Larger images retain normal area coverage.
     pub fn paint_vector(self, painter: &Painter, rect: Rect, tint: Color32) {
-        self.paint_with_coverage(
+        SymbolRef::Catalog(self).paint_with_coverage(
             painter,
             rect,
             tint,
@@ -188,6 +219,19 @@ impl Symbol {
         self.paint_in_box(painter, rect, tint, weight, false);
     }
 
+    pub(crate) fn paint_in_box(
+        self,
+        painter: &Painter,
+        rect: Rect,
+        tint: Color32,
+        weight: f32,
+        fit_painter: bool,
+    ) {
+        SymbolRef::Catalog(self).paint_in_box(painter, rect, tint, weight, fit_painter);
+    }
+}
+
+impl SymbolRef<'_> {
     pub(crate) fn paint_in_box(
         self,
         painter: &Painter,
@@ -268,19 +312,24 @@ impl Symbol {
         );
         painter.add(shape);
     }
+}
 
-    #[cfg(test)]
+#[cfg(test)]
+impl Symbol {
     fn rasterize(self, dims: [usize; 2], weight: f32) -> ColorImage {
-        self.rasterize_bounds(
-            dims,
-            vec2(dims[0] as f32, dims[1] as f32),
-            weight,
-            4096,
-            Coverage::Area,
-        )
-        .0
+        SymbolRef::Catalog(self)
+            .rasterize_bounds(
+                dims,
+                vec2(dims[0] as f32, dims[1] as f32),
+                weight,
+                4096,
+                Coverage::Area,
+            )
+            .0
     }
+}
 
+impl SymbolRef<'_> {
     fn rasterize_bounds(
         self,
         dims: [usize; 2],
@@ -290,16 +339,17 @@ impl Symbol {
         coverage: Coverage,
     ) -> (ColorImage, Rect) {
         // Header: advance and its two master deltas, then exclusive contour ends.
-        let bytes = &OUTLINES[self.offset()..];
-        let (delta, factor) = variation(weight);
-        let advance = self.advance_width_at(weight).max(1.0);
+        let bytes = self.bytes();
+        let m = self.metrics();
+        let (delta, factor) = m.variation(weight);
+        let advance = m.advance_width_at(weight).max(1.0);
         let Vec2 {
             x: width,
             y: height,
         } = bounds;
-        let scale = (width / advance).min(height / EM_HEIGHT);
+        let scale = (width / advance).min(height / m.em_height());
         let ox = (width - advance * scale) * 0.5;
-        let oy = (height - EM_HEIGHT * scale) * 0.5;
+        let oy = (height - m.em_height() * scale) * 0.5;
         let count = short(bytes, 6) as usize;
         let points = &bytes[8 + count * 2..];
         // Records hold an on-curve bit, x/y, and two pairs of variation deltas.
@@ -307,7 +357,10 @@ impl Symbol {
             let p = &points[13 * i..];
             let coord = |j| f32::from(short(p, j)) + f32::from(short(p, j + 2 * delta)) * factor;
             (
-                point(ox + coord(1) * scale, oy + (ASCENT - coord(3)) * scale),
+                point(
+                    ox + coord(1) * scale,
+                    oy + (f32::from(m.ascent) - coord(3)) * scale,
+                ),
                 p[0] != 0,
             )
         };
@@ -321,17 +374,29 @@ impl Symbol {
             let (p, _) = raw_point(i);
             hull.extend_with(pos2(p.x, p.y));
         }
-        let spare = Vec2::splat(max as f32) - frame;
+        // Custom points may extend well to the left of the frame. When the
+        // texture is full, preserve their footprint and sample it at a lower
+        // resolution. Negative scanline columns can overflow raster indices.
+        let limit = Vec2::splat(max as f32);
+        let spare = match self {
+            Self::Catalog(_) => limit - frame,
+            Self::Custom(_) => Vec2::INFINITY,
+        };
         // A fitted edge can round a fraction of one ulp past the frame.
         // Avoid allocating a transparent extra row or column in that case.
         let pad = |overhang: Vec2| (overhang - frame * f32::EPSILON).max(Vec2::ZERO).ceil();
         let before = pad(-hull.min.to_vec2()).min(spare);
         let after = pad(hull.max.to_vec2() - frame).min(spare - before);
-        let size = frame + before + after;
-        let footprint = Rect::from_min_size(Pos2::ZERO - before, size);
+        let extent = frame + before + after;
+        let footprint = Rect::from_min_size(Pos2::ZERO - before, extent);
+        let size = extent.min(limit);
+        let sampling = size / extent;
         let at = |i| {
             let (p, on) = raw_point(i);
-            (point(p.x + before.x, p.y + before.y), on)
+            (
+                point((p.x + before.x) * sampling.x, (p.y + before.y) * sampling.y),
+                on,
+            )
         };
         let dims = [size.x as usize, size.y as usize];
         let mut raster = Rasterizer::new(dims[0], dims[1]);
@@ -528,10 +593,20 @@ mod tests {
     fn overhang_respects_the_texture_limit_without_rescaling_the_glyph() {
         let glyph = Symbol::CompressedFile;
         let size = Vec2::splat(56.0);
-        let (full, _) =
-            glyph.rasterize_bounds([56; 2], size, SymbolWeights::MAX, 57, Coverage::Area);
-        let (limited, frame) =
-            glyph.rasterize_bounds([56; 2], size, SymbolWeights::MAX, 56, Coverage::Area);
+        let (full, _) = SymbolRef::Catalog(glyph).rasterize_bounds(
+            [56; 2],
+            size,
+            SymbolWeights::MAX,
+            57,
+            Coverage::Area,
+        );
+        let (limited, frame) = SymbolRef::Catalog(glyph).rasterize_bounds(
+            [56; 2],
+            size,
+            SymbolWeights::MAX,
+            56,
+            Coverage::Area,
+        );
         assert_eq!(full.size, [56, 57]);
         assert_eq!(limited.size, [56, 56]);
         assert_eq!(frame, Rect::from_min_size(Pos2::ZERO, size));

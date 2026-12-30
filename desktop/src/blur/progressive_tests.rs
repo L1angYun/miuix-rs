@@ -379,11 +379,16 @@ fn top_bar_skips_transparent_rows_without_shrinking_the_kernel_inputs() {
     let plan = Plan::new(p, [720, 1563], 1.75);
     let mut full = 720 * 144;
     let mut clipped = full;
+    let mut sets = 0;
     for s in &plan.stages {
         full += s.size[0] * s.size[1];
-        let [_, _, w, h] = s.output_scissor();
+        let mut commands = super::super::scissor_changes(s.size, [s.output_scissor()]);
+        let ([_, _, w, h], changed) = commands.next().unwrap();
+        sets += usize::from(changed);
         clipped += w * h;
     }
+    // The final resolve also starts on its full 720 x 144 attachment.
+    assert_eq!((plan.stages.len() + 1, sets), (10, 2));
     assert_eq!(full, 232560);
     assert_eq!(clipped, 224280);
     p[11] = 0.5;
@@ -787,12 +792,34 @@ fn impulse_and_gradient_follow_level_changes_without_stale_uniforms() -> crate::
 #[test]
 #[ignore = "requires a wgpu adapter"]
 fn handoff_scissors_match_full_passes_when_reversing_a_live_ramp() -> crate::gpu::Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    // Deliberately leave a tiny viewport and scissor in the egui pass.
+    // This is a real renderer callback, not an ignored backdrop marker.
+    struct PinClip(Arc<AtomicUsize>);
+    impl egui_wgpu::CallbackTrait for PinClip {
+        fn paint(
+            &self,
+            _: egui::PaintCallbackInfo,
+            pass: &mut wgpu::RenderPass<'static>,
+            _: &egui_wgpu::CallbackResources,
+        ) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            pass.set_viewport(0., 0., 1., 1., 0., 1.);
+            pass.set_scissor_rect(0, 0, 1, 1);
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
     let mut gpu = pollster::block_on(Gpu::new(None))?;
     let ctx = egui::Context::default();
     let [w, h] = [259, 145];
     let screen = Rect::from_min_size(Pos2::ZERO, vec2(w as f32, h as f32));
     let uv = Rect::from_min_max(Pos2::ZERO, pos2(1., 1.));
-    let mut draw = |full, direction, radius, start, end| {
+    let mut draw = |full, direction, radius, start, end, callback| {
         gpu.blur
             .get_or_insert_with(|| Blur::new(&gpu.device))
             .full_region = full;
@@ -817,6 +844,11 @@ fn handoff_scissors_match_full_passes_when_reversing_a_live_ramp() -> crate::gpu
                         0.,
                         Color32::GREEN,
                     );
+                }
+                if callback {
+                    p.add(egui::Shape::Callback(
+                        egui_wgpu::Callback::new_paint_callback(screen, PinClip(calls.clone())),
+                    ));
                 }
                 Preview {
                     texture: PROGRESSIVE,
@@ -845,8 +877,12 @@ fn handoff_scissors_match_full_passes_when_reversing_a_live_ramp() -> crate::gpu
         (0, 10., 0.83, 0.12),
         (1, 75., 0.08, 0.81),
     ] {
-        let expected = draw(true, direction, radius, start, end)?;
-        assert!(expected == draw(false, direction, radius, start, end)?);
+        let expected = draw(true, direction, radius, start, end, false)?;
+        assert!(expected == draw(false, direction, radius, start, end, false)?);
+        let before = calls.load(Ordering::Relaxed);
+        assert!(expected == draw(false, direction, radius, start, end, true)?);
+        // Verify that both the prefix and final presentation replayed it.
+        assert_eq!(calls.load(Ordering::Relaxed) - before, 2);
     }
     Ok(())
 }

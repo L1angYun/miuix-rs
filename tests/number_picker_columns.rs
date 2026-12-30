@@ -213,3 +213,67 @@ fn changing_hour_range_with_a_pending_echo_rebases_only_that_column() {
     assert_eq!(requests.len(), before);
     assert!(requests.starts_with(&[7, 8]), "{requests:?}");
 }
+
+#[test]
+fn accepting_a_controlled_wheel_step_preserves_exact_half_rows_across_relayout() {
+    use miuix::{egui::MouseWheelUnit, typography::TextStyle};
+
+    // Even and odd domains, including fewer items than visible rows.
+    for (max, start, first, second, wrap) in [
+        (1, 1, 0, 1, true),
+        (2, 2, 0, 1, true),
+        (23, 23, 0, 1, true),
+        (30, 30, 0, 1, true),
+        (59, 12, 13, 14, false),
+    ] {
+        for resize in [false, true] {
+            let ctx = Context::default();
+            let mut center = Pos2::ZERO;
+            let mut packet = |mut model, high, rows: usize, size, scroll| {
+                let mut events = vec![Event::PointerMoved(center)];
+                if scroll {
+                    // Three unsmoothed trackpad increments total half a row.
+                    events.extend((0..3).map(|_| Event::MouseWheel {
+                        unit: MouseWheelUnit::Point,
+                        delta: vec2(0., -7.),
+                        modifiers: Modifiers::NONE,
+                    }));
+                }
+                let mut requests = Vec::new();
+                let supplied = model;
+                let output = draw(&ctx, events, |ui| {
+                    let response = ui.add(
+                        NumberPicker::new(&mut model, 0..=high)
+                            .controlled(true)
+                            .on_value_change(|v| requests.push(v))
+                            .width(160.)
+                            .item_height(42.)
+                            .visible_item_count(rows)
+                            .wrap_around(wrap)
+                            .text_style(TextStyle::new(size)),
+                    );
+                    assert!(!response.changed());
+                    assert_eq!(model, supplied);
+                    assert_eq!(response.rect.height(), (rows.max(3) | 1) as f32 * 42.);
+                    center = response.rect.center();
+                    if ctx.current_pass_index() == 0 {
+                        ctx.request_discard("retry before the parent accepts the wheel step");
+                    }
+                });
+                assert!(output.platform_output.num_completed_passes > 1);
+                requests
+            };
+            assert!(packet(start, max, 4, 32., false).is_empty());
+            assert_eq!(packet(start, max, 4, 32., true), [first]);
+            let rows = if resize { 6 } else { 5 };
+            // Acknowledgement arrives after layout retry. Two half packets
+            // equal one whole row, even when the new font overlaps rows.
+            assert!(packet(first, max, rows, 72., true).is_empty());
+            assert_eq!(packet(first, max, rows, 72., true), [second]);
+            // Matching the request in a different domain must still reset
+            // the carry. An unrelated parent correction must reset it too.
+            assert_eq!(packet(second, max + 1, rows, 72., true), [second + 1]);
+            assert_eq!(packet(0, max + 1, rows, 72., true), [1]);
+        }
+    }
+}

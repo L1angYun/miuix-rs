@@ -115,27 +115,25 @@ impl Home {
                 });
                 sections.add("Switch", |ui| {
                     Card::new().padding(16).show(ui, |ui| {
-                        spaced_row(ui, 4, 49.0, 6.0, |ui| {
+                        spaced_row(ui, self.switches.len(), 49., 6., |ui, i| {
                             let rtl = ui.layout().prefer_right_to_left();
-                            for (i, value) in self.switches.iter_mut().enumerate() {
-                                ui.add(Switch::new(value).enabled(i < 2).reverse_direction(rtl));
-                            }
+                            let switch = Switch::new(&mut self.switches[i]);
+                            ui.add(switch.enabled(i < 2).reverse_direction(rtl));
                         });
                     });
                 });
                 sections.add("Checkbox", |ui| {
                     Card::new().padding(16).show(ui, |ui| {
-                        spaced_row(ui, 6, 26.0, 8.0, |ui| {
-                            for (i, value) in self.checks.iter_mut().enumerate() {
-                                let mixed = (i == 2 && self.mixed) || i == 5;
-                                let checked = *value;
-                                let check = Checkbox::new(value).indeterminate(mixed);
-                                if ui.add_enabled(i < 3, check).changed() && i == 2 {
-                                    // Off -> indeterminate -> on -> off.
-                                    self.mixed = !checked && !mixed;
-                                    *value = mixed;
-                                    ui.ctx().request_repaint();
-                                }
+                        spaced_row(ui, self.checks.len(), 26., 8., |ui, i| {
+                            let mixed = (i == 2 && self.mixed) || i == 5;
+                            let value = &mut self.checks[i];
+                            let checked = *value;
+                            let check = Checkbox::new(value).indeterminate(mixed);
+                            if ui.add_enabled(i < 3, check).changed() && i == 2 {
+                                // Off -> indeterminate -> on -> off.
+                                self.mixed = !checked && !mixed;
+                                *value = mixed;
+                                ui.ctx().request_repaint();
                             }
                         });
                     });
@@ -391,13 +389,38 @@ fn basic_row(ui: &mut Ui, enabled: bool) {
     );
 }
 
-fn spaced_row(ui: &mut Ui, count: usize, side: f32, min_gap: f32, content: impl FnOnce(&mut Ui)) {
-    let side = miuix::typography::platform_dp(ui, side);
-    let gap = (ui.available_width() - count as f32 * side) / (count - 1) as f32;
+fn spaced_row(
+    ui: &mut Ui,
+    count: usize,
+    side: f32,
+    min_gap: f32,
+    mut draw: impl FnMut(&mut Ui, usize),
+) {
+    let width = ui.available_width();
     ui.horizontal(|ui| {
-        // SpaceBetween distributes only the room remaining after start padding.
-        ui.spacing_mut().item_spacing.x = gap.max(min_gap);
-        content(ui);
+        if !miuix::typography::uses_platform_metrics(ui) {
+            let gap = (width - count as f32 * side) / (count - 1) as f32;
+            ui.spacing_mut().item_spacing.x = gap.max(min_gap);
+            for i in 0..count {
+                draw(ui, i);
+            }
+            return;
+        }
+        // SpaceBetween rounds each child's accumulated offset in physical
+        // pixels. Measure from the row origin to avoid accumulating UI rounding.
+        let scale = ui.pixels_per_point();
+        let side = (side * scale).round();
+        let step = (((width * scale).round() - side) / (count - 1) as f32)
+            .max(side + (min_gap * scale).round());
+        ui.spacing_mut().item_spacing.x = 0.;
+        let origin = ui.next_widget_position().x;
+        for i in 0..count {
+            if i > 0 {
+                let placed = (ui.next_widget_position().x - origin).abs();
+                ui.add_space((i as f32 * step).round() / scale - placed);
+            }
+            draw(ui, i);
+        }
     });
 }
 

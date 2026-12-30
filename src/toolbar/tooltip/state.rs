@@ -12,46 +12,107 @@ use egui::{
 };
 use std::{hash::Hash, time::Duration};
 
+#[cfg(test)]
+mod priority_tests;
+
+/// Arbitration within one tooltip group and viewport, from lowest to highest.
+/// A later pass can replace an equal priority. Simultaneous ties keep the
+/// first anchor in layout order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TooltipPriority {
+    /// Ordinary programmatic requests. Transient boxes time out after 1.5 s.
+    #[default]
+    Default,
+    /// Hover and long press use this priority, without an automatic timeout.
+    UserInput,
+    /// Outrank hover and long press. On a transient box the default 1.5 s timeout
+    /// releases this priority without dismissing the tooltip.
+    PreventUserInput,
+}
+
 /// A stable handle to one tooltip. Store the handle or recreate it from the
 /// same unique key every frame, then bind it with `TooltipBox::state`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TooltipState(Id);
+pub struct TooltipState {
+    id: Id,
+    group: Option<Id>,
+}
 
 #[derive(Clone, Copy, Default)]
 enum Command {
-    Show(Option<Duration>),
+    Show(TooltipPriority, Option<Duration>),
     #[default]
     Dismiss,
 }
 
 impl TooltipState {
     pub fn new(key: impl Hash) -> Self {
-        Self(Id::new(("miuix_tooltip", key)))
+        Self {
+            id: Id::new(("miuix_tooltip", key)),
+            group: None,
+        }
     }
 
     /// The default state for a tooltip attached to this anchor.
     pub fn for_anchor(anchor: &Response) -> Self {
-        Self(anchor.id.with("miuix_tooltip"))
+        Self {
+            id: anchor.id.with("miuix_tooltip"),
+            group: None,
+        }
+    }
+
+    /// Mutually exclude only tooltips using this group in this viewport.
+    /// Different groups may reuse anchor keys. Bind and show the same handle.
+    /// Omitting this call retains the shared default group.
+    #[must_use]
+    pub fn group(mut self, key: impl Hash) -> Self {
+        self.group = Some(Id::new(key));
+        self
     }
 
     pub(super) fn key(self, ctx: &Context) -> Id {
-        self.0.with(ctx.viewport_id())
+        let id = self.id.with(ctx.viewport_id());
+        self.group.map_or(id, |group| id.with(group))
     }
 
     fn send(self, ctx: &Context, command: Command) {
         let key = self.key(ctx).with("request");
+        // A lower-priority restart must not erase an unconsumed request
+        // on the same anchor. Dismissal always supersedes a pending show.
+        if let Command::Show(priority, _) = command
+            && let Some(Command::Show(pending, _)) = ctx.data(|d| d.get_temp::<Command>(key))
+            && pending > priority
+        {
+            return;
+        }
         store_popup_state(ctx, key, command, [None; 2]);
         ctx.request_repaint();
     }
 
     /// Start or restart the default timeout. Persistent boxes stay open.
     pub fn show(self, ctx: &Context) {
-        self.send(ctx, Command::Show(None));
+        self.show_with_priority(ctx, TooltipPriority::Default);
+    }
+
+    /// Show at the requested priority, using its normal timeout policy.
+    pub fn show_with_priority(self, ctx: &Context, priority: TooltipPriority) {
+        self.send(ctx, Command::Show(priority, None));
     }
 
     /// Show for a specific duration, including for a persistent box.
     pub fn show_for(self, ctx: &Context, duration: Duration) {
-        self.send(ctx, Command::Show(Some(duration)));
+        self.show_for_with_priority(ctx, duration, TooltipPriority::Default);
+    }
+
+    /// Explicit durations dismiss at expiry for every priority, even on
+    /// persistent boxes.
+    pub fn show_for_with_priority(
+        self,
+        ctx: &Context,
+        duration: Duration,
+        priority: TooltipPriority,
+    ) {
+        self.send(ctx, Command::Show(priority, Some(duration)));
     }
 
     /// Request dismissal. The popup remains mounted during the exit.
@@ -62,7 +123,7 @@ impl TooltipState {
     /// True while entering, open or animating out.
     pub fn is_visible(self, ctx: &Context) -> bool {
         let id = self.key(ctx);
-        owner(ctx).is_some_and(|o| o.id == id)
+        owner(ctx, group_key(ctx, self.group)).is_some_and(|o| o.id == id)
     }
 
     /// The target state, excluding the exit transition.
@@ -76,38 +137,46 @@ impl TooltipState {
 #[derive(Clone, Copy)]
 struct Owner {
     id: Id,
+    priority: TooltipPriority,
+    until: Option<f64>,
     input: bool,
     acquired: u64,
     pass: u64,
 }
 
-fn group(ctx: &Context) -> Id {
-    Id::new(("miuix_active_tooltip", ctx.viewport_id()))
+fn group_key(ctx: &Context, group: Option<Id>) -> Id {
+    let key = Id::new(("miuix_active_tooltip", ctx.viewport_id()));
+    group.map_or(key, |group| key.with(group))
 }
 
 fn stored_owner(ctx: &Context, key: Id) -> Option<Owner> {
     ctx.data(|d| d.get_temp::<Option<Owner>>(key).flatten())
 }
 
-fn owner(ctx: &Context) -> Option<Owner> {
-    let key = group(ctx);
+fn owner(ctx: &Context, key: Id) -> Option<Owner> {
     let pass = ctx.cumulative_pass_nr();
     stored_owner(ctx, key).filter(|o| pass.wrapping_sub(o.pass) <= 1)
 }
 
-fn claim(ctx: &Context, id: Id, input: bool) -> bool {
-    let pass = ctx.cumulative_pass_nr();
-    let key = group(ctx);
+fn claim(ctx: &Context, key: Id, next: Owner, now: f64) -> bool {
+    let pass = next.pass;
     if let Some(previous) = stored_owner(ctx, key) {
-        // User input has priority over programmatic requests. Resolve
-        // simultaneous equal requests in layout order.
+        // The challenger may be laid out before an expired owner or one
+        // explicitly dismissed while both anchors were between passes.
         if pass.wrapping_sub(previous.pass) <= 1
-            && ((previous.input && !input)
-                || (previous.id != id && previous.acquired == pass && previous.input == input))
+            && previous.until.is_none_or(|deadline| now < deadline)
+            && (previous.priority > next.priority
+                || (previous.id != next.id
+                    && previous.acquired == pass
+                    && previous.priority == next.priority))
+            && !matches!(
+                ctx.data(|d| d.get_temp::<Command>(previous.id.with("request"))),
+                Some(Command::Dismiss)
+            )
         {
             return false;
         }
-        if previous.id != id {
+        if previous.id != next.id {
             // The outgoing anchor may already have drawn in this pass.
             let layer = LayerId::new(Order::Tooltip, previous.id);
             ctx.graphics_mut(|g| *g.entry(layer) = Default::default());
@@ -131,17 +200,7 @@ fn claim(ctx: &Context, id: Id, input: bool) -> bool {
             }
         }
     }
-    ctx.data_mut(|d| {
-        d.insert_temp(
-            key,
-            Some(Owner {
-                id,
-                pass,
-                acquired: pass,
-                input,
-            }),
-        )
-    });
+    ctx.data_mut(|d| d.insert_temp(key, Some(next)));
     true
 }
 
@@ -214,6 +273,7 @@ impl Motion {
 #[derive(Clone, Copy, Default)]
 pub(super) struct Runtime {
     pass: u64,
+    group: Option<Id>,
     hover: bool,
     focus: bool,
     popup_focus: bool,
@@ -282,8 +342,8 @@ impl Runtime {
     }
 
     pub fn save(mut self, ctx: &Context, id: Id) {
-        let key = group(ctx);
-        let mut active = owner(ctx).filter(|o| o.id == id);
+        let key = group_key(ctx, self.group);
+        let mut active = owner(ctx, key).filter(|o| o.id == id);
         if self.motion.running() {
             ctx.request_repaint();
         }
@@ -307,7 +367,11 @@ impl Runtime {
         }
         if let Some(mut o) = active {
             o.pass = self.pass;
-            o.input &= self.open();
+            if !self.open() {
+                o.input = false;
+                o.priority = TooltipPriority::Default;
+                o.until = None;
+            }
             // A recreated viewport restarts its pass counter. Retire ownership
             // with the runtime so a previous hover cannot veto a new request.
             store_popup_state(ctx, key, Some(o), [None; 2]);
@@ -392,6 +456,8 @@ impl Runtime {
             )
         });
         self.pass = ctx.cumulative_pass_nr();
+        self.group = options.state.and_then(|state| state.group);
+        let key = group_key(ctx, self.group);
         if std::mem::take(&mut self.release_transform) {
             ctx.set_transform_layer(
                 LayerId::new(Order::Tooltip, id),
@@ -420,7 +486,7 @@ impl Runtime {
         }
 
         let animate = ui.style().animation_time > 0.;
-        let owns = owner(ctx).is_some_and(|o| o.id == id);
+        let owns = owner(ctx, key).is_some_and(|o| o.id == id);
         if !owns {
             self.retire(ctx);
             self.motion.sample = now;
@@ -446,21 +512,47 @@ impl Runtime {
             false
         };
         let by_input = enabled && options.visible.is_none() && (entered || long_touch);
-        let explicit = match command {
-            Some(Command::Show(duration)) => Some(duration),
-            _ if keyboard => Some(None),
-            _ => None,
-        };
+        let explicit = matches!(command, Some(Command::Show(..))) || keyboard;
         let dismiss = matches!(command, Some(Command::Dismiss)) || options.visible == Some(false);
-        if !dismiss && (controlled || by_input || explicit.is_some()) && claim(ctx, id, by_input) {
-            self.motion.target(true, now);
-            self.deadline = explicit
-                .filter(|_| !by_input)
-                .and_then(|duration| {
-                    duration
-                        .or_else(|| (!options.persistent).then_some(Duration::from_millis(1500)))
-                })
-                .map(|duration| now + duration.as_secs_f64());
+        if !dismiss && (controlled || by_input || explicit) {
+            let (requested, duration) = match command {
+                Some(Command::Show(priority, duration)) => (priority, duration),
+                _ => (TooltipPriority::Default, None),
+            };
+            // A simultaneous hover outranks a normal timed show. An explicit
+            // higher priority remains independent of automatic input triggers.
+            let input = by_input && requested == TooltipPriority::Default;
+            let priority = if input {
+                TooltipPriority::UserInput
+            } else {
+                requested
+            };
+            let until = if input || !explicit {
+                None
+            } else {
+                duration
+                    .or_else(|| {
+                        (!options.persistent && priority != TooltipPriority::UserInput)
+                            .then_some(Duration::from_millis(1500))
+                    })
+                    .map(|duration| now + duration.as_secs_f64())
+            };
+            let next = Owner {
+                id,
+                priority,
+                until,
+                input,
+                pass: self.pass,
+                acquired: self.pass,
+            };
+            if claim(ctx, key, next, now) {
+                self.motion.target(true, now);
+                // TooltipStateImpl releases PreventUserInput's mutex on the
+                // implicit timeout, but its finally block skips dismissal.
+                self.deadline = until.filter(|_| {
+                    duration.is_some() || priority != TooltipPriority::PreventUserInput
+                });
+            }
         }
         if self.open() {
             let outside = press.is_some_and(|pos| {
@@ -474,11 +566,13 @@ impl Runtime {
                 || (options.visible.is_none()
                     && !options.persistent
                     && left
-                    && self.deadline.is_none())
+                    && self.deadline.is_none()
+                    && owner(ctx, key)
+                        .is_some_and(|o| o.input || o.priority == TooltipPriority::Default))
                 || (!enabled
                     && options.visible.is_none()
-                    && explicit.is_none()
-                    && owner(ctx).is_some_and(|o| o.input))
+                    && !explicit
+                    && owner(ctx, key).is_some_and(|o| o.input))
             {
                 if (back || dismiss) && !outside {
                     self.restore_focus(anchor);

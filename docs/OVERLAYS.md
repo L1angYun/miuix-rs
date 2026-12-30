@@ -6,7 +6,7 @@
 
 ## 对话框和底部面板背景
 
-[Dialog::surface](../src/dialog.rs#L526) 和 [BottomSheet::surface](../src/sheets.rs#L337) 接收绘制回调，返回的 `Shape` 放在内容后面。在应用状态里保存 `Panels::default()`，每帧调用 `panels.show(ui)`。`Some(true)` 表示打开，`Some(false)` 表示正在关闭。收到 `finished` 后恢复为 `None`，空闲时不再构造绘制回调。
+[Dialog::surface](../src/dialog.rs#L529) 和 [BottomSheet::surface](../src/sheets.rs#L348) 接收绘制回调，返回的 `Shape` 放在内容后面。在应用状态里保存 `Panels::default()`，每帧调用 `panels.show(ui)`。`Some(true)` 表示打开，`Some(false)` 表示正在关闭。收到 `finished` 后恢复为 `None`，空闲时不再构造绘制回调。
 
 ```rust
 use miuix::{
@@ -68,17 +68,17 @@ impl Panels {
 }
 ```
 
-- [DialogSurfaceScope](../src/dialog.rs#L76) 的 `rect` 已包含平移和缩放，按布局点给出的圆角还需乘以 `scale`。动画退场复用最后一次内容和绘制回调，继续传入当帧的缩放与遮罩。回调要求 `Fn + Send + Sync + 'static`，用到纹理时应持有其句柄。[退场测试](../src/dialog/tests.rs#L2043)也覆盖预测返回。
-- [BottomSheet::surface](../src/sheets.rs#L337) 使用 `FnMut`。每次绘制可见面板时，回调收到一个连续的屏幕矩形。同一帧重新布局时可能再次调用。上拉手柄时，[绘制范围](../src/sheets/interaction_tests.rs#L580)延伸到客户区底部或键盘上沿，`BottomSheetResponse::rect` 仍只包含标题区和正文。
+- [DialogSurfaceScope](../src/dialog.rs#L76) 的 `rect` 已包含平移和缩放，按布局点给出的圆角还需乘以 `scale`。动画退场复用最后一次内容和绘制回调，继续传入当帧的缩放与遮罩。回调要求 `Fn + Send + Sync + 'static`，用到纹理时应持有其句柄。[退场测试](../src/dialog/tests.rs#L2138)也覆盖预测返回。
+- [BottomSheet::surface](../src/sheets.rs#L348) 使用 `FnMut`。每次绘制可见面板时，回调收到一个连续的屏幕矩形。同一帧重新布局时可能再次调用。上拉手柄时，[绘制范围](../src/sheets/interaction_tests.rs#L580)延伸到客户区底部或键盘上沿，`BottomSheetResponse::rect` 仍只包含标题区和正文。
 - 两种回调的 `scrim_color` 都是当前窗口遮罩色，关闭调暗时为透明。宿主已绘制遮罩，例中无需重复叠加。返回 `Shape::Noop` 会留空背景，点击范围和返回操作仍由宿主管理。[GlassDialog](../src/glass_dialog.rs#L445) 和 [GlassBottomSheet](../src/glass_bottom_sheet.rs#L97) 的同名方法接收专用表面对象。
 
 ## 窗口底部面板与分段补绘
 
 ### 从旧版 `surface` 升级
 
-如果背景是连续的纯色、渐变或纹理，保留 `.surface(...)`，移除 `is_overscroll` 分支。此时 [`corner_radius`](../src/sheets.rs#L60) 是配置值，`is_overscroll` 始终为假。上游 2cbbe81 [创建作用域时也传入 false](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/layout/BottomSheetContentLayout.kt#L364-L366)，上拉时[增加背景高度](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/layout/BottomSheetContentLayout.kt#L1136-L1139)。
+如果背景是连续的纯色、渐变或纹理，保留 `.surface(...)`，移除 `is_overscroll` 分支。此时 [`corner_radius`](../src/sheets.rs#L60) 是配置值，`is_overscroll` 始终为假。上游 41c8573 [创建作用域时也传入 false](https://github.com/compose-miuix-ui/miuix/blob/41c857342915a4e418bf5b10509eb60c661af080/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/layout/BottomSheetContentLayout.kt#L364-L366)，上拉时[增加背景高度](https://github.com/compose-miuix-ui/miuix/blob/41c857342915a4e418bf5b10509eb60c661af080/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/layout/BottomSheetContentLayout.kt#L1136-L1139)。
 
-如果旧回调依赖主体的原始高度，或要给底部补绘条单独着色，请改用 [`.surface_with_overscroll(...)`](../src/sheets.rs#L349)。主体的圆角会按尺寸收紧。只有露出可见的补绘条时，才会[单独传入它的矩形](../src/sheets/interaction_tests.rs#L508)，此时 `is_overscroll` 为真，圆角为零。直接填充即可，描边会在接缝处多画一条线。
+如果旧回调依赖主体的原始高度，或要给底部补绘条单独着色，请改用 [`.surface_with_overscroll(...)`](../src/sheets.rs#L360)。主体的圆角会按尺寸收紧。只有露出可见的补绘条时，才会[单独传入它的矩形](../src/sheets/interaction_tests.rs#L508)，此时 `is_overscroll` 为真，圆角为零。直接填充即可，描边会在接缝处多画一条线。
 
 ### 独立示例
 
@@ -125,7 +125,7 @@ pub fn downloads(ui: &mut Ui, open: &mut bool) {
 ### 裁剪和输入
 
 - [窗口圆角](../src/sheets/host_tests.rs#L526)裁剪遮罩和同层网格。自定义 GPU 绘制回调只得到[矩形裁剪](../src/material/clip.rs#L138-L175)，曲线裁剪和子控件的精确命中需自行处理，可用 `frame.outline(ui.ctx().screen_rect())` 取得轮廓。
-- [圆角外](../src/sheets/host_tests.rs#L701-L749)不能开始拖动手柄或用滚轮滚动正文，已在框内开始的拖动可继续。允许关闭时，点击[窗口框架的留白](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/window/WindowComponentHost.kt#L134-L139)可关闭面板。被取消的触摸、[面板外边距与键盘留白](../src/sheets/host_tests.rs#L752-L836)、[上拉补绘条](../src/sheets/interaction_tests.rs#L670)都不会触发外部点击关闭。
+- [圆角外](../src/sheets/host_tests.rs#L701-L749)不能开始拖动手柄或用滚轮滚动正文，已在框内开始的拖动可继续。允许关闭时，点击[窗口框架的留白](https://github.com/compose-miuix-ui/miuix/blob/41c857342915a4e418bf5b10509eb60c661af080/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/window/WindowComponentHost.kt#L134-L139)可关闭面板。被取消的触摸、[面板外边距与键盘留白](../src/sheets/host_tests.rs#L752-L836)、[上拉补绘条](../src/sheets/interaction_tests.rs#L670)都不会触发外部点击关闭。
 - 用 Tab 切换到屏幕外的正文按钮时，面板会[滚动到新焦点](../src/sheets/host_tests.rs#L272)。之后手动滚动不会被原焦点拉回。
 
 ## 锚点列表与退场
@@ -283,12 +283,12 @@ impl SettingsSearch {
 
 ### 样式与单位
 
-- [搜索浮层](../src/glass_search.rs#L475)的输入框和取消按钮共用一套样式。`edge_stroke(None)` 和 `shadow_style(None)` 分别关闭描边和阴影。`stroke(true)` 恢复随主题变化的 Middle 描边，`shadow(true)` 恢复 Float 阴影。同一项以后一次设置为准。混合方式独立设置，默认是加法 `Plus`，示例用源覆盖 `SrcOver`。
+- [搜索浮层](../src/glass_search.rs#L477)的输入框和取消按钮共用一套样式。`edge_stroke(None)` 和 `shadow_style(None)` 分别关闭描边和阴影。`stroke(true)` 恢复随主题变化的 Middle 描边，`shadow(true)` 恢复 Float 阴影。同一项以后一次设置为准。混合方式独立设置，默认是加法 `Plus`，示例用源覆盖 `SrcOver`。
 - [描边宽度和斜面宽度](../src/glass_effect/light.rs#L98)使用 egui 逻辑点。[阴影的偏移和半径](../src/glass_effect/geometry.rs#L203)使用三倍设计单位。示例在完全展开时下移 4 点，向外延伸 12 点。取消按钮的阴影随按钮缩放，不扩大点击范围。
-- [玻璃弹出菜单](../src/glass_popup.rs#L769)通过 `surface(GlassSurface::new().edge_stroke(edge).shadow_style(shadow))` 传入样式。[GlassSurface](../src/material.rs#L251) 的布尔开关会保留已设的自定义值，重新开启时继续使用。菜单描边使用加法混合。
+- [玻璃弹出菜单](../src/glass_popup.rs#L771)通过 `surface(GlassSurface::new().edge_stroke(edge).shadow_style(shadow))` 传入样式。[GlassSurface](../src/material.rs#L251) 的布尔开关会保留已设的自定义值，重新开启时继续使用。菜单描边使用加法混合。
 
 ### 滚动与采样
 
 省略滚动阈值时，只要启用模糊并提供纹理，就会应用玻璃样式。若设置 `scroll_material_threshold(8.)`，每帧还要通过 `scroll_offset` 传入滚动距离，超过 8 个逻辑点才开始切换。关闭模糊也会关闭两处玻璃装饰。
 
-稳定时会[复用网格](../src/glass_search/pill.rs#L98)，光源、阴影、混合方式或采样范围变化后重新生成。缓存不会替宿主更新纹理像素。若渲染器在绘制时截取结果，使用 [backdrop_capture](../src/glass_search.rs#L434) 标出两处共用的采样位置，避免将顶端渐变和已绘制的阴影再次采入。
+稳定时会[复用网格](../src/glass_search/pill.rs#L98)，光源、阴影、混合方式或采样范围变化后重新生成。缓存不会替宿主更新纹理像素。若渲染器在绘制时截取结果，使用 [backdrop_capture](../src/glass_search.rs#L436) 标出两处共用的采样位置，避免将顶端渐变和已绘制的阴影再次采入。

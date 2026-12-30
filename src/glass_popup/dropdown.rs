@@ -540,14 +540,18 @@ impl<'a> MenuRows<'a> {
         let text_height = title_height + summary_height;
         let height = row_height(ppp, item, arrow.is_some(), text_height);
         let (auto_id, r) = ui.allocate_space(vec2(ui.available_width(), height));
-        if id.is_none()
-            && let Some(probe) = super::item::RowProbe::get(ui)
-        {
+        let probe = if id.is_none() {
+            super::item::RowProbe::get(ui)
+        } else {
+            None
+        };
+        if let Some(probe) = probe {
             probe.observe(r.bottom(), || {
                 let slots = Slots::new(ppp, item, arrow.is_some());
                 intrinsic(ui, item.data, styles, &slots)
             });
         }
+        let label_layer = probe.and_then(|p| p.label_layer.get()).copied();
         let press = r.shrink2(vec2(dp(7.), 0.));
         // A background recording paints the original colors without
         // publishing focus targets or duplicate menu semantics.
@@ -623,6 +627,17 @@ impl<'a> MenuRows<'a> {
             let galley = painter.layout_job(job);
             let x = start - if rtl { galley.size().x } else { 0. };
             let origin = pos2(x, top) + style.galley_offset(ui, &galley);
+            if let Some(layer) = label_layer
+                && crate::typography::mask::popup_title(
+                    &text_painter,
+                    &galley,
+                    origin,
+                    color,
+                    layer,
+                )
+            {
+                return;
+            }
             paint_galley(&text_painter, origin, galley, color);
         };
         let top = slot_top(text_height);

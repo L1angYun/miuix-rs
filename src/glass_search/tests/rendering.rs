@@ -4,6 +4,62 @@ use super::*;
 use crate::theme::Palette;
 
 #[test]
+fn clear_restarts_the_empty_caret_at_release_without_moving_the_ime() {
+    for (released, blink) in [(1.65, true), (2.15, true), (2.15, false)] {
+        let ctx = Context::default();
+        Palette::LIGHT.apply(&ctx);
+        ctx.style_mut(|s| {
+            s.animation_time = 0.;
+            s.visuals.text_cursor.blink = blink;
+        });
+        let mut query = String::new();
+        let mut open = true;
+        let mut draw = |delta, events| {
+            let mut clear = None;
+            let mut input = raw(events);
+            input.time = Some(released + delta);
+            let out = ctx.run(input, |ctx| {
+                let r = GlassSearchOverlay::new("clear-blink")
+                    .show(ctx, &mut open, &mut query, |_, _| ())
+                    .unwrap();
+                clear = r.clear.map(|r| r.rect.center());
+            });
+            let visible = out.shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::LineSegment { stroke, .. } if stroke.color == Palette::LIGHT.primary
+            ));
+            (
+                visible,
+                clear,
+                out.platform_output.ime.map(|o| o.cursor_rect),
+            )
+        };
+        draw(-0.4, vec![]);
+        draw(-0.3, vec![]);
+        let pos = draw(-0.2, vec![Event::Text("x".into())]).1.unwrap();
+        let pointer = |pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        draw(-0.1, vec![Event::PointerMoved(pos), pointer(true)]);
+        draw(0., vec![pointer(false)]);
+        let (visible, clear, ime) = draw(0.05, vec![]);
+        assert!(visible && clear.is_none() && ime.is_some());
+        // An arrow at the start of an empty line changes no selection.
+        assert!(draw(0.35, vec![key(Key::ArrowLeft)]).0);
+        assert_eq!(draw(0.48, vec![]), (true, None, ime));
+        assert_eq!(draw(0.60, vec![]), (!blink, None, ime));
+        assert_eq!(draw(0.96, vec![]), (!blink, None, ime));
+        assert_eq!(draw(1.05, vec![]), (true, None, ime));
+        let (visible, clear, _) = draw(1.6, vec![Event::Ime(ImeEvent::Commit("米".into()))]);
+        assert!(visible && clear.is_some());
+        assert!(draw(1.7, vec![]).0);
+        assert_eq!(query, "米");
+    }
+}
+
+#[test]
 fn the_weighted_hint_wraps_and_recovers_immediately_on_delete_and_clear() {
     let ctx = Context::default();
     ctx.style_mut(|s| s.animation_time = 0.);

@@ -156,6 +156,7 @@ const PROBE: &str = "miuix.glass.popup.rows";
 
 pub(super) struct RowProbe {
     rtl: bool,
+    pub(super) label_layer: std::sync::OnceLock<egui::emath::TSTransform>,
     measure_width: bool,
     top: f32,
     count: AtomicUsize,
@@ -172,6 +173,7 @@ impl RowProbe {
     ) -> (R, Vec2) {
         let probe = Self {
             rtl,
+            label_layer: Default::default(),
             measure_width,
             top: ui.cursor().top(),
             count: AtomicUsize::new(0),

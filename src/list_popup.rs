@@ -54,6 +54,31 @@ use egui::{
     vec2,
 };
 
+// A smaller viewport can clip a focused row without changing focus. Only
+// follow a row that was visible, so resizing does not undo manual scrolling.
+pub(crate) fn keep_popup_focus_visible(ui: &Ui) {
+    let Some(id) = ui.memory(|m| m.focused()) else {
+        return;
+    };
+    let layer = ui.layer_id();
+    let target = ui.ctx().viewport(|vp| {
+        let old = vp.prev_pass.widgets.get(id)?;
+        let row = vp.this_pass.widgets.get(id)?;
+        (row.enabled
+            && row.layer_id == layer
+            && old.interact_rect.contains(old.rect.center())
+            && !row.interact_rect.contains_rect(row.rect))
+        .then_some(row.rect)
+    });
+    if let Some(rect) = target {
+        ui.scroll_to_rect(rect, None);
+        if ui.style().animation_time <= 0. {
+            ui.ctx()
+                .request_discard("Show focused popup row after resize");
+        }
+    }
+}
+
 pub(crate) fn present(anchor: &Response) -> bool {
     let key = viewport_key(
         &anchor.ctx,
@@ -110,7 +135,8 @@ pub struct ListPopup<'a> {
 
 impl<'a> ListPopup<'a> {
     /// Carry the owner's corners and reading direction across the detached UI.
-    /// [Self::window] also inherits [crate::WindowComponentFrame] bounds.
+    /// Both overlay and window placement respect [crate::WindowComponentFrame]
+    /// insets. An overlay's backdrop still covers its entire host.
     pub fn new_in(ui: &Ui, anchor: &'a Response) -> Self {
         Self {
             corners: Squircle::of(ui),
@@ -253,12 +279,10 @@ impl<'a> ListPopup<'a> {
     }
 
     pub(crate) fn content_bounds(&self) -> Rect {
-        self.window_frame
-            .filter(|_| self.window)
-            .map_or(self.bounds, |frame| {
-                self.bounds
-                    .intersect(frame.bounds(self.anchor.ctx.screen_rect()))
-            })
+        self.window_frame.map_or(self.bounds, |frame| {
+            self.bounds
+                .intersect(frame.bounds(self.anchor.ctx.screen_rect()))
+        })
     }
 
     pub(crate) fn host(&self) -> Host {
@@ -352,9 +376,11 @@ impl<'a> ListPopup<'a> {
         limit_rows: bool,
         content: impl FnOnce(&mut Ui, &mut Option<Vec2>) -> R,
     ) -> Option<InnerResponse<R>> {
-        self.bounds = self.content_bounds();
         let ctx = &self.anchor.ctx;
+        // ListPopupLayout intersects the frame with the host only for
+        // placement. Its outside-tap target still fills the scaffold.
         let host = self.host();
+        self.bounds = self.content_bounds();
         let id = host.id;
         let key = viewport_key(ctx, id.with("miuix.list"));
         let layer = host.layer;
@@ -375,7 +401,9 @@ impl<'a> ListPopup<'a> {
         let now = ctx.input(|i| i.time);
         let animate = ctx.style().animation_time > 0.;
         let was_visible = state.motion.open;
-        let allowed = self.anchor.enabled() && self.bounds.is_positive();
+        let has_room = self.bounds.is_positive();
+        let allowed =
+            self.anchor.enabled() && (has_room || (!host.window && host.bounds.is_positive()));
         let external_close = requested == Some(false) && !clicked;
         let mut dismiss_requested = false;
         let mut corner_tap = false;
@@ -397,10 +425,11 @@ impl<'a> ListPopup<'a> {
                 if corner_tap {
                     return !ctx.input(crate::controls::pointer_cancelled);
                 }
-                state.picture.as_ref().is_some_and(|picture| {
-                    !self.bounds.contains(p)
-                        || !picture.layout.reveal(state.motion.values().0).1.contains(p)
-                })
+                !has_room
+                    || state.picture.as_ref().is_some_and(|picture| {
+                        !self.bounds.contains(p)
+                            || !picture.layout.reveal(state.motion.values().0).1.contains(p)
+                    })
             });
             if back || outside {
                 if controlled {
@@ -428,7 +457,25 @@ impl<'a> ListPopup<'a> {
             host.keep_open(ctx);
             state.motion.update(now, true, self.back, animate);
             let mut measured = state.first_eight.take().filter(|_| limit_rows);
-            if let Some((out, close)) =
+            if !has_room {
+                // The frame can temporarily cover a whole local scaffold.
+                // Keep its pointer barrier, but don't measure or focus rows.
+                // Unlike Popup::show, this bare Ui has no Area covering the
+                // press. The sheet below can promote its Area on pointer-down
+                // even though the blocker won the hit. Keep the active popup
+                // above it for the next drag, without promoting a covered one.
+                if !was_open || (ctx.input(|i| i.pointer.any_pressed()) && host.takes_back(ctx)) {
+                    ctx.move_to_top(layer);
+                }
+                ctx.set_transform_layer(layer, TSTransform::IDENTITY);
+                host.release_focus(self.anchor, None, false);
+                let blocker = Ui::new(
+                    ctx.clone(),
+                    layer.id.with("backdrop"),
+                    egui::UiBuilder::new().layer_id(layer).max_rect(host.bounds),
+                );
+                crate::menus::block_popup_background(&blocker, id, host.bounds);
+            } else if let Some((out, close)) =
                 self.layout(host, &mut state, measured.map(|size| size.y), |ui| {
                     // Controlled menus still render on a dismissal request.
                     // A clipped row must not also consume the frame tap.
@@ -474,7 +521,9 @@ impl<'a> ListPopup<'a> {
             } else if ctx.layer_transform_to_global(layer).is_some() {
                 ctx.set_transform_layer(layer, TSTransform::IDENTITY);
             }
-            state.picture.as_ref()?;
+            if state.picture.is_none() && state.motion.finished() {
+                return None;
+            }
             host.release_focus(self.anchor, None, controlled && was_visible && allowed);
             if (was_open || response.is_some())
                 && allowed
@@ -500,16 +549,13 @@ impl<'a> ListPopup<'a> {
         if self.window && self.bounds.is_positive() {
             crate::menus::request_window(ctx);
         }
-        if let Some(picture) = &mut state.picture {
-            if response.is_none() {
-                picture.rows.refresh(ctx);
-            }
-            // Replay in host coordinates so the compositor, dim and retained
-            // exit drawing are independent of the live hit-test transform.
-            let replay = LayerId::new(layer.order, layer.id.with("list.picture"));
-            ctx.set_sublayer(layer, replay);
-            picture.paint(ctx, replay, &self, &state.motion);
+        if has_room
+            && response.is_none()
+            && let Some(picture) = &mut state.picture
+        {
+            picture.rows.refresh(ctx);
         }
+        state.paint(ctx, host, &self);
         if state.motion.moving() {
             ctx.request_repaint();
         }
@@ -553,6 +599,13 @@ impl<'a> ListPopup<'a> {
             max.y = height.clamp(constraints.min.y, max.y);
             expected.y = max.y;
         }
+        // A dropdown keeps its focused row across host resizes. The row's
+        // gained_focus hook won't run again when the viewport gets shorter.
+        // Leave custom content and ordinary user scrolling in control.
+        let shrank = self.measured_size.is_some()
+            && state.picture.as_ref().is_some_and(|old| {
+                self.bounds.height() < old.rows.host.height() && max.y < old.layout.rect.height()
+            });
         // Only the previous measured position is provisional. Never run a
         // caller's provider with egui's estimated width or its sizing fallback.
         let layout = match (self.provider, state.custom_origin) {
@@ -610,11 +663,16 @@ impl<'a> ListPopup<'a> {
                         if self.rtl {
                             builder = builder.ui_stack_info(crate::menus::direction_info(true));
                         }
-                        if let Some(frame) = self.window_frame.filter(|_| self.window) {
+                        if let Some(frame) = self.window_frame {
                             builder.ui_stack_info = frame.attach(builder.ui_stack_info);
                         }
-                        ui.scope_builder(self.corners.attach(builder), content)
-                            .inner
+                        let inner = ui
+                            .scope_builder(self.corners.attach(builder), content)
+                            .inner;
+                        if shrank && ui.is_enabled() && !ui.will_parent_close() {
+                            keep_popup_focus_visible(ui);
+                        }
+                        inner
                     });
                 paint_thumb(ui, &scroll, palette.on_surface, self.rtl);
                 (
@@ -663,6 +721,7 @@ impl<'a> ListPopup<'a> {
         }
         let previous = state.picture.take().map(|p| p.rows);
         state.picture = Some(Picture {
+            anchor,
             layout: MenuLayout::resolve(anchor, area),
             scroll,
             surface,
@@ -689,6 +748,7 @@ struct State {
 
 #[derive(Clone)]
 struct Picture {
+    anchor: Rect,
     layout: MenuLayout,
     scroll: Id,
     surface: Color32,
@@ -697,13 +757,13 @@ struct Picture {
 }
 
 impl Picture {
-    fn reveal(&self, popup: &ListPopup<'_>, progress: f32) -> (TSTransform, Rect) {
-        if self.rows.host == popup.bounds {
+    fn reveal_exit(&self, popup: &ListPopup<'_>, progress: f32) -> (TSTransform, Rect) {
+        // ListPopupLayout still observes its parent while the inert rows
+        // fade. Scrolling can move the anchor without resizing the host.
+        let anchor = MenuPlacement::for_popup(popup.anchor, popup.provider).anchor();
+        if self.rows.host == popup.bounds && (popup.provider.is_some() || anchor == self.anchor) {
             return self.layout.reveal(progress);
         }
-        // During dismissal there is no live layout. Resolve the pivot again
-        // against the current anchor, then map the original rows and clips.
-        let anchor = MenuPlacement::for_popup(popup.anchor, popup.provider).anchor();
         let area = self.layout.rect;
         let fit = fit_recording(area.size(), popup.bounds.size());
         let size = area.size() * fit;
@@ -730,21 +790,42 @@ impl Picture {
         let (reveal, visible) = layout.reveal(progress);
         (reveal * place, visible)
     }
+}
 
-    fn paint(&self, ctx: &Context, layer: LayerId, popup: &ListPopup<'_>, motion: &Motion) {
+impl State {
+    fn paint(&self, ctx: &Context, host: Host, popup: &ListPopup<'_>) {
         let bounds = popup.bounds;
-        if !bounds.is_positive() {
+        let dim_bounds = if host.window { bounds } else { host.bounds };
+        if !dim_bounds.is_positive() {
             return;
         }
-        let (progress, alpha, dim_alpha) = motion.values();
-        let mut painter = ctx.layer_painter(layer).with_clip_rect(bounds);
+        // Replay independently of the live hit-test transform. Only a native
+        // WindowComponentHost clips the dim layer to the client rectangle.
+        let layer = LayerId::new(host.layer.order, host.layer.id.with("list.picture"));
+        ctx.set_sublayer(host.layer, layer);
+        let (progress, alpha, dim_alpha) = self.motion.values();
+        let mut painter = ctx.layer_painter(layer).with_clip_rect(dim_bounds);
         if popup.dim && dim_alpha > 0. {
-            painter.rect_filled(bounds, 0., self.dim.gamma_multiply(dim_alpha));
+            let dim = self.picture.as_ref().map_or_else(
+                || {
+                    Colors::installed_in(ctx)
+                        .unwrap_or_else(|| Colors::fixed(ctx.style().visuals.dark_mode))
+                        .window_dimming
+                },
+                |picture| picture.dim,
+            );
+            painter.rect_filled(dim_bounds, 0., dim.gamma_multiply(dim_alpha));
         }
-        if progress <= 0. || alpha <= 0. {
+        let Some(picture) = &self.picture else { return };
+        if !bounds.is_positive() || progress <= 0. || alpha <= 0. {
             return;
         }
-        let (transform, visible) = self.reveal(popup, progress);
+        painter.shrink_clip_rect(bounds);
+        let (transform, visible) = if self.motion.open {
+            picture.layout.reveal(progress)
+        } else {
+            picture.reveal_exit(popup, progress)
+        };
         let scale = transform.scaling;
         let filter = crate::menus::popup_filter(ctx);
         let start = painter.add(Shape::Noop);
@@ -759,10 +840,10 @@ impl Picture {
         let clip = filter.as_ref().map(|_| path.clone());
         painter.add(Shape::convex_polygon(
             path,
-            self.surface,
+            picture.surface,
             egui::Stroke::NONE,
         ));
-        replay_rows(&painter, &self.rows.shapes, visible, transform);
+        replay_rows(&painter, &picture.rows.shapes, visible, transform);
         if let (Some(filter), Some(clip)) = (filter, clip) {
             filter(&painter, start, &clip, alpha);
         }

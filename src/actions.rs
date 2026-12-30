@@ -188,7 +188,9 @@ fn fitted_edge(size: f32, available: Vec2) -> f32 {
     size.min(available.x).min(available.y).max(0.0)
 }
 
-/// Animated overlay for a custom egui press target.
+/// Animated overlay for a press target. Use [crate::Button::indication_style]
+/// or [crate::Surface::indication_style] to override an existing control's
+/// theme tint. For a custom target use [Self::overlay].
 ///
 /// Sample once per frame with the target's own response. Paint the result
 /// between the background and content. A successful release retains the
@@ -298,6 +300,21 @@ pub(crate) enum IndicationSource {
 impl Indication {
     pub(crate) fn overlay(ui: &Ui, response: &Response, held: bool, p: Palette) -> Color32 {
         Self::sample(ui, response, p, IndicationSource::Button { held }).0
+    }
+
+    // A style changes only the ink and target alpha. Both routes use
+    // sample_style with the same response id, hold and animation state.
+    pub(crate) fn overlay_with_style(
+        ui: &Ui,
+        response: &Response,
+        held: bool,
+        palette: Palette,
+        style: Option<MiuixIndication>,
+    ) -> Color32 {
+        match style {
+            Some(style) => style.overlay(ui, response, held),
+            None => Self::overlay(ui, response, held, palette),
+        }
     }
 
     pub(crate) fn overlay_with_hover(
@@ -434,9 +451,14 @@ impl Indication {
         ];
         if let Some(i) = (0..4).find(|&i| s.active[i] != active[i]) {
             if !matches!(source, IndicationSource::Button { .. }) {
-                // Start at play time zero. Preserve velocity without
-                // integrating time from before the new interaction.
+                // Start at play time zero, without integrating the previous interval.
                 s.motion.frame = Some(frame);
+            }
+            if dragging && i == 0 && !active[0] {
+                // The switch thumb cancels the track press. MiuixIndication
+                // cancels its animation job before starting PressExitSpring
+                // at the current alpha, without the incoming press velocity.
+                s.motion.velocity = Vec2::ZERO;
             }
             s.spring = match (i < 2, active[i]) {
                 (true, true) => (0.99, 0.15),

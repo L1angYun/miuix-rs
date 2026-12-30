@@ -96,6 +96,45 @@ fn disabling_a_pressed_standalone_choice_cancels_that_press() {
 }
 
 #[test]
+fn cancelled_touch_does_not_leave_a_mouse_highlight_on_the_choice() {
+    let ctx = Context::default();
+    let draw = |events| {
+        let mut hit = None;
+        let out = frame(&ctx, events, |ui| {
+            hit = Some(ui.add(DropdownRow::new("Choice")));
+        });
+        let tint = out.shapes.iter().find_map(|s| match &s.shape {
+            Shape::Path(p) if p.closed => Some(p.fill.a()),
+            _ => None,
+        });
+        (hit.unwrap(), tint)
+    };
+    let pos = draw(vec![]).0.rect.center();
+    let touch = |phase| Event::Touch {
+        device_id: egui::TouchDeviceId(1),
+        id: egui::TouchId(1),
+        phase,
+        pos,
+        force: None,
+    };
+    let (_, tint) = draw(vec![
+        touch(egui::TouchPhase::Start),
+        Event::PointerMoved(pos),
+        button(pos, true),
+    ]);
+    assert_eq!(tint, Some(26));
+    let (hit, tint) = draw(vec![
+        touch(egui::TouchPhase::Cancel),
+        button(pos, false),
+        Event::PointerGone,
+    ]);
+    assert!(!hit.clicked() && !hit.is_pointer_button_down_on());
+    assert_eq!(tint, None);
+    assert_eq!(draw(vec![Event::PointerMoved(pos)]).1, Some(14));
+    assert_eq!(draw(vec![Event::WindowFocused(false)]).1, None);
+}
+
+#[test]
 fn standalone_submenu_activates_on_the_logical_forward_arrow() {
     for rtl in [false, true] {
         let ctx = Context::default();

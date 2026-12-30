@@ -344,6 +344,7 @@ pub struct Gpu {
     queue: wgpu::Queue,
     renderer: Renderer,
     pub(crate) generation: std::sync::Arc<miuix::RenderDevice>,
+    shaders: std::sync::Arc<crate::shader::Target>,
     blur: Option<blur::Blur>,
     #[cfg(feature = "demo")]
     about: about::Cache,
@@ -416,6 +417,7 @@ impl Gpu {
         });
         let renderer = Renderer::new(&device, format, None, 1, false);
         Ok(Self {
+            shaders: crate::shader::Target::new(&device, &queue, format, &generation),
             generation,
             #[cfg(feature = "demo")]
             surface_timing: None,
@@ -447,6 +449,7 @@ impl Gpu {
             self.png_targets = None;
         }
         self.captures.clear();
+        self.shaders.release();
         if let Some(mut blur) = self.blur.take() {
             blur.release(&mut self.renderer);
         }
@@ -455,11 +458,16 @@ impl Gpu {
         Err("Graphics device lost".into())
     }
 
+    pub(crate) fn install(&self, ctx: &egui::Context) {
+        self.generation.install(ctx);
+        self.shaders.install(ctx);
+    }
+
     /// Create an egui context registered with this renderer's device generation.
     #[cfg(any(test, feature = "demo"))]
     pub fn context(&self) -> egui::Context {
         let ctx = egui::Context::default();
-        self.generation.install(&ctx);
+        self.install(&ctx);
         // The demo installs these in Gallery::new. A runtime-only host has
         // no gallery and still needs isolated popup layers on both surfaces.
         #[cfg(not(feature = "demo"))]
@@ -1053,6 +1061,8 @@ fn reaches_clip(job: &egui::ClippedPrimitive, padded: egui::Rect) -> bool {
 
 #[cfg(all(test, feature = "demo"))]
 mod material_tests;
+#[cfg(test)]
+mod shader_tests;
 
 #[cfg(test)]
 mod tests {

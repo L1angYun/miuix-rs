@@ -494,6 +494,17 @@ impl Atlas {
         if !at.clip.intersects(rect) {
             return Some(Lookup::Outside);
         }
+        // draw uses these exact pixel bounds. Probe copies so a failed scan
+        // never consumes shelf space, and retry normally on the next pass.
+        if self.pages.len() == LIMIT {
+            let size = [bounds.width() as usize, bounds.height() as usize];
+            if self.pages.iter().rev().all(|page| {
+                let mut shelf = page.shelf;
+                page.last_use == self.pass && shelf.allocate(size).is_none()
+            }) {
+                return None;
+            }
+        }
         if r.rasterizer.is_none() {
             r.rasterizer = desktop::Rasterizer::from_face(r.font.take()?, r.em);
         }
@@ -592,7 +603,7 @@ pub(in crate::typography) fn paint(
     line: &Arc<Galley>,
     fallback: Color32,
 ) -> Option<()> {
-    paint_at(painter, origin, line, fallback, None)
+    paint_at(painter, origin, line, fallback, None, None)
 }
 
 // A native editor has already painted its caret over a text command.
@@ -603,8 +614,19 @@ pub(super) fn paint_at(
     line: &Arc<Galley>,
     fallback: Color32,
     replace: Option<egui::layers::ShapeIdx>,
+    tinted_layer: Option<egui::emath::TSTransform>,
 ) -> Option<()> {
-    let emit = |mesh| {
+    let emit = |mut mesh: Arc<Mesh>, first: bool| {
+        // Keep reusable atlas geometry in source coordinates. Apply the
+        // layer only to the submitted mesh, before recording its identity.
+        if let Some(layer) = tinted_layer {
+            for vertex in &mut Arc::make_mut(&mut mesh).vertices {
+                vertex.pos = layer * vertex.pos;
+            }
+        }
+        if first {
+            crate::typography::labels::record(&mesh, line);
+        }
         let shape = egui::Shape::Mesh(mesh);
         if let Some(index) = replace {
             painter.set(index, shape);
@@ -613,6 +635,7 @@ pub(super) fn paint_at(
         }
     };
     let clip = painter.clip_rect();
+    let clip = tinted_layer.map_or(clip, |layer| layer.inverse() * clip);
     if painter.opacity() == 0. || !clip.is_positive() || !painter.is_visible() {
         return Some(());
     }
@@ -635,7 +658,7 @@ pub(super) fn paint_at(
     if !(8.0..=96.).contains(&em) || !origin.is_finite() {
         return None;
     }
-    let color = if fmt.color == Color32::PLACEHOLDER {
+    let color = if tinted_layer.is_some() || fmt.color == Color32::PLACEHOLDER {
         fallback
     } else {
         fmt.color
@@ -672,8 +695,7 @@ pub(super) fn paint_at(
             .ok()?
             .reuse(line, &metrics.data, color, at, painter.opacity());
         if let Some(mesh) = prepared {
-            crate::typography::labels::record(&mesh, line);
-            emit(mesh);
+            emit(mesh, true);
             return Some(());
         }
     }
@@ -767,17 +789,12 @@ pub(super) fn paint_at(
             },
         );
         drop(cache);
-        crate::typography::labels::record(&mesh, line);
-        emit(mesh);
+        emit(mesh, true);
         return Some(());
     }
     drop(cache);
     for (index, mesh) in meshes.into_iter().enumerate() {
-        let mesh = Arc::new(mesh);
-        if index == 0 {
-            crate::typography::labels::record(&mesh, line);
-        }
-        emit(mesh);
+        emit(Arc::new(mesh), index == 0);
     }
     Some(())
 }

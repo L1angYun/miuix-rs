@@ -45,15 +45,13 @@ class TouchGalleryTest(unittest.TestCase):
                 gallery.reference(f, Path("paths"), "light", paths=True)
 
     def test_paths_check_and_first_replay(self):
-        # Only exercise the archived 27b pair with its own pinned probe.
-        base = REPO / "target"
-        light, dark = base / "paths27-L", base / "paths27-D"
-        a, b = base / "paths2727b-L", base / "paths2727b-D"
+        # Use the same recording and replay directories as docs/GESTURES.md.
+        base = self.base
+        light, dark = (base / "paths-compose" / scene for scene in self.scenes)
+        a, b = (base / "paths-rust" / scene for scene in self.scenes)
         if not all((d / "manifest.json").exists() for d in (light, dark)):
-            self.skipTest("Requires previously captured paths27-L and paths27-D")
+            self.skipTest("Requires both Glass recordings in paths-compose")
         manifests = [json.loads((d / "manifest.json").read_text("utf8")) for d in (light, dark)]
-        if any(m["revision"] != f.capture.REVISION for m in manifests):
-            self.skipTest("Different upstream revision")
         args = ["--repo", str(REPO), "--paths"]
         with redirect_stdout(StringIO()) as out:
             gallery.main(args + ["--light", str(light), "--dark", str(dark), "--check"])
@@ -61,7 +59,7 @@ class TouchGalleryTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "--paths"):
             gallery.reference(f, light, "light")
         if not all((d / "metrics.json").exists() for d in (a, b)):
-            self.skipTest("Requires the two archived 27b replays")
+            self.skipTest("Requires both Glass replays in paths-rust")
         with patch.object(gallery, "write") as write, redirect_stdout(StringIO()):
             gallery.main(args + ["--light", str(light), str(a), "--dark", str(dark), str(b),
                                  "--output", str(base / "unused.html")])
@@ -75,9 +73,17 @@ class TouchGalleryTest(unittest.TestCase):
             self.assertEqual([i["frame"] for i in items if i["key"] == "catch"], [3, 13, 21, 111])
             self.assertIn("第 17 帧按下", data["touch"][theme]["redrag"]["contacts"])
             self.assertTrue(all(i["key"] in i["label"] for i in items))
-        self.assertEqual(data["trajectory"]["overall"]["mismatchFrames"], 14)
-        self.assertEqual(data["touch"]["dark"]["brake"]["firstMismatch"], 34)
-        self.assertIsNone(data["touch"]["light"]["brake"]["firstMismatch"])
+        # Compose can settle on different frames across runs. Count each pair
+        # independently of the viewer, which rebuilds its rows from the TSVs.
+        count = 0
+        for theme, replay in zip(("light", "dark"), (a, b), strict=True):
+            tracks = json.loads((replay / "metrics.json").read_text("utf8"))["cases"]
+            for name, track in tracks.items():
+                pairs = zip(track["compose"], track["rust"], strict=True)
+                misses = [i for i, (ref, actual) in enumerate(pairs, 3) if ref != actual]
+                count += len(misses)
+                self.assertEqual(data["touch"][theme][name]["firstMismatch"], misses[0] if misses else None)
+        self.assertEqual(data["trajectory"]["overall"]["mismatchFrames"], count)
 
     def test_self_contained_template(self):
         page = gallery.template(TOOLS)
@@ -93,12 +99,13 @@ class TouchGalleryTest(unittest.TestCase):
             subprocess.run(["node", "--check", "-"], input=script, encoding="utf8", check=True)
 
     def setUp(self):
-        self.light = REPO / "target/touch26L"
-        self.dark = REPO / "target/touch26D"
+        self.base = Path(os.environ.get("MIUIX_GESTURE_DATA", REPO / "target"))
+        self.scenes = ("light-glass", "dark-glass")
+        self.light, self.dark = (self.base / "touch-compose" / scene for scene in self.scenes)
 
     def references(self):
         if not all(p.exists() for p in (self.light, self.dark)):
-            self.skipTest("Requires previously captured touch26L and touch26D")
+            self.skipTest("Requires both Glass recordings in touch-compose")
         return ["--repo", str(REPO), "--light", str(self.light), "--dark", str(self.dark)]
 
     def test_check_only_and_true_four_frame_schedule(self):

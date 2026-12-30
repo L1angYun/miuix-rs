@@ -2,7 +2,7 @@
 
 //! A 180 x 72 pixel glass swatch. Run `cargo run --example material_wgsl`
 //! to emit WGSL, or append `-- --profile` and redirect the 96 uniform bytes.
-//! No window or graphics adapter is required to prepare either input.
+//! Use `-- --shadow` for the 32 shadow bytes described in docs/MATERIALS.md.
 //! In a WebGPU host bind the profile at group 0, binding 0. Draw three
 //! vertices with `triangle` and `swatch` into a non-sRGB RGBA8 target.
 
@@ -49,22 +49,27 @@ pub fn profile_bytes(field: &GlassSilhouette) -> [u8; 96] {
 
 #[cfg(not(test))]
 fn main() -> std::io::Result<()> {
-    use miuix::{GlassShape, egui::vec2};
+    use miuix::{GlassShadow, GlassShape, egui::vec2};
     use std::io::{IsTerminal, Write};
 
     let mut output = std::io::stdout().lock();
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == "--profile")
+    if let Some(mode) = std::env::args_os().nth(1)
+        && (mode == "--profile" || mode == "--shadow")
     {
         if output.is_terminal() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "Redirect the binary profile to a file or pipe",
+                "Redirect the binary uniforms to a file or pipe",
             ));
         }
+        let density = 1.5;
+        if mode == "--shadow" {
+            let rows = GlassShadow::REGULAR.shader_uniforms(density, 1.).unwrap();
+            let bytes = rows.map(|row| row.map(f32::to_le_bytes));
+            return output.write_all(bytes.as_flattened().as_flattened());
+        }
         let field = GlassShape::corners(18., 10., 18., 10.)
-            .silhouette(vec2(120., 48.), false, 1.5)
+            .silhouette(vec2(120., 48.), false, density)
             .unwrap();
         output.write_all(&profile_bytes(&field))
     } else {

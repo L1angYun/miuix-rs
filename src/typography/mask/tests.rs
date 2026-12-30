@@ -114,6 +114,85 @@ fn platform_baseline_rounds_independently_of_the_derived_line_box() {
 }
 
 #[test]
+fn popup_labels_replay_one_texture_pixel_per_destination_pixel() {
+    let ctx = context();
+    set_platform_metrics(&ctx, true);
+    let ppp = 1.75;
+    let draw = |layer: TSTransform, first_label: &str, uploads: usize| {
+        let output = run(&ctx, ppp, |ui| {
+            for (label, y) in [(first_label, 40.), ("Created", 84.), ("Title", 128.)] {
+                let line =
+                    TextStyle::new(16.)
+                        .medium()
+                        .layout_galley(ui, label, Color32::WHITE, 136.);
+                assert!(platform_line(
+                    ui.painter(),
+                    &line,
+                    pos2(20., y),
+                    Color32::WHITE,
+                    false,
+                    0,
+                    Some(layer)
+                ));
+            }
+        });
+        let mut textures = Vec::new();
+        for shape in output.shapes {
+            if let Shape::Mesh(mesh) = shape.shape {
+                let bounds = layer * mesh.calc_bounds();
+                let size = ctx.tex_manager().read().meta(mesh.texture_id).unwrap().size;
+                assert!(
+                    (bounds.size() * ppp - egui::vec2(size[0] as f32, size[1] as f32)).length()
+                        < 0.001
+                );
+                let min = bounds.min.to_vec2() * ppp;
+                assert!((min - min.round()).length() < 0.001);
+                textures.push(mesh.texture_id);
+            }
+        }
+        assert_eq!(textures.len(), 3);
+        // Font atlas updates are independent of the popup's whole-line masks.
+        let updated = output
+            .textures_delta
+            .set
+            .iter()
+            .filter(|(id, _)| textures.contains(id))
+            .count();
+        assert_eq!(updated, uploads);
+        textures
+    };
+    let offset = egui::vec2(0.5, 0.25) / ppp;
+    let mid = TSTransform::new(offset, 0.77);
+    let first = draw(mid, "Updated", 3);
+    assert_eq!(first, draw(mid, "Updated", 0));
+    let changed = draw(mid, "Modified", 1);
+    assert_ne!(first[0], changed[0]);
+    assert_eq!(first[1..], changed[1..]);
+    let settled = draw(TSTransform::from_translation(offset), "Updated", 3);
+    assert_ne!(first, settled);
+    assert_eq!(
+        settled,
+        draw(
+            TSTransform::from_translation(offset + egui::vec2(4., 3.) / ppp),
+            "Updated",
+            0
+        )
+    );
+    // Only horizontal phase affects the bitmap. A new phase needs new masks.
+    draw(
+        TSTransform::from_translation(offset + egui::vec2(0., 0.5) / ppp),
+        "Updated",
+        0,
+    );
+    draw(
+        TSTransform::from_translation(offset + egui::vec2(0.25, 0.) / ppp),
+        "Updated",
+        3,
+    );
+    assert_eq!(first, draw(mid, "Updated", 0));
+}
+
+#[test]
 fn cached_label_must_still_fit_the_current_slot() {
     let ctx = context();
     set_platform_metrics(&ctx, true);

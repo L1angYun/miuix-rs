@@ -16,10 +16,10 @@ from collections import Counter
 from functools import cache
 from pathlib import Path
 
-REV = "2cbbe8106ba3213f2bbd5d23015d24f99b8599cb"
+REV = "41c857342915a4e418bf5b10509eb60c661af080"
 URL = "https://github.com/compose-miuix-ui/miuix"
 BASE = f"{URL}/blob/{REV}/"
-DIGEST = "e9cae9ac40fff3500582a6a8cb225414e66324bacbf5a88d522e488c8ed36e1f"
+DIGEST = "ebe68a9e7bbfad7aa872d7abba70568b59cde848b7e7c90c77b6ae42bc4f71f4"
 INDEX = Path(__file__).with_name("coverage.tsv")
 DECL = re.compile(
     r"^(?:(?:public|open|const|data|enum|value|sealed|inline|annotation|operator|expect|"
@@ -56,7 +56,7 @@ def inventory(root, upstream, rows):
     scope = files - generated - prefs
     check(prefs <= table("PREFERENCES"), "Missing preferences")
     check((len(files), len(generated), len(prefs), len(covered), len(covered & scope))
-          == (1158, 920, 20, 100, 94), "Recheck scope and exclusions")
+          == (1159, 920, 20, 100, 94), "Recheck scope and exclusions")
     digest = hashlib.sha256()
     public, internal = {}, {}
     for path in sorted(scope):
@@ -71,7 +71,7 @@ def inventory(root, upstream, rows):
     check((len(rows), len(f), len(a), len(i), len(f | a | i)) == (76, 62, 11, 3, 76), "Index rows")
     check(f | a == set(public) - covered, "Public index mismatch " + str((f | a) ^ (set(public) - covered)))
     check(i == set(internal) - covered - f - a, "Internal expect index mismatch")
-    check(stats(public.values()) == (167, 529, 469) and sum(len(internal[p]) for p in i) == 7,
+    check(stats(public.values()) == (167, 530, 470) and sum(len(internal[p]) for p in i) == 7,
           "Review declaration extraction")
     return public, internal
 
@@ -131,23 +131,7 @@ def review_integrations(root, rows):
     check(len(re.findall(r"^    pub (?:const )?fn ", impl, re.M)) == 38 and
           len(re.findall(r"^    pub const [A-Z]", impl, re.M)) == 18, "Review GlassMotion counts")
     detected = []
-    symbols = read(root / "src/symbols.rs")
-    if re.search(r"^pub mod vector;", symbols, re.M):
-        row = by_name["Symbol"]
-        row["rust"] += " src/symbols/vector.rs#Symbol::to_image_vector src/symbols/vector.rs#ImageVector::to_svg src/symbols/vector.rs#Symbol::to_inline_svg"
-        row["notes"] = ("固定与动态字重均可附带图像描述。`paint_vector` 直接绘制常规字重，"
-                        "`to_image_vector` 按指定字重生成独立矢量快照，可导出 SVG。`to_inline_svg` 在没有默认色时继承 `currentColor`。"
-                        "快照使用 Rust 路径节点，不提供 Compose 对象或自动镜像。")
-        detected.append("vector")
-    if re.search(r"^pub mod painter;", symbols, re.M):
-        row = by_name["VariableSymbolPainter"]
-        path = "src/symbols/painter.rs#VariableSymbolPainter"
-        row["rust"] = " ".join(path + "::" + method for method in
-                               ("new", "set_weight", "set_weight_with", "set_color_filter", "icon", "paint"))
-        row["notes"] = ("可保留画笔并设置字重、颜色、透明度和颜色转换闭包，直接绘制或生成图标组件。"
-                        "固有宽度按常规字重计算。画笔由调用方持有，未提供 Compose 的自动记忆和重组机制。")
-        detected.append("painter")
-
+    # Vector and painter APIs are tracked directly in coverage.tsv.
     material = read(root / "src/material.rs")
     host = root / "examples/material_wgsl.rs"
     if re.search(r"^pub const MATERIAL_WGSL:", material, re.M):
@@ -255,11 +239,11 @@ def render(root, rows, public, internal, page):
 
 RECOUNT = """## 如何复算
 
-按 `settings.gradle.kts` 中的 `miuix-*` 库模块扫描 `src/commonMain`。共 1,158 个 Kotlin 文件，排除 `miuix-icons-symbol` 下 `kmp/icon/symbol/` 的 920 个生成实体，以及[偏好组件表](PREFERENCES.md)已列出的 20 个 `miuix-preference` 文件，剩 218 个。示例和文档应用不在库模块内。
+按 `settings.gradle.kts` 中的 `miuix-*` 库模块扫描 `src/commonMain`。共 1,159 个 Kotlin 文件，排除 `miuix-icons-symbol` 下 `kmp/icon/symbol/` 的 920 个生成实体，以及[偏好组件表](PREFERENCES.md)已列出的 20 个 `miuix-preference` 文件，剩 219 个。示例和文档应用不在库模块内。
 
-仅按表格首列的上游路径计数。组件表 100 个文件中有 2 个位于 `desktopMain`，4 个属于已排除的偏好组件，计入 94 个。基础表另有 62 个，两表无交集。余下 62 个文件中，11 个含公开声明，3 个含内部平台约定，48 个均无上述声明。导航模块 `miuix-nav` 的 39 个文件中，7 个在组件表、13 个在基础表，其余 19 个均属内部实现。`miuix-material` 的 22 个文件依次为 7、12、3 个。
+仅按表格首列的上游路径计数。组件表 100 个文件中有 2 个位于 `desktopMain`，4 个属于已排除的偏好组件，计入 94 个。基础表另有 62 个，两表无交集。余下 63 个文件中，11 个含公开声明，3 个含内部平台约定，49 个均无上述声明。导航模块 `miuix-nav` 的 39 个文件中，7 个在组件表、13 个在基础表，其余 19 个均属内部实现。`miuix-material` 的 22 个文件依次为 7、12、3 个。
 
-在上述 218 个文件中，**167 个文件共声明 529 项公开顶层接口，按文件和名称去重为 469 个**。计入默认公开的顶层声明、重载和需显式启用的接口。复核时在仓库根目录运行 `python tools/generate-coverage.py --upstream ../miuix --check`，将 `../miuix` 替换为指定版本的上游源码目录。"""
+在上述 219 个文件中，**167 个文件共声明 530 项公开顶层接口，按文件和名称去重为 470 个**。计入默认公开的顶层声明、重载和需显式启用的接口。复核时在仓库根目录运行 `python tools/generate-coverage.py --upstream ../miuix --check`，将 `../miuix` 替换为指定版本的上游源码目录。"""
 
 
 def main():

@@ -348,6 +348,118 @@ fn completed_tap_holds_indication_for_200_ms_unless_suppressed() {
 }
 
 #[test]
+fn custom_indication_follows_hover_focus_and_release_on_both_button_paths_and_surface() {
+    fn contains(shape: &Shape, ink: Color32) -> bool {
+        match shape {
+            Shape::Vec(layers) => layers.iter().any(|s| contains(s, ink)),
+            Shape::Path(path) => path.fill == ink,
+            Shape::Rect(rect) => rect.fill == ink,
+            _ => false,
+        }
+    }
+    let style = crate::MiuixIndication {
+        color: Color32::RED,
+        press_alpha: 0.5,
+        hover_alpha: 0.125,
+        focus_alpha: 0.25,
+    };
+    let tinted = |out: &FullOutput, alpha| {
+        let ink = style.color.gamma_multiply(alpha);
+        out.shapes.iter().any(|s| contains(&s.shape, ink))
+    };
+    for target in ["label", "row", "surface"] {
+        let ctx = Context::default();
+        Palette::LIGHT.apply(&ctx);
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let draw = |time, events, show, enabled| {
+            frame(&ctx, time, events, |ui| {
+                if target == "surface" {
+                    return crate::Surface::new()
+                        .clickable(true)
+                        .enabled(enabled)
+                        .indication_style(style)
+                        .show_indication(show)
+                        .show(ui, |ui| ui.allocate_space(vec2(96., 48.)))
+                        .response;
+                }
+                let button = Button::new("Tap")
+                    .width(96.)
+                    .enabled(enabled)
+                    .indication(show)
+                    .indication_style(style);
+                if target == "row" {
+                    button
+                        .show(ui, |ui| ui.allocate_space(vec2(20., 16.)))
+                        .response
+                } else {
+                    ui.add(button)
+                }
+            })
+        };
+        let p = draw(0., vec![], true, true).0.rect.center();
+        let (hit, hover) = draw(0.1, vec![Event::PointerMoved(p)], true, true);
+        assert!(tinted(&hover, 0.125), "{target}");
+        hit.request_focus();
+        let (focused, both) = draw(0.11, vec![], true, true);
+        assert!(tinted(&both, 0.375), "{target}");
+        focused.surrender_focus();
+        draw(0.2, vec![press(p, true)], true, true);
+        assert!(draw(0.25, vec![press(p, false)], true, true).0.clicked());
+        assert!(
+            tinted(&draw(0.4, vec![Event::PointerGone], true, true).1, 0.5),
+            "{target}"
+        );
+        assert!(!tinted(&draw(0.46, vec![], true, true).1, 0.5), "{target}");
+        let (_, hidden) = draw(0.5, vec![Event::PointerMoved(p)], false, true);
+        assert!(!tinted(&hidden, 0.125), "{target}");
+        draw(0.55, vec![press(p, true)], false, true);
+        assert!(draw(0.6, vec![press(p, false)], false, true).0.clicked());
+        let (disabled, out) = draw(0.7, vec![], true, false);
+        assert!(!disabled.enabled() && !tinted(&out, 0.125), "{target}");
+    }
+}
+
+#[test]
+fn surface_indication_uses_the_current_style_during_a_hold_and_can_revert_to_theme() {
+    let ctx = Context::default();
+    Palette::DARK.apply(&ctx);
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let draw = |time, style, clickable, show| {
+        let (_, output) = frame(&ctx, time, vec![], |ui| {
+            crate::Surface::new()
+                .clickable(clickable)
+                .hold_down(true)
+                .indication(show)
+                .indication_style(crate::MiuixIndication::default())
+                .indication_style(style)
+                .show(ui, |ui| ui.allocate_space(vec2(96., 48.)))
+        });
+        output.shapes.iter().find_map(|s| match &s.shape {
+            Shape::Vec(layers) => match layers.as_slice() {
+                [_, Shape::Path(tint)] => Some(tint.fill),
+                _ => None,
+            },
+            _ => None,
+        })
+    };
+    let red = Some(crate::MiuixIndication {
+        color: Color32::RED,
+        press_alpha: 1.,
+        ..Default::default()
+    });
+    assert_eq!(
+        draw(0., red, true, true),
+        Some(Color32::RED.gamma_multiply(20. / 255.))
+    );
+    assert_eq!(
+        draw(0.1, None, true, true),
+        Some(Palette::DARK.on_background.gamma_multiply(20. / 255.))
+    );
+    assert_eq!(draw(0.2, red, false, true), None);
+    assert_eq!(draw(0.3, red, true, false), None);
+}
+
+#[test]
 fn cancelled_and_interrupted_presses_do_not_activate_the_next_frame() {
     for cancel in [false, true] {
         let ctx = Context::default();

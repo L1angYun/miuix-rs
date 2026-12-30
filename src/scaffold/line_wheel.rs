@@ -14,10 +14,25 @@ use egui::{Event, MouseWheelUnit, Ui};
 pub struct LineWheel {
     motion: Option<Travel>,
     deferred: Option<Padding>,
-    tail: f32,
-    packet: Option<(f32, f32)>,
+    packet: Option<(f32, LineTail)>,
     last_pass: Option<u64>,
     last_event: Option<u64>,
+}
+
+// InputState smooths a single vertical stream for the whole egui viewport.
+// Keep that residual with the input, even when the next line changes owners.
+// Motion and title padding still belong to each individual list.
+#[derive(Clone, Copy, Debug)]
+struct LineTail {
+    pass: u64,
+    remaining: f32,
+    factor: f32,
+}
+
+impl LineTail {
+    fn key(ctx: &egui::Context) -> egui::Id {
+        egui::Id::new(("miuix.line-wheel", ctx.viewport_id()))
+    }
 }
 
 // A repeated egui layout is still the same frame. Keep the measured
@@ -62,9 +77,13 @@ fn title_step(previous: f32, proposed: f32, travel: f32) -> f32 {
     }
 }
 
-fn lines(events: &[Event]) -> f32 {
+// Return the convertible line count and the delta entering egui's smoother.
+// Precise point packets below eight points bypass that smoother entirely.
+fn wheel_input(input: &egui::InputState) -> (f32, f32) {
     let mut amount = 0.;
-    for event in events {
+    let mut smooth = input.raw_scroll_delta.y;
+    let mut only_lines = true;
+    for event in &input.events {
         if let Event::MouseWheel {
             unit,
             delta,
@@ -73,17 +92,20 @@ fn lines(events: &[Event]) -> f32 {
         {
             // egui dispatches one combined delta. Never replace a point,
             // modified or diagonal packet with just its line component.
-            if *unit != MouseWheelUnit::Line
-                || !modifiers.is_none()
-                || delta.x != 0.
-                || !delta.y.is_finite()
-            {
-                return 0.;
+            if !modifiers.is_none() || !delta.is_finite() {
+                return (0., 0.);
             }
-            amount -= delta.y;
+            if *unit == MouseWheelUnit::Line && delta.x == 0. {
+                amount -= delta.y;
+            } else {
+                only_lines = false;
+                if *unit == MouseWheelUnit::Point && delta.length() < 8. {
+                    smooth -= delta.y;
+                }
+            }
         }
     }
-    amount
+    (if only_lines { amount } else { 0. }, smooth)
 }
 
 impl LineWheel {
@@ -163,38 +185,61 @@ impl LineWheel {
         }
         self.last_pass = Some(pass);
         self.packet = None;
-        ui.input_mut(|i| {
-            let amount = lines(&i.events);
-            let raw = if amount != 0. {
-                i.raw_scroll_delta.y
-            } else {
-                0.
-            };
+        let key = LineTail::key(ui.ctx());
+        let prior = ui.data(|d| d.get_temp::<LineTail>(key));
+        let processed = prior.filter(|p| p.pass == pass);
+        // Deduct the tail before the first enclosing list classifies a
+        // fresh batch. A child or sibling sees the same corrected delta.
+        let old = prior
+            .filter(|p| pass.wrapping_sub(p.pass) == 1)
+            .map_or(0., |p| p.remaining);
+        let balance = ui.input_mut(|i| {
+            let (amount, raw) = wheel_input(i);
             // Match egui 0.32 InputState::begin_pass. Only remove the
             // outstanding share of a previously claimed line. A fresh
             // touchpad event can arrive while that share is still decaying.
-            let factor = if (self.tail + raw).abs() < 1. {
+            let factor = if let Some(current) = processed {
+                current.factor
+            } else if (old + raw).abs() < 1. {
                 1.
             } else {
                 egui::emath::exponential_smooth_factor(0.9, 0.1, i.stable_dt.min(0.1))
             };
-            let due = self.tail * factor;
-            self.tail -= due;
+            let due = old * factor;
+            let balance = LineTail {
+                pass,
+                remaining: processed.map_or(old - due, |p| p.remaining),
+                factor,
+            };
+            // A preceding ScrollArea or a modal scrim can clear the
+            // smoothed axis while raw events remain. Do not recreate an
+            // opposite step. A genuine zero from an equal reversal still
+            // needs the old tail removed, including immediate point input.
+            let original = (old + raw) * factor + (i.raw_scroll_delta.y - raw);
             let delta = &mut i.smooth_scroll_delta.y;
-            if due != 0. && (*delta != 0. || i.raw_scroll_delta.y != 0.) {
+            if due != 0. && (*delta != 0. || original == 0.) {
+                // A bounded child may have spent part of the smoothed
+                // step. Two same-direction inputs cannot reverse it.
+                let same_direction = due * (original - due) > 0. && due * *delta > 0.;
                 *delta -= due;
-                if delta.abs() < 0.0001 {
+                if delta.abs() < 0.0001 || (same_direction && due * *delta < 0.) {
                     *delta = 0.;
                 }
             }
             // If a previous native scroll is mixed in, keep the whole
             // batch native. A child still gets first refusal in either case.
             if amount != 0. && (*delta - raw * factor).abs() < 0.0001 {
-                self.packet = Some((amount, raw - *delta));
+                let mut claimed = balance;
+                claimed.remaining += raw - *delta;
+                self.packet = Some((amount, claimed));
             } else if i.raw_scroll_delta != egui::Vec2::ZERO || i.pointer.any_pressed() {
                 self.stop_for_jump();
             }
+            balance
         });
+        if old != 0. {
+            ui.data_mut(|d| d.insert_temp(key, balance));
+        }
     }
 
     /// Return the offset to lay out now. Use zero title travel and
@@ -245,14 +290,15 @@ impl LineWheel {
         if self.last_event == Some(frame) {
             return offset;
         }
-        let Some((amount, remaining)) = self.packet.take() else {
+        let Some((amount, claimed)) = self.packet.take() else {
             return title_step(previous, offset, travel);
         };
         // A partial step at the end of a list must not make its parent
         // restart the entire raw line. An already blocked list, on the
         // other hand, leaves the input untouched for its parent.
         ui.input_mut(|i| i.smooth_scroll_delta.y = 0.);
-        self.tail += remaining;
+        let key = LineTail::key(ui.ctx());
+        ui.data_mut(|d| d.insert_temp(key, claimed));
         self.last_event = Some(frame);
         let animated = ui.style().animation_time > 0.;
         // Compose computes a line from the integral viewport in pixels.
@@ -454,7 +500,11 @@ mod tests {
                 }
             });
             assert_eq!(positions, [(initial, logical), (visible, logical)]);
-            assert_ne!(wheel.tail, 0.);
+            let key = LineTail::key(&ctx);
+            assert_ne!(
+                ctx.data(|d| d.get_temp::<LineTail>(key)).unwrap().remaining,
+                0.
+            );
         }
     }
 

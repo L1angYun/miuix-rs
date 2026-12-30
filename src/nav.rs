@@ -24,8 +24,8 @@ pub(crate) use renderer::mix as mix_oklab;
 pub use renderer::{NavExpansion, NavFilter, nav_transform_group};
 pub use source::NavTransitionSource;
 pub use transition::{
-    NavExpansionPreset, NavGraphicsTransition, NavTransform, NavTransition, NavTransitionContext,
-    NavTransitionScope, NavTransitionSpec,
+    NavExpansionPreset, NavGraphicsCallback, NavGraphicsTransition, NavTransform, NavTransition,
+    NavTransitionContext, NavTransitionScope, NavTransitionSpec,
 };
 pub(crate) use velocity::GestureVelocity;
 mod driver;

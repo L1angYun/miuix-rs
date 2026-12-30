@@ -224,6 +224,106 @@ fn plain_dialog_samples_motion_only_at_each_visibility_change() {
 }
 
 #[test]
+fn first_visible_dialog_frame_uses_the_current_custom_action() {
+    // OverlayContentUpdateTest.kt changes caller state before the first
+    // visible content. Keep the same dialog identity across title changes.
+    let ctx = Context::default();
+    let id = Id::new("loading dialog");
+    let mut open = true;
+    let mut frame = |time, title: &str, action: Option<(&str, bool)>, events| {
+        let mut hit = None;
+        let mut clicks = Vec::new();
+        let out = ctx.run(
+            RawInput {
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, DESKTOP)),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                let dialog = Dialog::new(title).id(id).show_open(ctx, &mut open, |ui| {
+                    action.map(|(label, enabled)| {
+                        let row = crate::Button::new(label)
+                            .width(144.)
+                            .corner_radius(0.)
+                            .enabled(enabled)
+                            .show(ui, |row| {
+                                row.label(label);
+                                row.is_enabled()
+                            });
+                        if row.response.clicked() {
+                            clicks.push(label.to_owned());
+                        }
+                        (row.response, row.inner)
+                    })
+                });
+                hit = dialog.inner.flatten();
+            },
+        );
+        let labels = out
+            .shapes
+            .iter()
+            .filter_map(|entry| match &entry.shape {
+                Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if time == 0. {
+            assert!(labels.is_empty());
+        } else {
+            let mut expected = vec![title];
+            if let Some((label, enabled)) = action {
+                expected.push(label);
+                let (button, child_enabled) = hit.as_ref().unwrap();
+                assert_eq!((button.enabled(), *child_enabled), (enabled, enabled));
+            } else {
+                assert!(hit.is_none());
+            }
+            assert_eq!(labels, expected);
+        }
+        // Tap the row padding, outside the child label's hit region.
+        let point = hit.map(|(button, _)| button.rect.left_center() + vec2(12., 0.));
+        (point, clicks)
+    };
+    frame(0., "Loading", Some(("Retry", true)), vec![]);
+    let ready = Some(("Continue", false));
+    assert!(frame(1. / 60., "Ready", ready, vec![]).1.is_empty());
+    // Include the intervening 60 Hz frames without a content resize.
+    for i in 2..=4 {
+        frame(f64::from(i) / 60., "Ready", ready, vec![]);
+    }
+    frame(0.08, "Ready", None, vec![]);
+    frame(0.10, "Ready", None, vec![]);
+    frame(0.15, "Ready", ready, vec![]);
+
+    let active = Some(("Continue", true));
+    let pos = frame(1., "Ready", active, vec![]).0.unwrap();
+    let button = |pressed| Event::PointerButton {
+        pos,
+        pressed,
+        button: PointerButton::Primary,
+        modifiers: Modifiers::NONE,
+    };
+    let down = || vec![Event::PointerMoved(pos), button(true)];
+    frame(1.1, "Ready", active, down());
+    // A replaced, disabled action cannot inherit the previous press.
+    let (_, clicks) = frame(
+        1.12,
+        "Complete",
+        Some(("Close", false)),
+        vec![button(false)],
+    );
+    assert!(clicks.is_empty());
+    let close = Some(("Close", true));
+    frame(1.2, "Complete", close, vec![]);
+    frame(1.3, "Complete", close, down());
+    assert_eq!(
+        frame(1.32, "Complete", close, vec![button(false)]).1,
+        ["Close"]
+    );
+}
+
+#[test]
 fn pointer_dialog_uses_the_first_render_frame_for_both_panel_and_scrim() {
     for glass in [false, true] {
         let ctx = Context::default();

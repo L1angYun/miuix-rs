@@ -69,6 +69,75 @@ fn vertical_tracks_and_two_line_captions_use_the_same_weighted_columns() {
 }
 
 #[test]
+fn wrapped_vertical_captions_center_the_whole_track_and_label_column() {
+    let ctx = Context::default();
+    let mut input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(520., 320.))),
+        ..Default::default()
+    };
+    let scale = 1.75;
+    input
+        .viewports
+        .get_mut(&input.viewport_id)
+        .unwrap()
+        .native_pixels_per_point = Some(scale);
+    let draw = |narrow| {
+        ctx.run(input.clone(), |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                // Fit "Steps", but make "Disabled" wrap even with a different fallback face.
+                let measure = |name: &str| {
+                    miuix::Text::new(name)
+                        .font_size(12.)
+                        .text_align(egui::Align::Center)
+                        .layout(ui, ui.available_size())
+                        .size
+                        .x
+                };
+                let column = if narrow {
+                    ((measure("Steps") + measure("Disabled")) * 0.5 * scale).round() / scale
+                } else {
+                    96.
+                };
+                let area = Rect::from_min_size(ui.cursor().min, vec2(column * 5., 320.));
+                let mut row = ui.new_child(egui::UiBuilder::new().max_rect(area));
+                Sliders::default().vertical_row(&mut row);
+            });
+        })
+    };
+    // No reflow for the normal row or a repeated frame at either width.
+    assert_eq!(draw(false).platform_output.num_completed_passes, 1);
+    let out = draw(true);
+    assert_eq!(out.platform_output.num_completed_passes, 2);
+    assert_eq!(draw(true).platform_output.num_completed_passes, 1);
+    assert_eq!(draw(false).platform_output.num_completed_passes, 2);
+    assert_eq!(draw(false).platform_output.num_completed_passes, 1);
+    let mut tracks = Vec::new();
+    let mut captions = Vec::new();
+    for entry in out.shapes {
+        match entry.shape {
+            Shape::Path(path) => {
+                let rect = Rect::from_points(&path.points);
+                if (rect.height() - 160.).abs() < 0.1 {
+                    tracks.push(rect);
+                }
+            }
+            Shape::Text(text) if text.galley.text().contains('\n') => {
+                captions.push(entry.clip_rect);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!((tracks.len(), captions.len()), (5, 5));
+    assert!(captions[4].height() > captions[1].height());
+    let center = (tracks[4].top() + captions[4].bottom()) * 0.5;
+    for (track, caption) in tracks.iter().zip(captions) {
+        assert!((caption.top() - track.bottom()).abs() * scale <= 1.);
+        let mid = (track.top() + caption.bottom()) * 0.5;
+        assert!((mid - center).abs() * scale <= 1.);
+    }
+}
+
+#[test]
 fn slider_values_use_body2_and_nonnegative_half_percentages_round_up() {
     use miuix::typography::{TextStyle, TextStyles};
     assert_eq!(percent(0.125), "13%");

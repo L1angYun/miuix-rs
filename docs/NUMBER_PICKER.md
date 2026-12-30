@@ -96,6 +96,7 @@ fn seats(ui: &mut miuix::egui::Ui, confirmed: &mut i32, available: i32) {
 | 延迟或合并确认 | 惯性期间收到待确认的值时继续滚动，移除首个匹配项及之前的请求。 |
 | 覆盖当前选择 | 惯性期间传入一个既不在待确认队列中又不同于末次请求的值，会停止滚动并对齐新值。 |
 | 手指仍在拖动时改值 | 预览继续跟随手指，停稳后按父级最新值对齐。 |
+| 拖动中更改可选区间 | 受控模式保留拖动位置，按新区间下界和行号显示选项。仅更改区间不会触发回调，继续拖动或松手时按新区间请求选值。 |
 
 [确认匹配](../src/pickers/value.rs)只比较按区间修正后的整数，重复传入相同值不会消耗队列。异步确认时应由父级过滤过期结果。比如确认 8 时已一并移除了 6 和 7，此后再传回 6 可能被视为外部改值。
 
@@ -115,7 +116,7 @@ fn weekday(ui: &mut miuix::egui::Ui, day: &mut i32, enabled: bool) {
 }
 ```
 
-- 惯性中禁用会停止滚动。直接绑定保留已提交值，受控模式回到最近的父级确认值。重新启用后从该值继续操作。更改区间时，旧的拖动与惯性状态会清除。
+- 惯性中禁用会停止滚动。直接绑定保留已提交值，受控模式回到最近的父级确认值。重新启用后从该值继续操作。更改区间时，两种模式都会停止惯性，直接绑定还会取消拖动。
 - [输入越界](../src/pickers/value.rs)时按最近端点显示。只有启用的直接绑定会写回修正值，此时 `changed()` 可能为真，回调不会触发。空区间显示横线并保留原值。只有一个可选值时不可操作。
 - 循环支持负数和 `i32::MIN..=i32::MAX`。若业务代码需要计算非空区间长度，用 `i64::from(hi) - i64::from(lo) + 1`，完整区间共 2³² 项。控件仅绘制可见区域附近的标签。
 - 默认占满可用宽度，显示 5 行。`visible_item_count` 至少为 3，偶数向上取奇数。`item_height` 设置相邻行中心间距，默认 42 个逻辑点。非正数和非有限值会被忽略，小于 1 的正数按 1 计算。取整前的总高度为 `(行数 − 1) × 间距 + 42`。
@@ -129,7 +130,7 @@ fn weekday(ui: &mut miuix::egui::Ui, day: &mut i32, enabled: bool) {
 
 ## 验证选值
 
-上游 [NumberPickerTest.kt 的九项用例](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-ui/src/desktopTest/kotlin/top/yukonga/miuix/kmp/basic/NumberPickerTest.kt)在 Rust 中对应以下三组公共接口测试。另有[多列与焦点测试](../tests/number_picker_columns.rs)验证布局重试和延迟确认。
+上游 [NumberPickerTest.kt 的九项用例](https://github.com/compose-miuix-ui/miuix/blob/41c857342915a4e418bf5b10509eb60c661af080/miuix-ui/src/desktopTest/kotlin/top/yukonga/miuix/kmp/basic/NumberPickerTest.kt)在 Rust 中对应以下三组公共接口测试。另有[多列与焦点测试](../tests/number_picker_columns.rs)验证布局重试和延迟确认。
 
 | 测试 | 核验行为 |
 | --- | --- |

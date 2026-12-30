@@ -1183,6 +1183,88 @@ fn switch_track_press_in_a_scroll_parent_keeps_the_same_hover_and_release_spring
 }
 
 #[test]
+fn switch_drag_cancels_press_velocity_and_animates_the_committed_track() {
+    for palette in [Palette::LIGHT, Palette::DARK] {
+        let ctx = Context::default();
+        palette.apply(&ctx);
+        let mut checked = false;
+        let mut frame = 0;
+        let mut draw = |events| {
+            frame += 1;
+            let (hit, shapes) = run(&ctx, f64::from(frame) / 60., events, |ui| {
+                ui.add(Switch::new(&mut checked))
+            });
+            let (track, tint, _, _) = switch_paint(&shapes);
+            (hit.changed(), track, tint)
+        };
+        let start = pos2(14., 14.);
+        let end = start + vec2(14., 0.);
+        let hover = palette
+            .on_background
+            .gamma_multiply(crate::MiuixIndication::from_palette(palette).hover_alpha);
+        draw(vec![]);
+        draw(vec![Event::PointerMoved(start)]);
+        draw(vec![press(start, true)]);
+        let pressed = draw(vec![]).2;
+        assert!((1..hover.a()).contains(&pressed.a()));
+
+        // A small mouse movement takes ownership before the press reaches
+        // the hover level. Its exit spring must approach hover from below.
+        let moved = Event::PointerMoved(start + vec2(2., 0.));
+        assert_eq!(draw(vec![moved]), (false, palette.unchecked, pressed));
+        let mut last = pressed.a();
+        for _ in 0..16 {
+            let (changed, track, tint) = draw(vec![]);
+            assert!(!changed && track == palette.unchecked);
+            assert!((last..=hover.a()).contains(&tint.a()));
+            last = tint.a();
+        }
+        assert_eq!(last, hover.a());
+        assert_eq!(
+            draw(vec![Event::PointerMoved(end)]),
+            (false, palette.unchecked, hover)
+        );
+        assert_eq!(
+            draw(vec![press(end, false)]),
+            (true, palette.unchecked, hover)
+        );
+        // The newly composed color starts at zero play time, just like a tap.
+        assert_eq!(draw(vec![]), (false, palette.unchecked, hover));
+        let track = draw(vec![]).1;
+        assert_ne!(track, palette.unchecked);
+        assert_ne!(track, palette.checked);
+    }
+}
+
+#[test]
+fn switch_drag_starts_custom_thumb_and_track_colors_on_the_same_frame() {
+    let ctx = Context::default();
+    let mut checked = false;
+    let colors = SwitchColors {
+        unchecked_thumb: Color32::WHITE,
+        checked_thumb: Color32::BLACK,
+        ..SwitchColors::from_palette(Palette::LIGHT)
+    };
+    let mut draw = |frame: u32, events| {
+        let (_, shapes) = run(&ctx, f64::from(frame) / 60., events, |ui| {
+            ui.add(Switch::new(&mut checked).colors(colors))
+        });
+        switch_fills(&shapes)
+    };
+    let start = pos2(14., 14.);
+    let end = pos2(28., 14.);
+    let idle = draw(0, vec![]);
+    draw(1, vec![Event::PointerMoved(start)]);
+    draw(2, vec![press(start, true)]);
+    assert_eq!(draw(3, vec![Event::PointerMoved(end)]), idle);
+    assert_eq!(draw(4, vec![press(end, false)]), idle);
+    assert_eq!(draw(5, vec![]), idle);
+    let next = draw(6, vec![]);
+    assert_ne!(next[0], idle[0]);
+    assert_ne!(next[1], idle[1]);
+}
+
+#[test]
 fn switch_mouse_overdrag_returns_to_either_side_of_the_midpoint() {
     // controls.py --boundary: physical offsets from the idle thumb center.
     // The two drags differ only at the last move and release, one pixel apart.

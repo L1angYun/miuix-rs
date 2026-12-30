@@ -20,13 +20,87 @@ pub struct GlassPopupAnchor {
     pub(crate) rtl: bool,
     layer: LayerId,
     shapes: Range<usize>,
+    content: Option<MarkedContent>,
     flat_backdrop: bool,
+}
+
+struct MarkedContent {
+    shapes: Range<usize>,
+    bounds: Rect,
+}
+
+/// Selects the part of a button that moves over the popup surface.
+/// Created by [GlassPopupAnchor::show_with_content] for this frame only.
+pub struct GlassPopupAnchorContent {
+    ctx: Context,
+    viewport: egui::ViewportId,
+    layer: LayerId,
+    mark: Option<MarkedContent>,
+}
+
+impl GlassPopupAnchorContent {
+    /// Record only the commands appended by `paint`, using `bounds` in the
+    /// anchor layer as the scale pivot. The last valid mark wins. Nested UIs
+    /// on this layer work too. Other layers draw normally and cannot select
+    /// unrelated commands at the same indices in the button's layer.
+    pub fn mark<R>(&mut self, ui: &mut Ui, bounds: Rect, paint: impl FnOnce(&mut Ui) -> R) -> R {
+        if ui.layer_id() != self.layer
+            || ui.ctx() != &self.ctx
+            || ui.ctx().viewport_id() != self.viewport
+            || !bounds.is_finite()
+            || !bounds.is_positive()
+        {
+            return paint(ui);
+        }
+        let bounds = super::clipped_anchor(bounds, ui.clip_rect());
+        let next = || self.ctx.graphics_mut(|g| g.entry(self.layer).next_idx().0);
+        let start = next();
+        let result = paint(ui);
+        self.mark = Some(MarkedContent {
+            shapes: start..next(),
+            bounds,
+        });
+        result
+    }
 }
 
 impl GlassPopupAnchor {
     /// Window-space trigger bounds after clipping and the owner's transform.
     pub fn bounds(&self) -> Rect {
         origin(&self.response)
+    }
+
+    /// Hide the whole button during the transition but copy only its
+    /// [marked content](GlassPopupAnchorContent::mark). Without a mark this
+    /// behaves like [Self::show]. The whole button rebounds after dismissal.
+    ///
+    /// ```
+    /// # fn menu(ui: &mut egui::Ui) {
+    /// let anchor = miuix::GlassPopupAnchor::show_with_content(ui, |ui, content| {
+    ///     let (rect, button) = ui.allocate_exact_size(egui::vec2(64., 40.), egui::Sense::click());
+    ///     ui.painter().rect_filled(rect, 20., ui.visuals().faint_bg_color);
+    ///     let dot = egui::Rect::from_center_size(rect.center(), egui::vec2(10., 10.));
+    ///     content.mark(ui, dot, |ui| {
+    ///         ui.painter().circle_filled(dot.center(), 5., ui.visuals().text_color());
+    ///     });
+    ///     button
+    /// });
+    /// miuix::GlassTransformPopup::anchored(&anchor).show(|ui| ui.label("Options"));
+    /// # }
+    /// ```
+    pub fn show_with_content(
+        ui: &mut Ui,
+        button: impl FnOnce(&mut Ui, &mut GlassPopupAnchorContent) -> Response,
+    ) -> Self {
+        let mut content = GlassPopupAnchorContent {
+            ctx: ui.ctx().clone(),
+            viewport: ui.ctx().viewport_id(),
+            layer: ui.layer_id(),
+            mark: None,
+        };
+        let mut anchor = Self::show(ui, |ui| button(ui, &mut content));
+        anchor.content = content.mark;
+        anchor
     }
 
     pub fn show(ui: &mut Ui, button: impl FnOnce(&mut Ui) -> Response) -> Self {
@@ -39,6 +113,7 @@ impl GlassPopupAnchor {
             rtl: crate::controls::reading_rtl(ui),
             layer,
             shapes: start..end,
+            content: None,
             flat_backdrop: crate::sheets::header_material(ui)
                 .is_some_and(|h| h.alpha == 0. && h.backdrop.is_some()),
         }
@@ -211,7 +286,23 @@ impl<'a> GlassTransformPopup<'a> {
         self
     }
     pub fn show<R>(self, content: impl FnOnce(&mut Ui) -> R) -> Option<InnerResponse<R>> {
-        self.show_with(MenuOptions::default(), |_, _| egui::Vec2::ZERO, content)
+        let aligned = self.options.transparent_anchor;
+        self.show_with(
+            MenuOptions::default(),
+            |_, _| egui::Vec2::ZERO,
+            |ui| {
+                // Keep the aligned menu's layout and hit targets in local points.
+                // Only its live labels need the destination pixel grid.
+                if aligned
+                    && let Some(layer) = ui.ctx().layer_transform_to_global(ui.layer_id())
+                    && layer != TSTransform::IDENTITY
+                    && let Some(probe) = super::item::RowProbe::get(ui)
+                {
+                    let _ = probe.label_layer.set(layer);
+                }
+                content(ui)
+            },
+        )
     }
 
     pub(crate) fn show_with<R>(
@@ -584,14 +675,18 @@ impl Options<'_> {
                         ctx,
                         egui::Popup::default_response_id(popup.anchor),
                     ));
+            let mark = anchor.content.as_ref();
             let commands: Vec<_> = ctx.graphics_mut(|graphics| {
                 let list = graphics.entry(anchor.layer);
                 let mut shapes = Vec::new();
                 for i in anchor.shapes.start..anchor.shapes.end.min(list.next_idx().0) {
                     list.mutate_shape(ShapeIdx(i), |item| {
                         let shape = std::mem::replace(&mut item.shape, egui::Shape::Noop);
-                        if copy && !matches!(shape, egui::Shape::Noop) {
-                            shapes.push(shape);
+                        if copy
+                            && mark.is_none_or(|c| c.shapes.contains(&i))
+                            && !matches!(shape, egui::Shape::Noop)
+                        {
+                            shapes.push((shape, item.clip_rect));
                         }
                     });
                 }
@@ -604,10 +699,27 @@ impl Options<'_> {
                 let blur = 50. * icon;
                 let radius = if blur > 0.5 { blur * growth } else { 0. };
                 super::paint_layer(&painter, self.filter, rect, 1. - icon, radius, |painter| {
-                    let transform = at_center(anchor.response.rect);
-                    for mut shape in commands {
+                    // Translate by the panel's travel, but grow the marked
+                    // icon around its own center, not the button's center.
+                    let transform = if let Some(content) = mark {
+                        let owner = ctx
+                            .layer_transform_to_global(anchor.layer)
+                            .unwrap_or_default();
+                        let pivot = content.bounds.center();
+                        let target = owner * pivot + (rect.center() - start.center());
+                        let scale = owner.scaling * growth;
+                        TSTransform::new(target.to_vec2() - pivot.to_vec2() * scale, scale)
+                    } else {
+                        at_center(anchor.response.rect)
+                    };
+                    for (mut shape, clip) in commands {
                         shape.transform(transform);
-                        painter.with_clip_rect(rect).add(shape);
+                        let clip = if mark.is_some() {
+                            rect.intersect(transform * clip)
+                        } else {
+                            rect
+                        };
+                        painter.with_clip_rect(clip).add(shape);
                     }
                 });
             }
@@ -911,6 +1023,205 @@ mod tests {
         assert!(m.content < before.1 && m.icon == 1.);
         m.advance(0.2, 0.07, false, false, false);
         assert!(m.collapsed());
+    }
+
+    #[test]
+    fn marked_content_uses_its_own_pivot_clip_and_layer() {
+        use egui::{Id, Order, Sense, UiBuilder};
+        let ctx = Context::default();
+        let button = Rect::from_center_size(pos2(80., 60.), vec2(60., 40.));
+        let icon = Rect::from_center_size(pos2(94., 55.), vec2(8., 6.));
+        let owner = TSTransform::new(vec2(30., 20.), 2.);
+        let output = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                ctx.set_transform_layer(ui.layer_id(), owner);
+                let anchor = GlassPopupAnchor::show_with_content(ui, |ui, content| {
+                    ui.painter().rect_filled(button, 0., Color32::RED);
+                    let mut child = ui.new_child(UiBuilder::new());
+                    content.mark(&mut child, icon, |ui| {
+                        let mut clip = icon;
+                        clip.max.x -= 1.;
+                        ui.painter()
+                            .with_clip_rect(clip)
+                            .rect_filled(icon, 0., Color32::GREEN);
+                    });
+
+                    // Neither a nested marker nor a foreign layer may replace
+                    // this button's mark. The other layer stays visible.
+                    let inner = GlassPopupAnchor::show_with_content(ui, |ui, inner| {
+                        inner.mark(ui, button, |ui| {
+                            ui.painter().rect_filled(button, 0., Color32::BLUE);
+                        });
+                        ui.interact(button, Id::new("child"), Sense::hover())
+                    });
+                    assert_ne!(
+                        inner.content.unwrap().shapes,
+                        content.mark.as_ref().unwrap().shapes
+                    );
+                    let other = LayerId::new(Order::Middle, Id::new("other"));
+                    let mut foreign = ui.new_child(UiBuilder::new().layer_id(other));
+                    content.mark(&mut foreign, button, |ui| {
+                        ui.painter().rect_filled(button, 0., Color32::YELLOW);
+                    });
+                    ui.interact(button, Id::new("button"), Sense::click())
+                });
+                let layer = LayerId::new(Order::Foreground, Id::new("replay"));
+                let start = owner * button;
+                assert_eq!(anchor.bounds(), start);
+                let end =
+                    Rect::from_center_size(start.center() + vec2(120., 68.), start.size() * 3.);
+                let picture = Picture {
+                    area: end,
+                    replay: end,
+                    palette: crate::Palette::of(ui),
+                    mask: Color32::TRANSPARENT,
+                    scroll: Id::NULL,
+                    rows: crate::list_popup::RecordedRows::capture(
+                        ctx,
+                        layer,
+                        0,
+                        ctx.screen_rect(),
+                        None,
+                    ),
+                };
+                let popup = GlassTransformPopup::anchored(&anchor);
+                let motion = TransformMotion {
+                    size: 0.5,
+                    center: 0.25,
+                    ..Default::default()
+                };
+                popup
+                    .options
+                    .paint(&picture, ctx, layer, &popup.menu, &motion, 0.);
+            });
+        });
+        let mut copies = vec![];
+        let mut foreign = vec![];
+        for item in output.shapes {
+            if let egui::Shape::Rect(r) = item.shape {
+                assert_ne!(r.fill, Color32::RED);
+                assert_ne!(r.fill, Color32::BLUE);
+                if r.fill == Color32::GREEN {
+                    copies.push((r.rect, item.clip_rect));
+                } else if r.fill == Color32::YELLOW {
+                    foreign.push(r.rect);
+                }
+            }
+        }
+        // Parent scale 2, panel growth 2, center travels one quarter
+        // of the distance. The off-center offset must not double again.
+        let expected =
+            Rect::from_center_size(owner * icon.center() + vec2(30., 17.), icon.size() * 4.);
+        let mut clip = expected;
+        clip.max.x -= 4.;
+        assert_eq!(copies, [(expected, clip)]);
+        assert_eq!(foreign, [button]);
+    }
+
+    #[test]
+    fn marked_anchor_hides_the_button_until_the_transition_finishes() {
+        let ctx = Context::default();
+        let frame = |time, open, back, mark: bool| {
+            let output = ctx.run(
+                RawInput {
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        let anchor = GlassPopupAnchor::show_with_content(ui, |ui, content| {
+                            let (rect, response) =
+                                ui.allocate_exact_size(vec2(96., 44.), egui::Sense::click());
+                            let paint = |ui: &Ui, text: &str| {
+                                ui.painter().text(
+                                    rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    text,
+                                    egui::FontId::proportional(12.),
+                                    Color32::WHITE,
+                                );
+                            };
+                            paint(ui, "before");
+                            if mark {
+                                content.mark(ui, rect, |ui| paint(ui, "marked"));
+                            } else {
+                                paint(ui, "marked");
+                            }
+                            paint(ui, "after");
+                            response
+                        });
+                        let id = Popup::default_response_id(&anchor.response);
+                        if open {
+                            Popup::open_id(ctx, id);
+                        } else {
+                            Popup::close_id(ctx, id);
+                        }
+                        GlassTransformPopup::anchored(&anchor)
+                            .back_progress(back)
+                            .show(|ui| ui.label("row"));
+                    });
+                },
+            );
+            ["before", "marked", "after"].map(|name| {
+                output
+                    .shapes
+                    .iter()
+                    .filter(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == name))
+                    .count()
+            })
+        };
+        assert_eq!(frame(0., false, 0., true), [1, 1, 1]);
+        frame(0.1, true, 0., true);
+        assert_eq!(frame(0.14, true, 0., true), [0, 1, 0]);
+        // Removing the marker for a frame restores the whole-button copy.
+        assert_eq!(frame(0.15, true, 0., false), [1, 1, 1]);
+        assert_eq!(frame(0.9, true, 0., true), [0, 0, 0]);
+        assert_eq!(frame(1., true, 0.5, true), [0, 1, 0]);
+        assert_eq!(frame(2., true, 0., true), [0, 0, 0]);
+        frame(2.1, false, 0., true);
+        assert_eq!(frame(2.2, false, 0., true), [0, 1, 0]);
+        assert_eq!(frame(3., false, 0., true), [1, 1, 1]);
+    }
+
+    #[test]
+    fn only_transparent_anchors_supply_the_custom_row_label_transform() {
+        for transparent in [false, true] {
+            let ctx = Context::default();
+            let frame = |time| {
+                let mut result = None;
+                let _ = ctx.run(
+                    RawInput {
+                        time: Some(time),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        CentralPanel::default().show(ctx, |ui| {
+                            let anchor = GlassPopupAnchor::show(ui, |ui| ui.button("Trigger"));
+                            Popup::open_id(ctx, Popup::default_response_id(&anchor.response));
+                            let mut popup = GlassTransformPopup::anchored(&anchor);
+                            if transparent {
+                                popup = popup.transparent_anchor();
+                            }
+                            popup.show(|ui| {
+                                let probe = super::super::item::RowProbe::get(ui).unwrap();
+                                result = Some((
+                                    probe.label_layer.get().copied(),
+                                    ctx.layer_transform_to_global(ui.layer_id()),
+                                ));
+                                ui.add(super::super::GlassPopupItem::new("Updated").selected(true));
+                                ui.add(super::super::GlassPopupItem::new("Created"));
+                            });
+                        });
+                    },
+                );
+                result.unwrap()
+            };
+            frame(0.);
+            frame(0.02);
+            let (labels, layer) = frame(0.15);
+            assert!(layer.is_some_and(|t| t.scaling > 0. && t.scaling < 1.));
+            assert_eq!(labels, layer.filter(|_| transparent));
+        }
     }
 
     #[test]

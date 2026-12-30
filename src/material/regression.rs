@@ -129,6 +129,41 @@ fn four_corner_buttons_resolve_direction_scope_and_focus_together() {
 }
 
 #[test]
+fn floating_action_replaces_primary_alpha_only_on_the_unmasked_backdrop() {
+    let ctx = Context::default();
+    let texture = TextureId::User(73);
+    let primary = Color32::from_rgba_unmultiplied(255, 0, 0, 64);
+    for base in [Palette::LIGHT, Palette::DARK] {
+        Palette { primary, ..base }.apply(&ctx);
+        for alpha in [1., 0.5] {
+            let draw = |textured| {
+                frame(&ctx, 0., vec![], |ui| {
+                    let mut button = GlassFloatingActionButton::custom("Add", |_| {})
+                        .stroke(false)
+                        .shadow(false)
+                        .surface_alpha(alpha);
+                    if textured {
+                        button = button.backdrop_texture(texture);
+                    }
+                    ui.add(button);
+                })
+            };
+            let glass = draw(true);
+            let [Shape::Mesh(blur), Shape::Path(tint)] = glass.as_slice() else {
+                panic!("expected the backdrop and a single primary tint");
+            };
+            assert_eq!(blur.texture_id, texture);
+            assert_eq!(tint.fill, Color32::RED.gamma_multiply(0.92 * alpha));
+            let fallback = draw(false);
+            let [Shape::Path(fill)] = fallback.as_slice() else {
+                panic!("expected only the primary fill");
+            };
+            assert_eq!(fill.fill, primary.gamma_multiply(alpha));
+        }
+    }
+}
+
+#[test]
 fn floating_action_scales_custom_texture_and_optional_corner_clip_without_relayout() {
     let ctx = Context::default();
     ctx.style_mut(|s| s.animation_time = 0.);

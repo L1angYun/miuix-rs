@@ -292,6 +292,92 @@ impl Scene {
 }
 
 #[test]
+fn shrinking_a_context_menu_keeps_the_focused_action_visible_without_undoing_manual_scroll() {
+    use crate::{DropdownEntry, DropdownItem, OverlayDropdownPopup};
+    use egui::scroll_area::State as Scroll;
+    for window in [false, true] {
+        let ctx = Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let mut visible = false;
+        let mut items = [DropdownItem::new("Action"); 6];
+        items[5] = DropdownItem::new("Rename").selected(true);
+        let entries = [DropdownEntry::new(&items)];
+        let mut draw = |height, events| {
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(440., height))),
+                events,
+                ..Default::default()
+            };
+            let mut menu = None;
+            let _ = ctx.run(raw, |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let anchor = ui.button("Document");
+                    visible |= anchor.secondary_clicked();
+                    menu = Some(
+                        OverlayDropdownPopup::new(&anchor, &entries)
+                            .window(window)
+                            .visible(visible)
+                            .collapse_on_selection(false)
+                            .show(ui),
+                    );
+                });
+            });
+            let menu = menu.unwrap();
+            assert_eq!(crate::take_window_popup(&ctx), window && menu.expanded);
+            menu
+        };
+        let anchor = draw(600., vec![]).response;
+        let pos = anchor.rect.center();
+        let click = |pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Secondary,
+            modifiers: Modifiers::NONE,
+        };
+        draw(
+            600.,
+            vec![Event::PointerMoved(pos), click(true), click(false)],
+        );
+        let id = Popup::default_response_id(&anchor);
+        let last_id = id.with((0usize, 5usize));
+        // end_pass swaps the widget lists. read_response between frames
+        // prefers this_pass, which still holds the discarded geometry.
+        let tail = || ctx.viewport(|vp| *vp.prev_pass.widgets.get(last_id).unwrap());
+        for height in [600., 160.] {
+            assert!(draw(height, vec![]).expanded);
+            let row = tail();
+            assert!(ctx.memory(|m| m.has_focus(last_id)));
+            assert!(
+                row.interact_rect.contains(row.rect.center()),
+                "window={window}, height={height}, row={row:?}"
+            );
+        }
+        let enter = [true, false].map(|pressed| Event::Key {
+            key: Key::Enter,
+            physical_key: Some(Key::Enter),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+        assert_eq!(draw(160., enter.into()).activated, Some((0, 5)));
+
+        // Scrolling away from the focused item is intentional.
+        let state = ctx
+            .data(|d| d.get_temp::<State>(id.with("miuix.list")))
+            .unwrap();
+        let scroll = state.picture.unwrap().scroll;
+        let mut saved = Scroll::load(&ctx, scroll).unwrap();
+        assert!(saved.offset.y > 0.);
+        saved.offset.y = 0.;
+        saved.store(&ctx, scroll);
+        draw(160., vec![]);
+        assert!(!tail().interact_rect.is_positive());
+        draw(132., vec![]);
+        assert_eq!(Scroll::load(&ctx, scroll).unwrap().offset.y, 0.);
+    }
+}
+
+#[test]
 fn resizing_an_open_list_flips_placement_and_hits_together() {
     let ctx = Context::default();
     ctx.style_mut(|s| s.animation_time = 0.);
@@ -677,7 +763,8 @@ fn native_popup_recomputes_the_client_without_insetting_its_barrier() {
                                 Sense::click(),
                             );
                             let popup = ListPopup::new_in(ui, &anchor);
-                            assert_eq!(popup.content_bounds(), window);
+                            assert_eq!(popup.host().bounds, window);
+                            assert_eq!(popup.content_bounds(), client);
                             let popup = popup.window(true).open(&mut open).max_height(800.);
                             assert_eq!(popup.host().bounds, window);
                             assert_eq!(popup.content_bounds(), client);
@@ -697,6 +784,189 @@ fn native_popup_recomputes_the_client_without_insetting_its_barrier() {
         assert!(client.contains_rect(panel));
         assert_eq!(panel.height(), client.height() - 16.);
         assert!(crate::take_window_popup(&ctx));
+    }
+}
+
+#[test]
+fn overlay_list_places_rows_in_the_frame_but_the_scrim_fills_the_local_scaffold() {
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let window = Rect::from_min_size(Pos2::ZERO, vec2(500., 420.));
+    let pane = Rect::from_min_max(pos2(40., 40.), pos2(380., 340.));
+    let frame = crate::WindowComponentFrame {
+        insets: crate::SafeInsets {
+            left: 100.,
+            top: 115.,
+            bottom: 110.,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let client = pane.intersect(frame.bounds(window));
+    let draw = |events| {
+        let mut dismissed = false;
+        let mut panel = Rect::NOTHING;
+        let output = ctx.run(
+            RawInput {
+                screen_rect: Some(window),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let mut owner = ui.new_child(egui::UiBuilder::new().max_rect(pane));
+                    frame.scope(&mut owner, |ui| {
+                        crate::Scaffold::new().show(ui, |ui| {
+                            let anchor = ui.interact(
+                                Rect::from_min_size(pos2(-100., -60.), vec2(50., 20.)),
+                                Id::new("offscreen"),
+                                Sense::click(),
+                            );
+                            panel = OverlayListPopup::new_in(ui, &anchor)
+                                .in_scaffold(ui)
+                                .visible(true)
+                                .on_dismiss_request(|| dismissed = true)
+                                .show_rows(12, |ui, _| {
+                                    assert_eq!(crate::WindowComponentFrame::of(ui), Some(frame));
+                                    let _ = ui.allocate_response(
+                                        vec2(ui.available_width(), 44.),
+                                        Sense::click(),
+                                    );
+                                })
+                                .unwrap()
+                                .response
+                                .rect;
+                        });
+                    });
+                });
+            },
+        );
+        (panel, dismissed, output)
+    };
+    for _ in 0..3 {
+        let _ = draw(vec![]);
+    }
+    let (panel, _, output) = draw(vec![]);
+    assert!(client.contains_rect(panel));
+    assert_eq!(panel.left_top(), client.left_top() + vec2(0., 8.));
+    assert_eq!(panel.height(), client.height() - 16.);
+    assert!(output.shapes.iter().any(|entry| {
+        matches!(&entry.shape, Shape::Rect(r) if r.rect == pane && (1..255).contains(&r.fill.a()))
+            && entry.clip_rect.contains_rect(pane)
+    }));
+    let tap = |pos| {
+        let button = |pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        draw(vec![Event::PointerMoved(pos), button(true), button(false)]).1
+    };
+    assert!(!tap(pos2(20., 70.)));
+    assert!(tap(pos2(150., 70.)));
+}
+
+#[test]
+fn a_collapsed_list_client_keeps_its_sheet_backdrop_and_drag_target() {
+    let window = Rect::from_min_size(Pos2::ZERO, vec2(420., 800.));
+    let pane = Rect::from_min_max(pos2(30., 500.), pos2(390., 790.));
+    for rtl in [false, true] {
+        let ctx = Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let mut open = true;
+        let mut draw = |collapsed: bool, events| {
+            let mut dismissed = false;
+            let mut target = Id::NULL;
+            let mut rows = false;
+            let mut rect = Rect::NOTHING;
+            let output = ctx.run(
+                RawInput {
+                    screen_rect: Some(window),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    let sheet = crate::BottomSheet::new("owner").show(ctx, &mut open, |ui| {
+                        let frame = crate::WindowComponentFrame {
+                            insets: crate::SafeInsets {
+                                bottom: if collapsed { 320. } else { 30. },
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        };
+                        frame.scope(ui, |ui| {
+                            let anchor = ui.button("Options");
+                            target = Popup::default_response_id(&anchor).with("dismiss");
+                            let _ = OverlayListPopup::new_in(ui, &anchor)
+                                .bounds(pane)
+                                .rtl(rtl)
+                                .visible(true)
+                                .on_dismiss_request(|| dismissed = true)
+                                .show(|ui| {
+                                    assert_eq!(crate::controls::reading_rtl(ui), rtl);
+                                    assert_eq!(crate::WindowComponentFrame::of(ui), Some(frame));
+                                    rows = true;
+                                    ui.label("Item");
+                                });
+                        });
+                        ui.add_space(230.);
+                    });
+                    rect = sheet.rect.unwrap();
+                    assert!(!sheet.dismiss_requested);
+                },
+            );
+            assert_eq!(rows, !collapsed);
+            assert!(Popup::is_any_open(&ctx));
+            assert!(output.shapes.iter().any(|entry| {
+                matches!(&entry.shape, Shape::Rect(r) if r.rect == pane && r.fill.a() > 0)
+            }));
+            (rect, target, dismissed)
+        };
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        draw(false, vec![]);
+        let (sheet, _, _) = draw(false, vec![]);
+        draw(true, vec![]);
+        // Repeatable drags in both directions, including a release outside.
+        let mut seed = 0x3456_u32;
+        for i in 0..6 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let start = pos2(60. + (seed % 300) as f32, sheet.top() + 12.);
+            let end = start
+                + vec2(
+                    ((seed >> 16) % 150) as f32 - 75.,
+                    if i % 2 == 0 { 95. } else { -95. },
+                );
+            let (_, pressed, _) = draw(true, vec![Event::PointerMoved(start), button(start, true)]);
+            let blocker = ctx.read_response(pressed).unwrap();
+            assert!(
+                ctx.memory(|m| m.allows_interaction(blocker.layer_id)),
+                "sheet covered the backdrop after press {i}, rtl={rtl}"
+            );
+            let (held, target, _) = draw(true, vec![Event::PointerMoved(end)]);
+            assert_eq!(target, pressed);
+            assert_eq!(ctx.dragged_id(), Some(target));
+            assert_eq!(held, sheet);
+            assert!(!draw(true, vec![button(end, false)]).2);
+        }
+        let tap = pos2(130., 650.);
+        assert!(
+            draw(
+                true,
+                vec![
+                    Event::PointerMoved(tap),
+                    button(tap, true),
+                    button(tap, false)
+                ]
+            )
+            .2
+        );
+        assert_eq!(draw(false, vec![]).0, sheet);
     }
 }
 
@@ -874,6 +1144,55 @@ fn scrolling_the_trigger_past_a_viewport_edge_moves_the_list_and_its_hit_map() {
             assert_eq!(panel.right_top(), pos2(380., 248. - offset));
             assert!(row.contains(panel.center()));
         }
+    }
+}
+
+#[test]
+fn dismissed_rows_follow_the_offscreen_anchor_without_rerunning_content() {
+    for window in [false, true] {
+        let ctx = Context::default();
+        let draw = |open, top| {
+            let output = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(440., 600.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        let anchor = ui.interact(
+                            Rect::from_min_size(pos2(80., top), vec2(80., 50.)),
+                            Id::new("moving anchor"),
+                            Sense::click(),
+                        );
+                        let popup =
+                            ListPopup::new(&anchor)
+                                .window(window)
+                                .visible(open)
+                                .show(|ui| {
+                                    assert!(open);
+                                    let (_, row) =
+                                        ui.allocate_exact_size(vec2(200., 56.), Sense::click());
+                                    ui.painter().rect_filled(row.rect, 0., Color32::BLUE);
+                                });
+                        assert_eq!(popup.is_some(), open);
+                    });
+                },
+            );
+            output
+                .shapes
+                .into_iter()
+                .find_map(|entry| match entry.shape {
+                    Shape::Rect(row) if row.fill == Color32::BLUE => Some(row.rect.top()),
+                    _ => None,
+                })
+        };
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let _ = draw(true, 100.);
+        assert_eq!(draw(true, 100.), Some(158.));
+        // The first exit sample retains full opacity and the original row,
+        // but its new origin is clamped to the host's top margin.
+        ctx.style_mut(|s| s.animation_time = 0.2);
+        assert_eq!(draw(false, -160.), Some(8.));
     }
 }
 

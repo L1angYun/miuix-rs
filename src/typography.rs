@@ -24,6 +24,7 @@ use std::sync::Arc;
 mod advances;
 mod labels;
 pub(crate) mod mask;
+pub(crate) use advances::editor_advance;
 pub use labels::MeshLabels;
 pub use mask::{synthetic_bold_mask, synthetic_bold_mask_with_phase};
 

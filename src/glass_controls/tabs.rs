@@ -12,7 +12,7 @@ use crate::{
     geometry::fill_squircle,
     glass::{nav_content, navigation_events},
     nav::mix_oklab,
-    navigation::{centered, weighted_slot},
+    navigation::{centered, points, weighted_slot},
     typography::{TextStyle, TextStyles, paint_galley, platform_dp, uses_platform_metrics},
 };
 use egui::{
@@ -83,6 +83,7 @@ pub struct GlassTabRow<'a> {
     height: Option<f32>,
     gap: Option<f32>,
     min_tab_width: f32,
+    content_padding: [f32; 4],
     edge: Edge,
     shadow: bool,
 }
@@ -112,6 +113,7 @@ impl<'a> GlassTabRow<'a> {
             height: None,
             gap: None,
             min_tab_width: 76.,
+            content_padding: [0.; 4],
             edge: Edge::Theme,
             shadow: true,
         }
@@ -210,6 +212,31 @@ impl<'a> GlassTabRow<'a> {
         } else {
             LayoutMode::Pills
         };
+        self
+    }
+
+    /// Space before the first and after the last scrollable pill, in points.
+    /// These margins scroll with the tabs. Start is on the right in RTL.
+    /// Fixed and segmented rows ignore this setting. Defaults to zero.
+    ///
+    /// ```
+    /// # fn show(ui: &mut egui::Ui, current: &mut usize) {
+    /// ui.add(miuix::GlassTabRow::new(current, &["Photos", "Albums", "Shared"])
+    ///     .scrollable(true)
+    ///     .content_padding(24., 8.));
+    /// # }
+    /// ```
+    pub fn content_padding(mut self, start: f32, end: f32) -> Self {
+        self.content_padding[0] = points(start);
+        self.content_padding[1] = points(end);
+        self
+    }
+
+    /// Extra space above and below scrollable pills, in points. This increases
+    /// the row height without changing pill size or hit targets. Defaults to zero.
+    pub fn vertical_content_padding(mut self, top: f32, bottom: f32) -> Self {
+        self.content_padding[2] = points(top);
+        self.content_padding[3] = points(bottom);
         self
     }
 
@@ -843,7 +870,15 @@ impl Widget for GlassTabRow<'_> {
                 Self::HEIGHT
             }),
         );
-        let (rect, mut response) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+        let [start, end, top, bottom] =
+            if self.mode == LayoutMode::Scroll && self.content_padding != [0.; 4] {
+                self.content_padding.map(|v| platform_dp(ui, v))
+            } else {
+                [0.; 4]
+            };
+        let outer_height = top + height + bottom;
+        let (rect, mut response) =
+            ui.allocate_exact_size(vec2(width, outer_height), Sense::hover());
         let rtl = crate::controls::reading_rtl(ui);
         let id = response.id.with(("glass_tabs", self.mode, n, rtl));
         let scroll_id = response.id.with("glass_scroll");
@@ -906,7 +941,9 @@ impl Widget for GlassTabRow<'_> {
                 self.labels,
                 [gap, padding, min_width, height],
             );
-            let total = slots.total;
+            // Content padding moves the strip as a unit. Keep cached pill
+            // measurements and label identities independent of these margins.
+            let total = start + slots.total + end;
             let max_scroll = (total - width).max(0.);
             // rememberScrollState stores distance from logical start, even
             // when the viewport, labels or number of tabs change. Clamp it
@@ -934,10 +971,15 @@ impl Widget for GlassTabRow<'_> {
                 .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden);
             let out = scroll.show(&mut child, |ui| {
                 let mut shift = ui.next_widget_position().to_vec2();
-                if rtl {
-                    shift.x += (width - total).max(0.);
-                }
-                ui.allocate_space(vec2(total.max(width), height));
+                // Track mirrors only the pills. Its left origin follows the
+                // physical left margin, plus any spare space in a short RTL row.
+                shift.x += if rtl {
+                    end + (width - total).max(0.)
+                } else {
+                    start
+                };
+                shift.y += top;
+                ui.allocate_space(vec2(total.max(width), outer_height));
                 let track = Track::new(&slots.rows, rtl, shift);
                 self.draw(
                     ui,

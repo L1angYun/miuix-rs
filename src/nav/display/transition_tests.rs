@@ -602,6 +602,116 @@ fn scoped_pages_keep_duplicate_keys_distinct_through_exit_and_unload() {
 }
 
 #[test]
+fn custom_transform_and_scrim_share_the_page_context_through_release() {
+    use crate::nav::{NavBackEvent, NavGraphicsTransition, NavTransform};
+    use egui::{Direction, emath::TSTransform};
+
+    static SLIDE: NavGraphicsTransition = NavGraphicsTransition::new(|s| NavTransform {
+        translation: -s.relative_depth,
+        ..Default::default()
+    });
+    let ctx = Context::default();
+    let mut display = NavDisplay::new("custom-context");
+    let mut nav = NavController::new(0_u8);
+    nav.push(1);
+    display.entry_transition =
+        Some(|key| (*key == 1).then_some(NavTransition::Custom(&SLIDE).into()));
+    display.transform_with_context = Some(|style, page| {
+        assert!(std::ptr::eq(style, &SLIDE));
+        assert_eq!(*page.route_key, page.scope.index as u8);
+        assert_eq!(page.layout_direction, Direction::RightToLeft);
+        assert_eq!(
+            page.window_to_local(pos2(167., 86.)),
+            Some(pos2(23.5, 10.5))
+        );
+        assert!(page.swipe.is_none());
+        let touch = page.predictive.unwrap();
+        assert_eq!(touch.initial_touch_x, None);
+        assert_eq!(touch.touch_x, Some(90.));
+        Some(NavTransform {
+            translation_y: (touch.touch_y - touch.initial_touch_y) / 100.,
+            ..(style.transform)(page.scope)
+        })
+    });
+    display.scrim_with_context = Some(|style, covered| {
+        assert!(std::ptr::eq(style, &SLIDE));
+        assert_eq!(*covered.route_key, 0);
+        assert_eq!(covered.layout_direction, Direction::RightToLeft);
+        assert_eq!(covered.layout_position_in_window(), pos2(120., 65.));
+        assert_eq!(covered.predictive.unwrap().initial_touch_y, 50.);
+        Some(covered.predictive.unwrap().touch_y / 100.)
+    });
+    let _ = ctx.run(RawInput::default(), |ctx| {
+        let ui = Ui::new(
+            ctx.clone(),
+            Id::new("host"),
+            UiBuilder::new()
+                .layout(Layout::top_down(Align::Max))
+                .max_rect(screen()),
+        );
+        ctx.set_transform_layer(ui.layer_id(), TSTransform::new(vec2(80., -35.), 2.));
+        display.update_in(&ui, &mut nav, screen(), true);
+    });
+    let mut stream = display.begin_predictive_back_stream(&ctx, &nav).unwrap();
+    let down = NavBackEvent {
+        touch_y: 50.,
+        ..Default::default()
+    };
+    let half = NavBackEvent {
+        progress: 0.5,
+        touch_y: 75.,
+        ..down
+    };
+    assert!(stream.progress(&mut display, &ctx, down));
+    assert!(stream.progress_sample(&mut display, &ctx, half.with_touch_x(90.)));
+    let check = |display: &NavDisplay<u8>, removing| {
+        let layers: Vec<_> = display.layers().collect();
+        assert_eq!(layers[0].translation_y, 0.25);
+        let top = &layers[1];
+        assert_eq!(top.removing, removing);
+        assert_eq!(
+            (top.translation, top.translation_y, top.scrim),
+            (0.5, 0.25, 0.375)
+        );
+    };
+    check(&display, false);
+    assert!(stream.finish(&mut display, &ctx, &mut nav, true));
+    check(&display, true);
+}
+
+#[test]
+fn displacement_only_prediction_falls_back_without_synthesizing_a_touch() {
+    use crate::nav::{NavGraphicsTransition, NavTransform};
+
+    static STYLE: NavGraphicsTransition = NavGraphicsTransition {
+        scrim: Some(|_| 0.25),
+        ..NavGraphicsTransition::new(|_| NavTransform {
+            opacity: 0.75,
+            ..Default::default()
+        })
+    };
+    let ctx = Context::default();
+    let mut display = NavDisplay::new("no-touch");
+    let mut nav = NavController::new(0_u8);
+    nav.push(1);
+    display.transition = Some(NavTransition::Custom(&STYLE).into());
+    display.transform_with_context = Some(|_, page| {
+        assert!(page.scope.gesture.is_some());
+        assert!(page.swipe.is_none() && page.predictive.is_none());
+        None
+    });
+    display.scrim_with_context = Some(|_, page| {
+        assert!(page.swipe.is_none() && page.predictive.is_none());
+        None
+    });
+    let _ = ctx.run(RawInput::default(), |_| {});
+    assert!(display.begin_predictive_back(&ctx, &nav));
+    display.predict_back(&ctx, 0.5);
+    let top = display.layers().last().unwrap();
+    assert_eq!((top.opacity, top.scrim), (0.75, 0.125));
+}
+
+#[test]
 fn page_context_uses_the_whole_transformed_host_and_resets_for_window_updates() {
     use egui::{Direction, emath::TSTransform};
     let ctx = Context::default();

@@ -287,6 +287,90 @@ fn resizing_a_held_thumb_recomputes_the_scale_for_both_axes_and_directions() {
 }
 
 #[test]
+fn rtl_scrollbars_follow_the_slider_in_a_left_packed_popup() {
+    for density in [1.25, 1.75, 2.] {
+        let ctx = Context::default();
+        let draw = |events, force_ltr| {
+            let mut raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(240., 320.))),
+                events,
+                ..Default::default()
+            };
+            raw.viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(density);
+            let mut sample = None;
+            // A wheel event can trigger a second layout in this frame.
+            let mut x = 400.;
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ctx, |ui| {
+                        // PopupLayout forwards its owner's direction without changing
+                        // the detached Ui's default left-aligned packing.
+                        let mut popup = ui.new_child(
+                            egui::UiBuilder::new()
+                                .ui_stack_info(crate::menus::direction_info(true)),
+                        );
+                        let ui = &mut popup;
+                        let mut out =
+                            crate::OverscrollArea::vertical()
+                                .line_wheel()
+                                .show(ui, |list| {
+                                    list.set_min_height(1000.);
+                                    list.add_space(72.);
+                                    let label = list.label("Volume").rect;
+                                    let mut value = 0.25;
+                                    let slider =
+                                        list.add(crate::Slider::new(&mut value, 0.0..=1.)).rect;
+                                    (label.top(), slider.top())
+                                });
+                        let view = out.scroll.inner_rect;
+                        let mut vertical = VerticalScrollBar::new().fade(false);
+                        let mut horizontal = HorizontalScrollBar::new().fade(false);
+                        if force_ltr {
+                            vertical = vertical.right_to_left(false);
+                            horizontal = horizontal.right_to_left(false);
+                        }
+                        let hit = vertical.attach(ui, &mut out.scroll).unwrap().rect;
+                        if force_ltr {
+                            assert_eq!(hit.right(), view.right());
+                        } else {
+                            assert_eq!(hit.left(), view.left());
+                        }
+                        let mut adapter = HorizontalScrollAdapter::new(&mut x, 1000., 200.);
+                        horizontal
+                            .attach_adapter(ui, Id::new("horizontal"), view, &mut adapter)
+                            .unwrap()
+                            .request_focus();
+                        sample = Some((out.scroll.inner, x));
+                    });
+            });
+            sample.unwrap()
+        };
+        let arrow = Event::Key {
+            key: Key::ArrowLeft,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        let ((label, slider), _) = draw(vec![Event::PointerMoved(pos2(120., 160.))], false);
+        let wheel = Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0., -1.),
+            modifiers: Default::default(),
+        };
+        assert_eq!(draw(vec![wheel, arrow.clone()], false).1, 420.);
+        let ((moved_label, moved_slider), _) = draw(vec![], false);
+        assert!(moved_label < label);
+        assert!(((label - moved_label) - (slider - moved_slider)).abs() * density <= 1.);
+        assert_eq!(draw(vec![arrow], true).1, 380.);
+    }
+}
+
+#[test]
 fn fractional_track_padding_clears_a_tall_pinned_header() {
     let padding = MarginF32 {
         top: 302.25,

@@ -305,6 +305,7 @@ impl<'a> GlassTextField<'a> {
     }
 
     /// Validate each complete insertion, including paste and IME edits.
+    /// If [Self::char_limit] shortens it, also validate the nonempty prefix.
     pub fn accept_insertion(mut self, predicate: fn(&str) -> bool) -> Self {
         self.accept = Some(predicate);
         self
@@ -400,6 +401,35 @@ fn displayed(text: &str, map: Option<DisplayMap<'_>>) -> String {
             })
             .collect(),
     }
+}
+
+// Paragraph tracking fixes each glyph's start, but there is no next glyph
+// to fix the last stop. For an unwrapped shaped line keep the selection,
+// pointer midpoint and IME anchor on the same pen as the painted caret.
+fn align_editor_end(ui: &Ui, font: &FontId, galley: &mut Arc<egui::Galley>) {
+    let [line] = galley.rows.as_slice() else {
+        return;
+    };
+    if line.glyphs.is_empty() || galley.elided || font.family == egui::FontFamily::Proportional {
+        return;
+    }
+    let Some(end) = crate::typography::editor_advance(ui, font, galley.text()) else {
+        return;
+    };
+    let scale = ui.pixels_per_point();
+    let last = line.glyphs.last().unwrap();
+    if end <= last.pos.x
+        || end > galley.job.wrap.max_width
+        || (end * scale).round() == (line.size.x * scale).round()
+    {
+        return;
+    }
+    let advance = end - last.pos.x;
+    let galley = Arc::make_mut(galley);
+    let row = Arc::make_mut(&mut galley.rows[0].row);
+    row.glyphs.last_mut().unwrap().advance_width = advance;
+    row.size.x = end;
+    galley.rect.max.x = end;
 }
 
 // TextEdit aligns the galley as a whole. Align the shorter lines too, using
@@ -910,6 +940,8 @@ impl Widget for GlassTextField<'_> {
                 let mut galley = crate::typography::layout_paragraph(ui, job);
                 if rtl {
                     align_rows_to_end(&mut galley);
+                } else {
+                    align_editor_end(ui, &font, &mut galley);
                 }
                 return formatted::Layout::new(ui, value, galley, None);
             }
@@ -1123,6 +1155,7 @@ impl Widget for GlassTextField<'_> {
         } else {
             None
         };
+        let composing = preview.is_some();
         let mut borrowed;
         let mut editable;
         let buffer: &mut dyn TextBuffer = if self.read_only {
@@ -1229,8 +1262,12 @@ impl Widget for GlassTextField<'_> {
         }
         let layer_id = ui.layer_id();
         let desktop = paint && can_edit && uses_platform_metrics(ui);
-        let start = (paint && (desktop || (has_label && offset != 0) || formatter.is_some()))
-            .then(|| ui.ctx().graphics_mut(|g| g.entry(layer_id).next_idx()));
+        let start = (paint
+            && (desktop
+                || (single && composing)
+                || (has_label && offset != 0)
+                || formatter.is_some()))
+        .then(|| ui.ctx().graphics_mut(|g| g.entry(layer_id).next_idx()));
         let mut out = if let Some(scroll) = scroll {
             let area = ScrollArea::vertical()
                 .id_salt(id.with("lines"))
@@ -1276,7 +1313,6 @@ impl Widget for GlassTextField<'_> {
             }
         }
         let offsets = display.map(|display| display.paint(&child, start, &mut out));
-        let composing = preview.is_some();
         if !composing {
             transform::remember_offset(ui, id, out.galley_pos.x - out.text_clip_rect.left());
         }
@@ -1312,12 +1348,29 @@ impl Widget for GlassTextField<'_> {
         if response.changed() {
             ui.ctx().request_repaint();
         }
-        let mut translation = Vec2::ZERO;
-        if has_label && floating != filled && offset != 0 {
-            // TextEdit handles input during painting. Move this editor's
-            // text, caret, clip and IME anchor together on the change frame.
-            let delta = vec2(0., f32::from(if filled { offset } else { -offset }));
-            translation = delta;
+        let translation = if has_label && floating != filled && offset != 0 {
+            vec2(0., f32::from(if filled { offset } else { -offset }))
+        } else {
+            Vec2::ZERO
+        };
+        // The temporary IME editor has fresh history and zero scroll. Reuse
+        // the committed viewport as long as the active end remains visible.
+        // Only the text and candidate anchor scroll inside the fixed clip.
+        let mut delta = translation;
+        let viewport = out.text_clip_rect;
+        if single
+            && composing
+            && let Some(range) = out.cursor_range
+            && viewport.width() > 0.
+            && out.galley.size().x > viewport.width()
+        {
+            let end = out.galley.pos_from_cursor(range.primary).left();
+            let scroll = (-transform::remembered_offset(ui, id))
+                .clamp(end - viewport.width(), end)
+                .clamp(0., out.galley.size().x - viewport.width());
+            delta.x = viewport.left() - scroll - out.galley_pos.x;
+        }
+        if delta != Vec2::ZERO {
             if let Some(start) = start {
                 // TextEdit expands the text viewport by one point for its
                 // cursor. Apply the fixed parent clip *after* moving that
@@ -1326,7 +1379,7 @@ impl Widget for GlassTextField<'_> {
                     .text_clip_rect
                     .expand(1.)
                     .intersect(edit_rect)
-                    .translate(delta)
+                    .translate(translation)
                     .intersect(painter.clip_rect());
                 ui.ctx().graphics_mut(|g| {
                     let list = g.entry(layer_id);
@@ -1346,15 +1399,15 @@ impl Widget for GlassTextField<'_> {
             }
             if response.has_focus() {
                 // IME output is already in viewport coordinates.
-                let delta = delta
-                    * ui.ctx()
-                        .layer_transform_to_global(layer_id)
-                        .unwrap_or_default()
-                        .scaling;
+                let scale = ui
+                    .ctx()
+                    .layer_transform_to_global(layer_id)
+                    .unwrap_or_default()
+                    .scaling;
                 ui.output_mut(|o| {
                     if let Some(ime) = &mut o.ime {
-                        ime.rect = ime.rect.translate(delta);
-                        ime.cursor_rect = ime.cursor_rect.translate(delta);
+                        ime.rect = ime.rect.translate(translation * scale);
+                        ime.cursor_rect = ime.cursor_rect.translate(delta * scale);
                     }
                 });
             }
@@ -1385,7 +1438,7 @@ impl Widget for GlassTextField<'_> {
             ui.memory_mut(|m| m.caches.cache::<PasswordSessions>().set(id, session));
         }
         if let Some(callback) = self.on_layout {
-            let galley_pos = out.galley_pos + translation;
+            let galley_pos = out.galley_pos + delta;
             let cursor_range = out.cursor_range.filter(|_| response.has_focus());
             let cursor_rect = cursor_range.map(|range| {
                 egui::text_selection::text_cursor_state::cursor_rect(

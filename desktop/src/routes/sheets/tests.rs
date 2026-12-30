@@ -163,15 +163,23 @@ fn pointer(pos: Pos2, pressed: bool) -> Event {
 
 #[test]
 fn separate_window_and_overlay_share_options_but_keep_local_dismiss_settings() {
+    // Check the closed preference row itself. The popup also draws both labels.
+    let assert_value = |s: &Scene, selected: &str| {
+        let title = s.label("DropdownPref");
+        let value = s.label(selected);
+        assert!(value.x > title.x && (value.y - title.y).abs() < 8.);
+    };
     let mut s = Scene::new();
     s.click("Standard sheet in a separate window");
     assert!(s.window && s.demo.window.open);
+    assert_value(&s, "Option 1");
     s.click("SwitchPref");
     assert!(!s.demo.settings.checked);
     s.click("DropdownPref");
     s.click("Option 2");
     assert!(s.window && s.demo.window.open);
     assert_eq!(s.demo.settings.choice, 1);
+    assert_value(&s, "Option 2");
     s.click("Allow Dismiss");
     s.click("Enable Nested Scroll");
     assert!(!s.demo.window.allow && !s.demo.window.nested);
@@ -184,6 +192,7 @@ fn separate_window_and_overlay_share_options_but_keep_local_dismiss_settings() {
     assert!(!s.window && s.demo.overlay.open);
     assert!(s.demo.overlay.allow && s.demo.overlay.nested);
     assert_eq!(s.demo.settings.choice, 1);
+    assert_value(&s, "Option 2");
     s.click("SwitchPref");
     assert!(s.demo.settings.checked);
     s.key(Key::BrowserBack);

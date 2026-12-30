@@ -3,7 +3,7 @@
 //! Keep visible masks in the presented frame cache. On a scroll reversal
 //! reuse recently hidden textures without decoding or uploading them again.
 
-use super::{Coverage, Symbol, clamp_weight};
+use super::{Coverage, Symbol, SymbolRef};
 use egui::{
     Color32, Context, Id, IdMap, Mesh, Rect, Shape, TextureHandle, TextureId, TextureOptions, Vec2,
     cache::CacheTrait,
@@ -14,7 +14,12 @@ use std::{
 };
 
 type Style = ([usize; 2], [u32; 2], u32, usize, Coverage);
-type Key = (Symbol, Style);
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+enum Geometry {
+    Catalog(Symbol),
+    Custom(Id),
+}
+type Key = (Geometry, Style);
 type Mask = (TextureHandle, Rect);
 
 // Bound offscreen storage across all sizes and weights in this context.
@@ -146,7 +151,7 @@ impl CacheTrait for Slots {
     }
 }
 
-impl Symbol {
+impl SymbolRef<'_> {
     pub(super) fn with_mask<R>(
         self,
         ctx: &Context,
@@ -156,7 +161,11 @@ impl Symbol {
         mut coverage: Coverage,
         render: impl Fn(TextureId, Rect, &mut Quad) -> R,
     ) -> R {
-        let weight = clamp_weight(weight);
+        let weight = self.metrics().clamp_weight(weight);
+        let geometry = match self {
+            Self::Catalog(s) => Geometry::Catalog(s),
+            Self::Custom(s) => Geometry::Custom(s.geometry),
+        };
         let lookup = crate::presented::with_cache(
             ctx,
             |memory| {
@@ -179,7 +188,7 @@ impl Symbol {
                     max,
                     coverage,
                 );
-                (self, style)
+                (geometry, style)
             },
             |slots: &mut Slots, key| {
                 let slot = slots.active.entry(Id::new(key)).or_insert_with(|| Slot {
@@ -211,7 +220,7 @@ impl Symbol {
         let (texture, footprint) = pending.get_or_init(|| {
             let (image, footprint) = self.rasterize_bounds(dims, extent, weight, max, coverage);
             let texture = ctx.load_texture(
-                format!("miuix::{self:?}@{dims:?}/{weight}"),
+                format!("miuix::{}@{dims:?}/{weight}", self.name()),
                 image,
                 TextureOptions::LINEAR,
             );
@@ -220,8 +229,9 @@ impl Symbol {
         // The first draw does not need a second lock to store its quad.
         render(texture.id(), *footprint, &mut Quad::default())
     }
-
-    #[cfg(test)]
+}
+#[cfg(test)]
+impl Symbol {
     pub(super) fn mask(
         self,
         ctx: &Context,
@@ -231,7 +241,7 @@ impl Symbol {
         max: usize,
         coverage: Coverage,
     ) -> (TextureId, Rect) {
-        self.with_mask(
+        SymbolRef::Catalog(self).with_mask(
             ctx,
             (dims, extent),
             weight,
@@ -285,7 +295,7 @@ mod tests {
                 } else {
                     super::super::Placement::Frame
                 };
-                Symbol::Back.paint_with_coverage(
+                SymbolRef::Catalog(Symbol::Back).paint_with_coverage(
                     &painter,
                     rect,
                     tint,

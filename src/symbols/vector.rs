@@ -1,12 +1,10 @@
 // Copyright 2026, compose-miuix-ui contributors
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Static vector snapshots of built-in symbols, with unflattened quadratic curves.
+//! Static vector snapshots of variable symbols, with unflattened quadratic curves.
 //! Adapted from Miuix Symbol.kt and SymbolOutline.kt (Apache-2.0).
 
-use super::{
-    ASCENT, EM_HEIGHT, OUTLINES, Point, Rasterizer, Symbol, clamp_weight, point, short, variation,
-};
+use super::{Point, Rasterizer, Symbol, SymbolRef, point, short};
 use egui::{Color32, Pos2, Vec2, pos2, vec2};
 use std::fmt::Write as _;
 
@@ -56,15 +54,22 @@ impl Symbol {
     /// ```
     #[must_use]
     pub fn to_image_vector(self, weight: f32) -> ImageVector {
-        let weight = clamp_weight(weight);
-        let (delta, factor) = variation(weight);
-        let bytes = &OUTLINES[self.offset()..];
+        SymbolRef::Catalog(self).to_image_vector(weight)
+    }
+}
+
+impl SymbolRef<'_> {
+    pub(super) fn to_image_vector(self, weight: f32) -> ImageVector {
+        let m = self.metrics();
+        let weight = m.clamp_weight(weight);
+        let (delta, factor) = m.variation(weight);
+        let bytes = self.bytes();
         let count = short(bytes, 6) as usize;
         let points = &bytes[8 + 2 * count..];
         let at = |i: usize| {
             let p = &points[13 * i..];
             let coord = |j| f32::from(short(p, j)) + f32::from(short(p, j + 2 * delta)) * factor;
-            (pos2(coord(1), ASCENT - coord(3)), p[0] != 0)
+            (pos2(coord(1), f32::from(m.ascent) - coord(3)), p[0] != 0)
         };
         let total = short(bytes, 6 + 2 * count) as usize;
         let mut nodes = Vec::with_capacity(total + 2 * count);
@@ -76,7 +81,7 @@ impl Symbol {
             }
             first = end;
         }
-        let viewport = vec2(self.advance_width_at(weight).max(1.0), EM_HEIGHT);
+        let viewport = vec2(m.advance_width_at(weight).max(1.0), m.em_height());
         ImageVector {
             name: format!("{}@{}", self.name(), weight as u32),
             weight,
@@ -253,7 +258,7 @@ fn monotone(raster: &mut Rasterizer, a: Point, b: Point, c: Point) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Coverage, REGULAR, Symbol};
+    use super::super::{Coverage, REGULAR, Symbol, SymbolRef};
     use super::{PathNode::*, append_contour};
     use egui::{Color32, Context, Vec2, pos2, vec2};
 
@@ -377,7 +382,7 @@ mod tests {
     #[test]
     fn desktop_coverage_preserves_shared_edges_and_interior_y_extrema() {
         let vector = |symbol: Symbol| {
-            symbol
+            SymbolRef::Catalog(symbol)
                 .rasterize_bounds([44; 2], Vec2::splat(44.0), REGULAR, 4096, Coverage::Vector)
                 .0
         };
@@ -414,7 +419,7 @@ mod tests {
 
     #[test]
     fn paste_edit_point_has_no_stray_ink_under_its_flat_bottom() {
-        let (icon, _) = Symbol::PasteEditPoint.rasterize_bounds(
+        let (icon, _) = SymbolRef::Catalog(Symbol::PasteEditPoint).rasterize_bounds(
             [64; 2],
             Vec2::splat(64.0),
             REGULAR,

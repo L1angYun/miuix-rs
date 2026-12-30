@@ -349,7 +349,12 @@ pub(super) fn show_switch(
     let expanded = if animated { effects.expanded } else { active };
     let scale = thumb_scale(ui, id.with("thumb_scale"), expanded);
     let colors = colors.unwrap_or_else(|| SwitchColors::from_palette(palette));
-    let (track, thumb) = colors.pair(!effects.paint_disabled, selected);
+    // Switch.kt animates both colors from the same composed binding. A drag
+    // commits immediately, but the new colors arrive on the next composition.
+    let (track, thumb) = colors.pair(
+        !effects.paint_disabled,
+        if animated { old } else { checked },
+    );
     let bg = color_spring(ui, id.with("track_color"), track, 0.99, 438.6);
     let fg = color_spring(ui, id.with("thumb_color"), thumb, 1., 1500.);
     Squircle::of(ui).fill_with_overlay(ui.painter(), rect, 14., bg, overlay);

@@ -1259,9 +1259,13 @@ impl GlassNavigationBar<'_> {
         } else if let Some(effect) = self.effect.take() {
             self.effect_surface(ui, surface_rect, *effect, body, p.dark, rtl)
         } else {
+            let mut front = crate::glass_effect::GlassFront::default();
+            if actions && self.surface_alpha < 1. && self.backdrop_texture.is_none() {
+                front.action_fallback_alpha = Some(self.surface_alpha);
+            }
             (
                 surface(ui.painter(), surface_rect, body, p.dark, &self, rtl),
-                Default::default(),
+                front,
             )
         };
         let contains_down = |pos| match self.corners {
@@ -1585,6 +1589,12 @@ impl GlassNavigationBar<'_> {
             };
         let mut content = state.animate(ui, self.min_height, active, slot, frame, ppp);
 
+        // glassPanel's flat fallback fades the whole action row. The body
+        // and edge already include surface alpha, so fade only the buttons.
+        let parent_opacity = ui.opacity();
+        if let Some(alpha) = front.action_fallback_alpha {
+            ui.multiply_opacity(alpha);
+        }
         let clip = clip.map(|clip| {
             let first = ui.ctx().graphics_mut(|g| g.entry(ui.layer_id()).next_idx());
             (clip, first)
@@ -1789,6 +1799,9 @@ impl GlassNavigationBar<'_> {
         }
         if let Some((clip, first)) = clip {
             clip.children(ui, first, surface_rect);
+        }
+        if front.action_fallback_alpha.is_some() {
+            ui.set_opacity(parent_opacity);
         }
         // DrawBackdropModifier calls drawFront after drawContent.
         front.paint(ui.painter());

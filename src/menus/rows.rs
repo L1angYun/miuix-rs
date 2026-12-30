@@ -517,16 +517,19 @@ fn show_row(
         if ink.background != Color32::TRANSPARENT {
             ui.painter().rect_filled(rect, 0., ink.background);
         }
+        // egui keeps the last hover target through PointerGone and a
+        // synthesized mouse-up. A cancelled touch must not become a hover.
+        let hovered = response.hovered()
+            && ui.input(|i| {
+                i.pointer.has_pointer()
+                    && !i.any_touches()
+                    && !crate::controls::pointer_cancelled(i)
+            });
+        let pressed = response.is_pointer_button_down_on() && response.contains_pointer();
         if response.enabled()
-            && (response.hovered()
-                || (response.has_focus() && keyboard_focus(ui))
-                || response.is_pointer_button_down_on())
+            && (hovered || (response.has_focus() && keyboard_focus(ui)) || pressed)
         {
-            let alpha = if response.is_pointer_button_down_on() {
-                26
-            } else {
-                14
-            };
+            let alpha = if pressed { 26 } else { 14 };
             let color = if colors.dark {
                 Color32::from_white_alpha(alpha)
             } else {

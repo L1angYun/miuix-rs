@@ -92,6 +92,43 @@ impl NavGraphicsTransition {
     }
 }
 
+/// Optional per-display override for a [NavTransition::Custom] descriptor.
+/// Return `None` to use its ordinary scope callback. The descriptor belongs
+/// to the boundary, while the context describes the layer being sampled.
+/// Touch samples freeze on release. Use the live relative depth to bring
+/// offsets and dimming back to their resting values on cancellation.
+///
+/// ```
+/// use miuix::nav::{NavDisplay, NavGraphicsTransition, NavSwipeDirection,
+///     NavTransform, NavTransition};
+///
+/// static SLIDE: NavGraphicsTransition = NavGraphicsTransition::new(|s| NavTransform {
+///     translation: (-s.relative_depth).clamp(0., 1.),
+///     ..Default::default()
+/// });
+/// let mut display = NavDisplay::<u32>::new("articles");
+/// display.transition = Some(NavTransition::Custom(&SLIDE)
+///     .with_swipe(NavSwipeDirection::LeftToRight));
+/// display.transform_with_context = Some(|style, page| {
+///     let drag = page.swipe?;
+///     let height = page.window_to_local(page.scope.bounds.max)?.y;
+///     if height <= 0. || page.scope.relative_depth > 0. {
+///         return None;
+///     }
+///     let offset = (drag.touch_y - drag.initial_touch_y) / height;
+///     Some(NavTransform {
+///         translation_y: -page.scope.relative_depth * 0.15 * offset,
+///         ..(style.transform)(page.scope)
+///     })
+/// });
+/// display.scrim_with_context = Some(|_, covered| {
+///     let depth = covered.scope.relative_depth.clamp(0., 1.);
+///     Some(depth * (1. - covered.predictive?.progress * (1. - depth)))
+/// });
+/// ```
+pub type NavGraphicsCallback<K, R> =
+    fn(&'static NavGraphicsTransition, NavTransitionContext<'_, K>) -> Option<R>;
+
 /// Route-bound expansion settings, shared like [NavGraphicsTransition].
 /// The first opaque color wins: preset, display backdrop, page background,
 /// then captured source. Without an opaque fill the display uses a slide.
@@ -204,7 +241,7 @@ impl NavTransition {
     pub(super) fn transform(
         self,
         depth: f32,
-        scope: impl FnOnce() -> NavTransitionScope,
+        custom: impl FnOnce(&'static NavGraphicsTransition) -> NavTransform,
     ) -> (f32, f32, f32) {
         let entering = (-depth).clamp(0., 1.);
         let covered = depth.clamp(0., 1.);
@@ -214,7 +251,7 @@ impl NavTransition {
             Self::Modal => (0., entering, 1.),
             Self::Expansion | Self::ExpansionWith(_) | Self::None => (0., 0., 1.),
             Self::Custom(spec) => {
-                let transform = (spec.transform)(scope());
+                let transform = custom(spec);
                 let offset = |v: f32| if v.is_finite() { v } else { 0. };
                 (
                     offset(transform.translation),

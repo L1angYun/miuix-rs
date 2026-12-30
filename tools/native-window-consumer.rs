@@ -86,6 +86,50 @@ fn unchanged(before: &Windows, app: &AppHandle) {
     }
 }
 
+// Compile another setup hook against the SDK alone. Never install a second
+// host or require a visible frame from the lifecycle probe below.
+const _: fn(&mut tauri::App) -> miuix_tauri::Result<()> = |app| {
+    use miuix_tauri::{RuntimeShader, ShaderBrush, ShaderError};
+
+    let _main = app.get_window("main").ok_or("expected existing window")?;
+    let mut shader = RuntimeShader::new(
+        "
+        struct Style { tint: vec4f, amount: f32, enabled: i32 }
+        @group(0) @binding(0) var<uniform> style: Style;
+        @group(0) @binding(1) var tile: texture_2d<f32>;
+        @group(0) @binding(2) var bilinear: sampler;
+        fn shade(uv: vec2f) -> vec4f {
+            let src = textureSample(tile, bilinear, uv);
+            return mix(src, style.tint, select(0.0, style.amount, style.enabled != 0));
+        }",
+    )?;
+    shader.set_color("tint", egui::Color32::BLUE)?;
+    shader.set_float("amount", [0.5])?;
+    shader.set_int("enabled", [1])?;
+    let pixels = Arc::new(egui::ColorImage::filled([2, 2], egui::Color32::WHITE));
+    shader.set_image("tile", pixels)?;
+    let child: ShaderBrush = shader.as_brush()?;
+    shader.set_input_shader("tile", &child, [8, 8])?;
+    let brush = shader.as_brush()?;
+    drop(shader);
+
+    NativeWindow::new("Brush")
+        .on_error(|reason| eprintln!("native host: {reason}"))
+        .attach(app, move |ctx, _| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let result: Result<(), ShaderError> = if RuntimeShader::is_supported(ctx) {
+                    brush.paint(ui.painter(), ui.max_rect())
+                } else {
+                    Err(ShaderError::Unavailable)
+                };
+                if let Err(error) = result {
+                    ui.label(error.to_string());
+                }
+            });
+        })?;
+    Ok(())
+};
+
 fn main() -> ExitCode {
     let stage = Arc::new(AtomicU8::new(0));
     let attached = Arc::new(OnceLock::<Windows>::new());

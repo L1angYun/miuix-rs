@@ -122,6 +122,27 @@ pub fn draw_swatch(
 
 在宿主中保存 `SwatchCache::new(std::num::NonZeroUsize::MIN)`。每次提供一个 180 × 72 物理像素、单采样、无深度附件的 `Rgba8Unorm` 渲染通道。宿主结束通道并提交命令。此例只用一份固定源码、固定格式和固定的 96 字节轮廓参数，因此使用单槽缓存并保留绑定组。实际应用若改变格式、入口、编译选项或源码，应将这些差异放入管线键。动态参数和随窗口变化的纹理绑定单独更新。轮廓参数来自 `GlassSilhouette::shader_uniforms` 的六行，与 `GlassMaterial::shader_uniforms` 的四行调色参数不同。
 
+## 在玻璃面板后绘制阴影
+
+[Rust 示例](../examples/material_wgsl.rs)还可以生成阴影参数。运行 `cargo run --locked --quiet --example material_wgsl -- --shadow > shadow.bin`，得到 32 字节的小端浮点数据。保留原来的 `profile.bin`，将 `shadow.bin` 作为另一组参数。两者都按每逻辑点 1.5 个层像素计算。
+
+`GlassShadow::shader_uniforms(density, alpha)` 返回两行 `vec4f`。第一行依次是水平偏移、垂直偏移、延伸距离和分散度。前三项已乘以 `density / 3`，只有延伸距离最低为 1 像素。第二行是未预乘的 sRGB 和有效透明度，后者已经包含颜色自身的透明度和限制在 0 到 1 之间的 `alpha`。输入非有限、密度非正或长度溢出时返回 `None`，跳过阴影即可。
+
+将下面的片元入口追加到 `swatch.wgsl`，使用 `triangle` 和 `cast_shadow` 单独绘制阴影。沿用组 0 的绑定 0 传入轮廓，绑定 1 传入阴影。示例的 `REGULAR` 参数为 `(0, 1, 32, 0.5)`，所以 180 × 72 面板的阴影区域从相对面板左上角的 `(-32, -31)` 开始，大小为 244 × 136 像素。
+
+```wgsl
+@group(0) @binding(1) var<uniform> shadow_rows: array<vec4f, 2>;
+
+@fragment
+fn cast_shadow(@builtin(position) p: vec4f) -> @location(0) vec4f {
+    let params = shadow_rows[0];
+    let local = p.xy + params.xy - vec2f(params.z);
+    return miuix_glass_shadow(local, profile, params, shadow_rows[1]);
+}
+```
+
+这里的 `p.xy` 从阴影纹理左上角起算。`local` 必须相对原面板左上角，直接在窗口绘制时改用片元位置减去面板原点。着色器会自行减去偏移量，并在衰减后预乘 RGB。将结果按预乘透明度从后向前合成，源因子用 `One`，目标因子用 `OneMinusSrcAlpha`，再绘制玻璃面板。不要再次乘透明度。
+
 ## 窗口和设备的生命周期
 
 1. 创建设备后，用实际能力构造 `let generation = RenderDevice::new(caps);`。设备所有者长期持有这个 `Arc`，在构建 UI 前调用 `generation.install(ctx)`。上下文只持弱引用。即使能绘制色块，若宿主没有背景捕获通道，也应将 `filtered_backdrop` 设为 `false`。参见[格式探测](../desktop/src/gpu/capabilities.rs)。

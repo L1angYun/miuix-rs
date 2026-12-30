@@ -2,7 +2,7 @@
 
 //! Optional offscreen renderer for ordinary egui meshes and the font atlas.
 
-use super::{BackdropSample, effects::valid_image, valid_area, valid_transform};
+use super::{BackdropSample, chain::Plan, effects::valid_image, valid_area, valid_transform};
 use egui::{
     Color32, ColorImage, Mesh, Pos2, Rect, TextureHandle, TextureId, TextureOptions, Vec2,
     emath::TSTransform,
@@ -55,7 +55,7 @@ impl BackdropSample<'_> {
         if size.max_elem() > grid.limit {
             return None;
         }
-        let (bounds, _) = self.filter_bounds(&grid, grid.surface)?;
+        let (bounds, _) = self.filter_bounds(&grid, grid.surface, self.effects.plan())?;
         let mut region = self.capture_region(&grid, bounds, &mut texture)?;
         filter(&mut region, bounds.min);
         if bounds == grid.screen {
@@ -70,10 +70,15 @@ impl BackdropSample<'_> {
         Some(image)
     }
 
-    pub(super) fn filter_bounds(&self, grid: &PixelGrid, visible: Rect) -> Option<(Rect, Vec2)> {
+    pub(super) fn filter_bounds(
+        &self,
+        grid: &PixelGrid,
+        visible: Rect,
+        plan: Plan<'_>,
+    ) -> Option<(Rect, Vec2)> {
         // A scissor may reduce the input, but cannot change the phase of its
         // box prefilter or dither. Preserve the full recording's origin.
-        let reach = self.effects.padding(grid.effect_density);
+        let reach = plan.padding(grid.effect_density);
         // Pointwise ramps (including zero-radius tints) have no spatial
         // dependencies. Never request an adjacent texture just for them.
         let padding = if reach != Vec2::ZERO {
@@ -94,7 +99,7 @@ impl BackdropSample<'_> {
             return None;
         }
         if reach != Vec2::ZERO && bounds != full {
-            let step = self.effects.tile_step(grid.effect_density);
+            let step = plan.tile_step(grid.effect_density);
             if step.max_elem() > 1. {
                 // Include the complete neighbouring cells needed by bilinear
                 // replay. The source boundary itself still clamps the taps.
@@ -112,11 +117,12 @@ impl BackdropSample<'_> {
         &self,
         grid: &PixelGrid,
         (bounds, offset): (Rect, Vec2),
+        plan: Plan<'_>,
         source_over: bool,
         texture: &mut impl FnMut(TextureId) -> Option<&'a ColorImage>,
     ) -> Option<ColorImage> {
         let mut region = self.capture_region(grid, bounds, texture)?;
-        self.effects.apply_tile(
+        plan.apply_tile(
             &mut region,
             grid.effect_density,
             grid.surface.translate(-bounds.min.to_vec2()),

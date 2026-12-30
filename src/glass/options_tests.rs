@@ -175,6 +175,89 @@ fn custom_palette_and_height_follow_a_press_below_the_default_bar() {
 }
 
 #[test]
+fn navigation_bar_and_rail_use_the_theme_fill_only_without_a_prepared_texture() {
+    let ctx = Context::default();
+    let texture = TextureId::User(79);
+    let fill = Color32::from_rgb(45, 173, 91);
+    for rail in [false, true] {
+        for textured in [false, true, false] {
+            let out = ctx.run(Default::default(), |ctx| {
+                Palette {
+                    surface_container: fill,
+                    surface_container_high: Color32::RED,
+                    ..Palette::DARK
+                }
+                .apply(ctx);
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    ui.disable();
+                    let mut selected = 0;
+                    if rail {
+                        let mut panel =
+                            crate::GlassNavigationRail::new(&mut selected, &["Home"], &[])
+                                .show_toggle(false)
+                                .edge_stroke(None)
+                                .shadow_style(None);
+                        if textured {
+                            panel = panel.backdrop_texture(texture);
+                        }
+                        ui.add(panel);
+                    } else {
+                        let mut bar = GlassNavigationBar::new(&mut selected, &["Home"])
+                            .edge_stroke(None)
+                            .shadow_style(None);
+                        if textured {
+                            bar = bar.backdrop_texture(texture);
+                        }
+                        ui.add(bar);
+                    }
+                });
+            });
+            let jobs = ctx.tessellate(out.shapes, out.pixels_per_point);
+            let has_color = |id, color| {
+                jobs.iter().any(|job| {
+                    matches!(
+                        &job.primitive, egui::epaint::Primitive::Mesh(m)
+                            if m.texture_id == id && m.vertices.iter().any(|v| v.color == color)
+                    )
+                })
+            };
+            assert_eq!(
+                has_color(TextureId::default(), fill),
+                !textured,
+                "rail={rail}"
+            );
+            assert_eq!(has_color(texture, Color32::WHITE), textured, "rail={rail}");
+        }
+    }
+}
+
+#[test]
+fn uniform_navigation_backdrop_matches_the_thin_glass_preset_and_dynamic_tint() {
+    use crate::{GlassColorBlendMode, GlassMaterial, GlassMaterialLayer};
+
+    for dark in [false, true] {
+        let base = GlassMaterial::pured_thin_glass(dark);
+        let second = base.layers().nth(1).unwrap();
+        let finish = GlassMaterialLayer::from_argb(0x99248cd3, GlassColorBlendMode::SrcOver);
+        for (preset, tint) in [
+            (base, None),
+            (
+                base.with_overlays(second, Some(finish)),
+                Some(Color32::from_rgb(0x24, 0x8c, 0xd3)),
+            ),
+        ] {
+            for backdrop in [
+                Color32::BLACK,
+                Color32::from_rgb(80, 173, 251),
+                Color32::WHITE,
+            ] {
+                assert_eq!(material(backdrop, dark, tint), preset.blend(backdrop, 1.));
+            }
+        }
+    }
+}
+
+#[test]
 fn one_indicator_override_preserves_the_other_dynamic_theme_endpoint() {
     let ctx = Context::default();
     let theme = crate::Colors::platform_dynamic(true);

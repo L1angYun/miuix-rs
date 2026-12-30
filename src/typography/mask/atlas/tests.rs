@@ -72,6 +72,57 @@ fn a_full_atlas_keeps_tiles_used_by_this_pass_and_recycles_afterwards() {
 }
 
 #[test]
+fn full_hot_pages_skip_scanning_and_retry_without_changing_coverage() {
+    let ctx = Context::default();
+    let fonts = egui::FontDefinitions::default();
+    let face = &fonts.font_data["Hack"];
+    let id = FontRef::try_from_slice_and_index(&face.font, face.index)
+        .unwrap()
+        .glyph_id('8')
+        .0;
+    let request = || Request::new(&ctx, face, 32. * 1.75, 1);
+    let at = || Placement {
+        pen: pos2(30., 64.),
+        density: 1.75,
+        clip: Rect::EVERYTHING,
+    };
+    let mut atlas = Atlas::default();
+    for _ in 0..LIMIT {
+        atlas.place(&request(), [PAGE - 2 * PAD; 2]).unwrap();
+    }
+    for _ in 0..2 {
+        let mut r = request();
+        assert!(atlas.tile(&mut r, id, 0, at()).is_none());
+        assert!(r.rasterizer.is_none());
+    }
+
+    // Only page zero can be recycled. The second phase must fit there
+    // even though every page is now in use, with no double reservation.
+    atlas.finish_pass();
+    for page in &mut atlas.pages[1..] {
+        page.last_use = atlas.pass;
+    }
+    let draw = |cache: &mut Atlas, phase, cold| {
+        let mut r = request();
+        let Some(Lookup::Ready { texture, uv, rect }) = cache.tile(&mut r, id, phase, at()) else {
+            panic!("a visible glyph should fit after the pass");
+        };
+        assert_eq!(r.rasterizer.is_some(), cold);
+        let page = &cache.pages[0];
+        assert_eq!(page.image.id(), texture);
+        (uv, rect, page.pending.last().unwrap().bitmap.clone())
+    };
+    let mut fresh = Atlas::default();
+    for phase in [0, 1] {
+        let expected = draw(&mut fresh, phase, true);
+        assert_eq!(draw(&mut atlas, phase, true), expected);
+        assert_eq!(draw(&mut atlas, phase, false), expected);
+    }
+    assert_eq!(atlas.pages.len(), LIMIT);
+    assert_eq!(atlas.pages[0].pending.len(), 2);
+}
+
+#[test]
 fn clipping_uses_signed_mesh_bounds_and_preserves_fractional_edges() {
     let at = Placement {
         pen: pos2(6., 10.),

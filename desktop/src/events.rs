@@ -123,6 +123,24 @@ impl Input {
         self.cursor_stale || self.cursor_px.is_none()
     }
 
+    pub(crate) fn dpi_changed(&mut self, scale: f32) {
+        // egui retains press origins in the previous point space.
+        // Reprojecting a held button would turn a DPI change into a
+        // drag. Touch contacts may have no new position until End.
+        if !self.pressed.is_empty()
+            || self.primary_touch.is_some()
+            || !self.other_touches.is_empty()
+        {
+            self.cancel_pointer_capture();
+        } else if !self.cursor_stale
+            && let Some(px) = self.cursor_px
+        {
+            self.raw
+                .events
+                .push(Event::PointerMoved(px / valid_scale(scale)));
+        }
+    }
+
     /// Queue an event. Returns true if a frame should be scheduled.
     pub fn handle(&mut self, event: &WindowEvent<'_>, scale: f32) -> bool {
         let scale = valid_scale(scale);
@@ -192,21 +210,7 @@ impl Input {
                 }
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                // egui retains press origins in the previous point space.
-                // Reprojecting a held button would turn a DPI change into a
-                // drag. Touch contacts may have no new position until End.
-                if !self.pressed.is_empty()
-                    || self.primary_touch.is_some()
-                    || !self.other_touches.is_empty()
-                {
-                    self.cancel_pointer_capture();
-                } else if !self.cursor_stale
-                    && let Some(px) = self.cursor_px
-                {
-                    self.raw
-                        .events
-                        .push(Event::PointerMoved(px / valid_scale(*scale_factor as f32)));
-                }
+                self.dpi_changed(*scale_factor as f32);
             }
             WindowEvent::Resized(_) | WindowEvent::Resumed => {}
             WindowEvent::ThemeChanged(Theme::Light) => {

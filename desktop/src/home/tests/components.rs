@@ -405,6 +405,70 @@ fn switches_keep_their_independent_defaults_and_disabled_values() {
 }
 
 #[test]
+fn compact_home_rounds_each_switch_and_checkbox_position_in_physical_pixels() {
+    let scale = 1.75;
+    let render = |section: &str| {
+        let ctx = Context::default();
+        miuix::Palette::LIGHT.apply(&ctx);
+        let mut fonts = egui::FontDefinitions::default();
+        let stack = fonts.families[&egui::FontFamily::Proportional].clone();
+        fonts
+            .families
+            .insert(miuix::typography::FontWeight::Normal.family(), stack);
+        ctx.set_fonts(fonts);
+        miuix::typography::set_platform_metrics(&ctx, true);
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(720. / scale, 500.))),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&input.viewport_id)
+            .unwrap()
+            .native_pixels_per_point = Some(scale);
+        let mut home = Home::default();
+        let mut routes = Routes::default();
+        ctx.run(input, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                assert!(miuix::typography::uses_platform_metrics(ui));
+                let _ = home.catalog(ui, &mut routes, Some(section));
+            });
+        })
+    };
+    let centers = |out: &FullOutput, radius: f32, expected: &[f32]| {
+        let xs: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Circle(c) if (c.radius * scale - radius).abs() < 0.01 => {
+                    Some(c.center.x * scale)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(xs.len(), expected.len());
+        for (x, &target) in xs.into_iter().zip(expected) {
+            assert!((x - target).abs() < 0.08, "{x} vs {target}");
+        }
+    };
+    centers(&render("Switch"), 17.5, &[73.5, 289.5, 430.5, 646.5]);
+    let checks = render("Checkbox");
+    centers(&checks, 23., &[72., 187., 302., 418., 533., 648.]);
+    // Checkbox.kt's trimmed check, followed by the indeterminate segment.
+    let mut ticks = checks.shapes.iter().filter_map(|s| match &s.shape {
+        Shape::Path(p) if !p.closed && (p.stroke.width * scale - 4.14).abs() < 0.01 => Some(p),
+        _ => None,
+    });
+    for expected in [[179.173, 184.6, 194.961], [293.799, 302., 309.717]] {
+        let tick = ticks.next().unwrap();
+        assert_eq!(tick.points.len(), 3);
+        for (p, x) in tick.points.iter().zip(expected) {
+            assert!((p.x * scale - x).abs() < 0.08);
+        }
+    }
+}
+
+#[test]
 fn third_checkbox_cycles_mixed_on_off_and_disabled_controls_do_not_change() {
     let mut scene = Scene::section("Checkbox");
     let mut checks: Vec<_> = scene

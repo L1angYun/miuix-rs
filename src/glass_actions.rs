@@ -431,6 +431,7 @@ impl<'a> GlassActionBar<'a> {
         self.bar = self.bar.horizontal_margin(points);
         self
     }
+    /// Fade the glass surface. With a flat fallback the buttons also fade.
     pub fn surface_alpha(mut self, alpha: f32) -> Self {
         self.bar = self.bar.surface_alpha(alpha);
         self
@@ -603,6 +604,7 @@ impl GlassFloatingToolbar {
         self.surface = self.surface.shadow_style(shadow);
         self
     }
+    /// Fade the glass surface. With a flat fallback the content also fades.
     pub fn surface_alpha(mut self, alpha: f32) -> Self {
         self.surface = self.surface.surface_alpha(alpha);
         self
@@ -1520,6 +1522,89 @@ mod tests {
                     assert!(pixel.distance(vertex.pos) < 0.001, "{time} {texture:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn only_a_flat_action_bar_fades_its_buttons_with_the_surface() {
+        use std::cell::Cell;
+
+        let texture = TextureId::User(82);
+        for alpha in [0., 0.5] {
+            for (prepared, renderer, expected) in [
+                (false, None, alpha),
+                (true, None, 1.),
+                (false, Some(false), alpha * 0.5),
+                (true, Some(false), 1.),
+                (false, Some(true), 1.),
+            ] {
+                let seen = Cell::new(None);
+                let _ = Context::default().run(Default::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.set_opacity(0.5);
+                        let mut bar = GlassActionBar::new(&[""])
+                            .surface_alpha(alpha)
+                            .icon_painter(|p, _, _, _| seen.set(Some(p.opacity())));
+                        if prepared {
+                            bar = bar.backdrop_texture(texture);
+                        }
+                        if renderer.is_some() {
+                            let effect = crate::GlassEffect::new().alpha(0.5).styled_material_with(
+                                None,
+                                |_, request| {
+                                    assert_eq!(request.request.alpha, alpha * 0.5);
+                                    (renderer == Some(true)).then_some(texture)
+                                },
+                            );
+                            bar = bar.effect(effect);
+                        }
+                        let _ = bar.show(ui);
+                        assert_eq!(ui.opacity(), 0.5);
+                    });
+                });
+                assert_eq!(
+                    seen.get(),
+                    Some(expected * 0.5),
+                    "{alpha} {prepared} {renderer:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn toolbar_flat_fill_bypasses_blends_and_fades_the_content() {
+        use crate::GlassColorLayer::{PlusLighter, SrcOver};
+        let texture = TextureId::User(83);
+        for prepared in [false, true] {
+            let out = Context::default().run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut toolbar = GlassFloatingToolbar::new()
+                        .edge_stroke(None)
+                        .shadow_style(None)
+                        .fill(Color32::GREEN)
+                        .material([SrcOver(Color32::RED), PlusLighter(Color32::BLUE)])
+                        .surface_alpha(0.5);
+                    if prepared {
+                        toolbar = toolbar.backdrop_texture(texture);
+                    }
+                    toolbar.show(ui, |ui| {
+                        assert_eq!(ui.opacity(), if prepared { 1. } else { 0.5 });
+                        let _ = ui.allocate_exact_size(vec2(88., 44.), Sense::hover());
+                    });
+                });
+            });
+            assert!(out.shapes.iter().any(|entry| {
+                let Shape::Vec(parts) = &entry.shape else { return false };
+                if prepared {
+                    matches!(parts.as_slice(), [Shape::Mesh(base), Shape::Path(over), Shape::Path(plus)]
+                        if base.texture_id == texture
+                            && over.fill == Color32::RED.gamma_multiply(0.5)
+                            && plus.fill == Color32::BLUE.additive().gamma_multiply(0.5))
+                } else {
+                    matches!(parts.as_slice(), [Shape::Path(fill)]
+                        if fill.fill == Color32::GREEN.gamma_multiply(0.5))
+                }
+            }));
         }
     }
 

@@ -8,6 +8,10 @@
 
 use egui::{Align, Id, Key, Pos2, Rect, Vec2, vec2};
 
+mod transition;
+pub(crate) use transition::OverlayClock;
+pub use transition::{OverlayMotion, OverlayProgress, OverlayTransition};
+
 /// Physical safe-area insets, including any reserved keyboard space.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SafeInsets {
@@ -197,6 +201,7 @@ struct Entry {
     id: Id,
     parent: Option<Id>,
     overlay: Overlay,
+    clock: Option<OverlayClock>,
 }
 
 /// Insertion order determines stacking order. Parents precede their children.
@@ -225,6 +230,7 @@ impl OverlayStack {
         self.0.push(Entry {
             id,
             parent,
+            clock: None,
             overlay: Overlay {
                 rect,
                 enabled: true,
@@ -354,9 +360,12 @@ impl OverlayStack {
     /// Complete an accepted exit, immediately if animations are disabled.
     /// A queued reopen preserves the entry and its stacking position.
     pub fn finish(&mut self, id: Id) -> Vec<Id> {
-        if let Some(o) = self.get_mut(id) {
-            match o.dismiss {
-                DismissState::Exiting { reopen: true } => o.dismiss = DismissState::Open,
+        if let Some(entry) = self.0.iter_mut().find(|entry| entry.id == id) {
+            match entry.overlay.dismiss {
+                DismissState::Exiting { reopen: true } => {
+                    entry.overlay.dismiss = DismissState::Open;
+                    entry.clock = None;
+                }
                 DismissState::Exiting { reopen: false } => return self.retain(|k, _| k != id),
                 _ => {}
             }

@@ -280,12 +280,18 @@ impl egui::cache::CacheTrait for Wheels {
 struct PickerState {
     sync: ValueSync,
     bounds: (i32, i32),
+    // NumberPicker.kt keeps the unwrapped row index under the finger.
+    // Its label can change if a controlled parent updates the bounds.
+    drag_index: i64,
     drag: f64,
     // Keep the unrounded remainder in points across physical input packets.
     // Only animation and painting use a fractional number of rows.
     input_points: f64,
     last_wheel: f64,
     wheel_tail: bool,
+    // Desktop wheel events have a fractional remainder but no drag preview.
+    // Keep the latest request across layout retries until its owner replies.
+    wheel_request: Option<i32>,
     last_y: Option<f32>,
     // Only the primary press acquired by this picker may finish a drag.
     // egui may keep reporting the same drag after a touch cancellation.
@@ -331,11 +337,34 @@ impl PickerState {
     }
 
     fn hold(&mut self) {
+        self.wheel_request = None;
         self.waiting_for_snap_frame = false;
         self.fling = None;
         self.drag = -f64::from(self.painted_offset);
         self.from = 0.;
         self.input_points = 0.;
+    }
+
+    fn advance_controlled_drag(&mut self, wheel: Wheel, value: i32, delta: f64, pitch: f64) -> i32 {
+        if wheel.wrap {
+            // Retain whole turns as well as the visible row. The next
+            // range can have a different number of days.
+            let rows = nearest_row((self.input_points + delta) / pitch) as i64;
+            self.drag_index = self.drag_index.saturating_add(rows);
+            wheel.advance_points(value, delta, pitch, &mut self.input_points)
+        } else {
+            // If the range shrank, apply the next delta to the old position
+            // before clamping, just like rememberDraggableState.
+            let excess = self.drag_index - (i64::from(value) - i64::from(wheel.lo));
+            let next = wheel.advance_points(
+                value,
+                delta + excess as f64 * pitch,
+                pitch,
+                &mut self.input_points,
+            );
+            self.drag_index = i64::from(next) - i64::from(wheel.lo);
+            next
+        }
     }
 
     fn sample(&mut self, now: f64, animate: bool) -> f32 {
@@ -607,8 +636,10 @@ impl Widget for NumberPicker<'_> {
         // date column can change its last day after DOWN but before slop.
         // Preserve the pointer in that case, never the old scroll position.
         let id = response.id.with("number_picker");
-        let fixed_bounds = (!self.controlled).then_some((lo, hi));
-        let config = id.with((fixed_bounds, wheel.wrap, pitch.to_bits(), half));
+        // A controlled picker can also resize its visible window without
+        // changing either the row pitch or the scroll position.
+        let fixed_layout = (!self.controlled).then_some((lo, hi, half));
+        let config = id.with((fixed_layout, wheel.wrap, pitch.to_bits()));
         if self.controlled {
             self.binding.set_controlled();
         }
@@ -665,12 +696,16 @@ impl Widget for NumberPicker<'_> {
         // Only abort an accepted drag. A cancelled touch elsewhere or below
         // slop must not roll back a fling that was already in progress.
         let cancelled = cancelled || (state.last_y.is_some() && drag.is_none());
-        if !active
-            || cancelled
-            || frame.wrapping_sub(state.frame) > 1
-            || (range_changed && state.last_y.is_some())
-        {
+        if !active || cancelled || frame.wrapping_sub(state.frame) > 1 {
             state = PickerState::new(bound);
+        } else if !range_changed
+            && state.wheel_request == Some(bound)
+            && now - state.last_wheel <= WHEEL_TIMEOUT
+        {
+            // Accepting a wheel step must not discard the part of a row
+            // already consumed, or release egui's remaining scroll packets.
+            state.wheel_request = None;
+            state.sync = ValueSync::new(bound);
         } else if state.sync.cancels_motion(
             bound,
             self.controlled && state.last_y.is_some(),
@@ -685,6 +720,14 @@ impl Widget for NumberPicker<'_> {
                 drag_only: waiting,
                 ..PickerState::new(bound)
             };
+        } else if range_changed && state.last_y.is_some() {
+            // Only a controlled drag survives a range change. Map the same
+            // index to the new labels without issuing a request on redraw.
+            state.preview = Some(if wheel.wrap {
+                wheel.wrapped(lo, state.drag_index)
+            } else {
+                (i64::from(lo) + state.drag_index.clamp(0, wheel.len() - 1)) as i32
+            });
         }
         state.frame = frame;
         state.bounds = (lo, hi);
@@ -754,15 +797,23 @@ impl Widget for NumberPicker<'_> {
                         // moving wheel even if the first delta is sub-row.
                         state.sync.emit(&mut self.binding, value);
                         state.input_points = state.drag * pitch;
+                        state.drag_index = i64::from(value) - i64::from(lo);
                         let direction = (sample.pos.y - sample.origin.y).signum();
                         state.last_y = Some(sample.origin.y + direction * mouse_slop.unwrap_or(0.));
+                    }
+                    if !sample.moved {
+                        continue;
                     }
                     let previous = state
                         .last_y
                         .replace(sample.pos.y)
                         .unwrap_or(sample.origin.y);
                     let delta = f64::from(previous) - f64::from(sample.pos.y);
-                    let next = wheel.advance_points(value, delta, pitch, &mut state.input_points);
+                    let next = if self.controlled {
+                        state.advance_controlled_drag(wheel, value, delta, pitch)
+                    } else {
+                        wheel.advance_points(value, delta, pitch, &mut state.input_points)
+                    };
                     if next != value {
                         perform_haptic_feedback_at(
                             ui.ctx(),
@@ -771,8 +822,9 @@ impl Widget for NumberPicker<'_> {
                             sample.input_index,
                         );
                         value = next;
-                        state.sync.emit(&mut self.binding, value);
                     }
+                    // Even a sub-row move can confirm a newly relabeled row.
+                    state.sync.emit(&mut self.binding, value);
                 }
                 state.drag = state.input_points / pitch;
                 // On re-grab the visible row can stay put while the binding
@@ -794,6 +846,9 @@ impl Widget for NumberPicker<'_> {
                         state.fling = Some(fling);
                         state.launch_time = now;
                     } else {
+                        // A range change may have relabeled the pressed row
+                        // since the last move. Emit the release target once.
+                        state.sync.emit(&mut self.binding, value);
                         state.settle_after_decay(now);
                     }
                     state.last_y = None;
@@ -807,6 +862,7 @@ impl Widget for NumberPicker<'_> {
 
                 if clicked {
                     scrolling = false;
+                    state.wheel_request = None;
                     state.input_points = 0.;
                     if let Some(pos) = response.interact_pointer_pos() {
                         let dy = pos.y - rect.center().y;
@@ -836,6 +892,7 @@ impl Widget for NumberPicker<'_> {
                             state.held = false;
                         }
                         if input.time - state.last_wheel > WHEEL_TIMEOUT {
+                            state.wheel_request = None;
                             state.input_points = 0.;
                         }
                         if scrolling || state.fling.is_some() {
@@ -860,6 +917,9 @@ impl Widget for NumberPicker<'_> {
                             f64::from(pitch),
                             &mut state.input_points,
                         );
+                        if self.controlled && value != before {
+                            state.wheel_request = Some(value);
+                        }
                     });
                 }
 
@@ -867,6 +927,7 @@ impl Widget for NumberPicker<'_> {
                     && let Some((next, sign)) = keyboard(ui, value, wheel)
                 {
                     state.held = false;
+                    state.wheel_request = None;
                     state.input_points = 0.;
                     value = next;
                     direction = sign;
@@ -1226,7 +1287,8 @@ mod tests {
                     _ => None,
                 })
                 .unwrap();
-            assert!((selected.pos.x - expected.x).abs() * density < 0.01);
+            let pivot = selected.pos.x + selected.galley.rect.center().x;
+            assert!((pivot - expected.x).abs() * density < 0.01);
             assert!((selected.pos.y + selected.galley.rect.center().y - expected.y).abs() < 0.01);
             assert_eq!(selected.galley.job.sections[0].format.color, ink);
         }

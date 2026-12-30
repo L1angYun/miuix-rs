@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from the graphics layers in basic/NumberPicker.kt (Apache-2.0).
 
-use crate::typography::{TextStyle, paint_galley, uses_platform_metrics};
+use crate::typography::{TextStyle, paint_centered_galley, uses_platform_metrics};
 use egui::{
     Align, Color32, Galley, Id, Painter, Pos2, Ui, Vec2,
     cache::ComputerMut,
@@ -18,14 +18,14 @@ use std::{
 // Keep only labels used by mounted wheels. The unscaled layout follows
 // the number as it moves between slots, independently of opacity and offset.
 type Atlas = Mutex<TextureAtlas>;
-type Slot = Arc<OnceLock<Line>>;
+type Slot<T = Line> = Arc<OnceLock<T>>;
 
 #[derive(Default)]
 struct Lines;
 
-impl ComputerMut<Id, Slot> for Lines {
-    fn compute(&mut self, _: Id) -> Slot {
-        Slot::default()
+impl<T> ComputerMut<Id, Slot<T>> for Lines {
+    fn compute(&mut self, _: Id) -> Slot<T> {
+        Slot::<T>::default()
     }
 }
 
@@ -54,7 +54,7 @@ struct Line {
 }
 
 impl Line {
-    fn scaled(&self, scale: f32, frame: u64) -> Arc<Galley> {
+    fn scaled(&self, ctx: &egui::Context, key: Id, scale: f32, frame: u64) -> Arc<Galley> {
         if scale == 1. {
             return self.original.clone();
         }
@@ -79,17 +79,34 @@ impl Line {
         }
 
         // TextShape::transform deep-copies shared glyphs and meshes.
-        let mut shape = TextShape::new(Pos2::ZERO, self.original.clone(), Color32::PLACEHOLDER);
-        shape.transform(TSTransform::new(Vec2::ZERO, scale));
+        let build = || {
+            let mut shape = TextShape::new(Pos2::ZERO, self.original.clone(), Color32::PLACEHOLDER);
+            shape.transform(TSTransform::new(Vec2::ZERO, scale));
+            shape.galley
+        };
+        // A short wrapped range can repeat a label at three or more
+        // different scales in one frame. Keep both in-use slots and let
+        // the presentation cache expire extra scales as rows disappear.
+        if last.as_ref().is_some_and(|s| s.frame == frame)
+            && other.as_ref().is_some_and(|s| s.frame == frame)
+        {
+            drop(slots);
+            let slot = crate::presented::get::<Slot<Arc<Galley>>, Lines, _>(
+                ctx,
+                key.with(scale.to_bits()),
+            );
+            return slot.get_or_init(build).clone();
+        }
+        let galley = build();
         if last.as_ref().is_some_and(|s| s.frame == frame) {
             *other = last.take();
         }
         *last = Some(Scaled {
             scale,
             frame,
-            galley: shape.galley.clone(),
+            galley: galley.clone(),
         });
-        shape.galley
+        galley
     }
 }
 
@@ -98,6 +115,7 @@ pub(super) struct Rows<'a> {
     key: Id,
     frame: u64,
     atlas: Arc<Atlas>,
+    platform: bool,
     style: TextStyle,
     color: Color32,
     width: f32,
@@ -106,9 +124,10 @@ pub(super) struct Rows<'a> {
 impl<'a> Rows<'a> {
     pub(super) fn new(ui: &'a Ui, style: TextStyle, color: Color32, width: f32) -> Self {
         let atlas = ui.fonts(|fonts| fonts.texture_atlas());
+        let platform = uses_platform_metrics(ui);
         let key = Id::new((
             Arc::as_ptr(&atlas) as usize,
-            uses_platform_metrics(ui),
+            platform,
             width.to_bits(),
             color,
             style.font_size.to_bits(),
@@ -120,6 +139,7 @@ impl<'a> Rows<'a> {
             key,
             frame: ui.ctx().cumulative_frame_nr(),
             atlas,
+            platform,
             style,
             color,
             width,
@@ -156,30 +176,42 @@ impl<'a> Rows<'a> {
                 scaled: Mutex::new([None, None]),
             }
         });
-        let galley = line.scaled(1. - distance * 0.2, self.frame);
-        let mut origin = center - galley.rect.center().to_vec2();
-        // Box(Alignment.Center) places the measured Text at a whole pixel.
-        // TextAlign.Center then uses the center of that box, which can be
-        // half a pixel from the wheel center. Keep the existing baseline.
-        if distance == 0.
-            && !galley.elided
+        // Box aligns the measured, unscaled Text to whole pixels. The
+        // graphics layer then scales about that same center, even if an
+        // odd pixel of slack places it half a pixel off the wheel axis.
+        let scale = 1. - distance * 0.2;
+        let mut anchor = center;
+        if self.platform
+            && !line.original.elided
             && let Some(offset) = *line.centered_x.get_or_init(|| {
-                let advance = self.style.single_line_width(self.ui, galley.text())?;
+                let advance = self
+                    .style
+                    .single_line_width(self.ui, line.original.text())?;
                 let density = self.ui.pixels_per_point();
                 let spare = (self.width * density).round() - (advance * density).round();
                 let inset = spare.max(0.) * 0.5;
                 Some((inset.round() - inset) / density)
             })
         {
-            origin.x = center.x + offset;
-            paint_galley(painter, origin, galley, color);
-        } else {
-            // A moving row still uses the graphics layer's scaled mesh
-            // and continuously interpolated color, not a new font size.
-            painter.add(egui::Shape::galley_with_override_text_color(
-                origin, galley, color,
-            ));
+            anchor.x += offset;
+            if distance == 0. {
+                // An atlas uses the shaped anchor. In egui's fallback the
+                // rounded row origin can put the galley center off zero.
+                // Resolve both paths about the same pivot as moving rows.
+                paint_centered_galley(painter, anchor, line.original.clone(), color);
+                return;
+            }
+            if crate::typography::mask::scaled_label(painter, anchor, &line.original, scale, color)
+            {
+                return;
+            }
         }
+        // Keep scaled egui text for fallback faces and elided labels.
+        let galley = line.scaled(self.ui.ctx(), key, scale, self.frame);
+        let origin = anchor - galley.rect.center().to_vec2();
+        painter.add(egui::Shape::galley_with_override_text_color(
+            origin, galley, color,
+        ));
     }
 }
 
@@ -199,6 +231,115 @@ mod tests {
             assert_eq!(label.as_ptr(), start);
             assert_eq!(label, n.to_string());
         }
+    }
+
+    #[test]
+    fn neighboring_rows_scale_about_the_original_measured_box() {
+        use crate::typography::test_metrics_context;
+        let ctx = test_metrics_context(true);
+        let style = TextStyle::new(32.).semibold();
+        for (density, spare) in [(1., 101.), (1.75, 101.), (1.75, 100.)] {
+            let mut input = egui::RawInput::default();
+            input
+                .viewports
+                .get_mut(&input.viewport_id)
+                .unwrap()
+                .native_pixels_per_point = Some(density);
+            let mut expected_x = 0.;
+            let mut height = 0.;
+            let ink = Color32::from_rgba_unmultiplied(51, 72, 94, 122);
+            let out = ctx.run(input, |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let width = style.single_line_width(ui, "15").unwrap();
+                    let column = width + spare / density;
+                    let axis = 24. + column * 0.5;
+                    expected_x = 24. + (spare * 0.5).round() / density + width * 0.5;
+                    let rows = Rows::new(ui, style, Color32::WHITE, column);
+                    let mut job = style.layout_job(ui, "15", Color32::WHITE, column);
+                    job.halign = Align::Center;
+                    height = ui.painter().layout_job(job).rect.height();
+                    for (y, distance) in [(48.25, 0.4), (137.75, 0.8)] {
+                        rows.paint(ui.painter(), 15, None, egui::pos2(axis, y), distance, ink);
+                    }
+                });
+            });
+            // The registered fallback face exposes the galley without a GPU.
+            let labels = out
+                .shapes
+                .iter()
+                .filter_map(|entry| {
+                    if let Shape::Text(t) = &entry.shape {
+                        Some(t)
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(labels.len(), 2);
+            for (label, (y, scale)) in labels.iter().zip([(48.25, 0.92), (137.75, 0.84)]) {
+                let pivot = label.pos + label.galley.rect.center().to_vec2();
+                assert!((pivot.x - expected_x).abs() * density < 0.01);
+                assert!((pivot.y - y).abs() * density < 0.01);
+                assert!((label.galley.rect.height() - height * scale).abs() < 0.01);
+                assert_eq!(label.override_text_color, Some(ink));
+            }
+        }
+    }
+
+    #[test]
+    fn fallback_digits_keep_the_same_pivot_when_the_row_reaches_the_center() {
+        // Only the normal family is registered. Both requested weights use
+        // this fallback, which supplies advances but no MiSans glyph mask.
+        let ctx = crate::typography::test_metrics_context(true);
+        let density = 1.75;
+        let column = 252. / density;
+        let mut nonzero_center = false;
+        for (caption, style) in [
+            ("1", TextStyle::new(32.).semibold()),
+            ("16", TextStyle::new(32.).semibold()),
+            ("108", TextStyle::new(28.).bold()),
+            ("١٦", TextStyle::new(28.).bold()),
+        ] {
+            let mut input = egui::RawInput::default();
+            input
+                .viewports
+                .get_mut(&input.viewport_id)
+                .unwrap()
+                .native_pixels_per_point = Some(density);
+            let mut expected = 0.;
+            let out = ctx.run(input, |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let axis = 24. + column * 0.5;
+                    expected = style.single_line_width(ui, caption).map_or(axis, |width| {
+                        let slack = ((column - width) * density).round();
+                        24. + (slack * 0.5).round() / density + width * 0.5
+                    });
+                    let rows = Rows::new(ui, style, Color32::WHITE, column);
+                    for (y, distance) in [(48., 0.4), (96., 0.)] {
+                        rows.paint(
+                            ui.painter(),
+                            16,
+                            Some(caption),
+                            egui::pos2(axis, y),
+                            distance,
+                            Color32::WHITE,
+                        );
+                    }
+                });
+            });
+            let mut count = 0;
+            for item in out.shapes {
+                if let Shape::Text(text) = item.shape {
+                    assert_eq!(text.galley.text(), caption);
+                    let local = text.galley.rect.center().x;
+                    nonzero_center |= local.abs() * density > 0.01;
+                    assert!((text.pos.x + local - expected).abs() * density < 0.01);
+                    count += 1;
+                }
+            }
+            assert_eq!(count, 2);
+        }
+        assert!(nonzero_center, "test needs a pixel-rounded fallback row");
     }
 
     #[test]
@@ -245,7 +386,43 @@ mod tests {
     }
 
     #[test]
-    fn a_third_scale_replaces_the_older_one_and_motion_retains_only_one() {
+    fn a_short_wrapped_range_reuses_every_visible_scale_without_a_gpu() {
+        let ctx = Context::default();
+        let draw = || {
+            let out = ctx.run(Default::default(), |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let mut value = 7;
+                    ui.add(
+                        NumberPicker::new(&mut value, 7..=7)
+                            .visible_item_count(9)
+                            .wrap_around(true),
+                    );
+                });
+            });
+            out.shapes
+                .into_iter()
+                .filter_map(|item| match item.shape {
+                    Shape::Text(t) => Some(t.galley),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let first = draw();
+        let again = draw();
+        assert_eq!(first.len(), 9);
+        assert_eq!(again.len(), first.len());
+        for i in 0..4 {
+            assert!(Arc::ptr_eq(&first[i], &first[8 - i]));
+            assert!(Arc::ptr_eq(&first[i], &again[i]));
+        }
+        let extra = Arc::downgrade(&first[2]);
+        drop((first, again));
+        let _ = ctx.run(Default::default(), |_| {});
+        assert!(extra.upgrade().is_none());
+    }
+
+    #[test]
+    fn two_inline_scales_survive_extra_rows_and_motion_retains_only_one() {
         let ctx = Context::default();
         let _ = ctx.run(Default::default(), |ctx| {
             CentralPanel::default().show(ctx, |ui| {
@@ -259,20 +436,23 @@ mod tests {
                     centered_x: OnceLock::new(),
                     scaled: Mutex::new([None, None]),
                 };
-                assert!(Arc::ptr_eq(&line.original, &line.scaled(1., 0)));
-                let a = Arc::downgrade(&line.scaled(0.84, 0));
-                let b = Arc::downgrade(&line.scaled(0.92, 0));
-                assert!(Arc::ptr_eq(&a.upgrade().unwrap(), &line.scaled(0.84, 0)));
+                let scaled = |scale, frame| line.scaled(ctx, Id::new("test"), scale, frame);
+                assert!(Arc::ptr_eq(&line.original, &scaled(1., 0)));
+                let a = Arc::downgrade(&scaled(0.84, 0));
+                let b = Arc::downgrade(&scaled(0.92, 0));
+                assert!(Arc::ptr_eq(&a.upgrade().unwrap(), &scaled(0.84, 0)));
                 let near = f32::from_bits(0.84f32.to_bits() + 1);
-                let c = Arc::downgrade(&line.scaled(near, 0));
+                let extra = scaled(near, 0);
+                assert!(Arc::ptr_eq(&extra, &scaled(near, 0)));
+                assert!(b.upgrade().is_some());
+                assert!(Arc::ptr_eq(&a.upgrade().unwrap(), &scaled(0.84, 1)));
+                let c = Arc::downgrade(&scaled(near, 1));
                 assert!(b.upgrade().is_none());
-                assert!(Arc::ptr_eq(&a.upgrade().unwrap(), &line.scaled(0.84, 1)));
-                assert!(Arc::ptr_eq(&c.upgrade().unwrap(), &line.scaled(near, 1)));
-                let moving = Arc::downgrade(&line.scaled(0.87, 2));
-                let next = line.scaled(0.88, 3);
+                let moving = Arc::downgrade(&scaled(0.87, 2));
+                let next = scaled(0.88, 3);
                 assert!(moving.upgrade().is_none());
                 assert!(a.upgrade().is_none() && c.upgrade().is_none());
-                assert!(Arc::ptr_eq(&next, &line.scaled(0.88, 4)));
+                assert!(Arc::ptr_eq(&next, &scaled(0.88, 4)));
             });
         });
     }

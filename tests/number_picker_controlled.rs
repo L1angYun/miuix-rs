@@ -15,6 +15,7 @@ struct Parent {
     model: i32,
     bounds: std::ops::RangeInclusive<i32>,
     enabled: bool,
+    wrap: bool,
     requests: Vec<i32>,
     center: Pos2,
     pitch: f32,
@@ -30,6 +31,7 @@ impl Parent {
             model: 5,
             bounds: 0..=50,
             enabled: true,
+            wrap: false,
             requests: Vec::new(),
             center: Pos2::ZERO,
             pitch: 0.,
@@ -60,6 +62,7 @@ impl Parent {
                     self.enabled,
                     NumberPicker::new(&mut self.model, self.bounds.clone())
                         .controlled(true)
+                        .wrap_around(self.wrap)
                         .on_value_change(|value| self.requests.push(value))
                         .visible_item_count(5)
                         .click_to_select(false),
@@ -351,4 +354,72 @@ fn neither_a_late_echo_nor_an_override_rewinds_a_drag_under_the_finger() {
     host.stop();
     assert_eq!(host.requests, [6, 7, 8, 9]);
     host.settle(2);
+}
+
+#[test]
+fn changing_hour_bounds_during_a_drag_keeps_the_index_and_fraction_until_release() {
+    for move_again in [false, true] {
+        let mut host = Parent::new();
+        host.bounds = 0..=23;
+        host.supply(5);
+        host.grab();
+        host.step(80);
+        assert_eq!(host.requests, [6]);
+        let offset = host.visible.1;
+
+        // The same index now labels hour 7. A parent write and a layout
+        // retry must not emit that hour or move the wheel to 2.
+        host.bounds = 1..=12;
+        host.supply(2);
+        assert_eq!(host.visible.0, 7);
+        assert!((host.visible.1 - offset).abs() < 0.01);
+        if move_again {
+            host.step(80);
+            assert_eq!(host.visible.0, 8);
+            assert_eq!(host.requests, [6, 8]);
+        }
+        host.stop();
+        assert_eq!(host.requests, [6, if move_again { 8 } else { 7 }]);
+        host.settle(2);
+    }
+}
+
+#[test]
+fn shortening_a_month_during_an_active_drag_uses_the_new_bounds_without_another_press() {
+    let mut host = Parent::new();
+    host.bounds = 1..=31;
+    host.supply(30);
+    host.grab();
+    host.step(80);
+    assert_eq!(host.requests, [31]);
+    // The next downward movement starts at day 31. Clamp after applying
+    // the delta, so the first step reaches 28 and the second reaches 27.
+    host.bounds = 1..=28;
+    for expected in [28, 27] {
+        host.touch(80, TouchPhase::Move, host.finger + vec2(0., host.pitch));
+        assert_eq!(host.visible.0, expected);
+    }
+    host.stop();
+    assert_eq!(host.requests, [31, 28, 27]);
+    host.supply(27);
+    host.settle(27);
+}
+
+#[test]
+fn a_wrapped_day_keeps_its_turn_when_the_month_length_changes_under_the_finger() {
+    let mut host = Parent::new();
+    host.wrap = true;
+    host.bounds = 1..=31;
+    host.supply(31);
+    host.grab();
+    host.step(80);
+    assert_eq!(host.requests, [1]);
+    host.bounds = 1..=28;
+    host.supply(17);
+    assert_eq!(host.visible.0, 4); // Raw index 31 is now the fourth day.
+    host.step(80);
+    assert_eq!(host.visible.0, 5);
+    host.stop();
+    assert_eq!(host.requests, [1, 5]);
+    host.settle(17);
 }

@@ -82,9 +82,10 @@ pub use geometry::{squircle_border, squircle_border_with_extension};
 pub use glass::GlassNavigationBar;
 pub use glass_controls::*;
 pub use glass_popup::{
-    GlassDropdownPopup, GlassPopup, GlassPopupAnchor, GlassPopupBackProgress, GlassPopupFilter,
-    GlassPopupFrame, GlassPopupItem, GlassPopupPlacement, GlassPopupSizing, GlassPopupVisuals,
-    GlassTransformPopup, place_glass_popup, set_glass_popup_filter,
+    GlassDropdownPopup, GlassPopup, GlassPopupAnchor, GlassPopupAnchorContent,
+    GlassPopupBackProgress, GlassPopupFilter, GlassPopupFrame, GlassPopupItem, GlassPopupPlacement,
+    GlassPopupSizing, GlassPopupVisuals, GlassTransformPopup, place_glass_popup,
+    set_glass_popup_filter,
 };
 pub use glass_style::*;
 pub use haptic::{
@@ -115,7 +116,9 @@ pub use actions::{
     BreadcrumbBar, BreadcrumbBarColors, BreadcrumbBarState, BreadcrumbItem, ButtonIcon,
     FloatingActionButton, IconButton, MiuixIndication, join_to_path,
 };
-pub use color::{ColorPalette, ColorPicker, ColorSlider, HsvChannel, OkLabChannel, OkLchChannel};
+pub use color::{
+    Checkerboard, ColorPalette, ColorPicker, ColorSlider, HsvChannel, OkLabChannel, OkLchChannel,
+};
 pub use color_space::*;
 pub use controls::{
     Checkbox, CheckboxColors, InfiniteProgressIndicator, ProgressIndicator, RadioButton,

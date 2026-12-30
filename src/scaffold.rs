@@ -33,13 +33,17 @@
 use std::hash::Hash;
 
 use egui::{
-    Align, Align2, Color32, FontId, Id, Layout, Margin, PointerButton, Rect, Response, ScrollArea,
-    Sense, Shape, Stroke, Ui, UiBuilder, Vec2,
+    Align, Align2, Color32, Id, Layout, Margin, PointerButton, Rect, Response, ScrollArea, Sense,
+    Shape, Stroke, Ui, UiBuilder, Vec2,
     scroll_area::{ScrollAreaOutput, ScrollBarVisibility},
     vec2,
 };
 
-use crate::{Palette, SafeInsets, geometry::squircle_points_with_extension};
+use crate::{
+    Palette, SafeInsets,
+    geometry::squircle_points_with_extension,
+    typography::{TextStyle, paint_galley},
+};
 
 /// Position above the bottom bar, or over it for `EndOverlay`.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -494,6 +498,8 @@ pub struct PullToRefresh<'a> {
     salt: Option<Id>,
     bar: Option<VerticalScrollBar>,
     color: Color32,
+    circle_size: f32,
+    refresh_text_style: TextStyle,
     texts: [&'a str; 4],
 }
 
@@ -506,6 +512,8 @@ impl<'a> PullToRefresh<'a> {
             salt: None,
             bar: Some(VerticalScrollBar::new()),
             color: Color32::GRAY,
+            circle_size: 20.,
+            refresh_text_style: TextStyle::new(14.).bold(),
             texts: [
                 "Pull down to refresh",
                 "Release to refresh",
@@ -538,6 +546,21 @@ impl<'a> PullToRefresh<'a> {
     }
     pub fn color(mut self, color: Color32) -> Self {
         self.color = color;
+        self
+    }
+    /// Set the ring diameter in points (default 20). The expanded header
+    /// reserves another 36 points for the caption. The drag threshold is
+    /// independent of the diameter. Nonpositive or nonfinite sizes are ignored.
+    pub fn circle_size(mut self, size: f32) -> Self {
+        if size.is_finite() && size > 0. {
+            self.circle_size = size;
+        }
+        self
+    }
+    /// Style all four refresh captions. Defaults to 14-point bold.
+    /// [Self::color] applies to both the ring and the caption.
+    pub fn refresh_text_style(mut self, style: TextStyle) -> Self {
+        self.refresh_text_style = style;
         self
     }
     pub fn refresh_texts(mut self, texts: [&'a str; 4]) -> Self {
@@ -657,7 +680,7 @@ impl<'a> PullToRefresh<'a> {
         // RefreshHeightModifier rounds both heights during measurement.
         let density = ui.pixels_per_point();
         let header = extent(
-            ((56. * visible + stretch) * density).round() / density,
+            (((self.circle_size + 36.) * visible + stretch) * density).round() / density,
             rect.height(),
         );
         if header > 0. && self.top_padding < rect.height() {
@@ -691,12 +714,14 @@ impl<'a> PullToRefresh<'a> {
             return;
         }
         let painter = ui.painter().with_clip_rect(bounds);
-        let center = bounds.center_top() + vec2(0., 20. / 1.8);
-        let width = 20. / 11.;
+        let size = self.circle_size;
+        let center = bounds.center_top() + vec2(0., size / 1.8);
+        let width = size / 11.;
         let stretch = (state.drag_offset - rest).max(0.);
         let density = ui.pixels_per_point();
-        let height = ((20. * visible + stretch) * density).round() / density;
-        let radius = (height.min(20.) / 2.).max(20. / 3.5);
+        let height = ((size * visible + stretch) * density).round() / density;
+        let canvas = ((size * density).round() / density).min(bounds.width());
+        let radius = (height.min(canvas) / 2.).max(size / 3.5);
         let remaining = (state.drag_offset / rest).min(1.);
         let alpha = match state.phase {
             RefreshState::Idle => return,
@@ -745,14 +770,14 @@ impl<'a> PullToRefresh<'a> {
             RefreshState::Refreshing => (self.texts[2], fade),
             RefreshState::RefreshComplete => (self.texts[3], remaining),
         };
-        if alpha > 0. {
-            painter.text(
-                bounds.center_top() + vec2(0., height + 6.),
-                Align2::CENTER_TOP,
-                label,
-                FontId::proportional(14.),
-                self.color.gamma_multiply(alpha),
-            );
+        if alpha > 0. && !label.is_empty() {
+            let style = self.refresh_text_style;
+            let text = style.layout_galley(ui, label, Color32::PLACEHOLDER, bounds.width());
+            let gap = (6. * density).round() / density;
+            let origin = bounds.center_top()
+                + vec2(-text.size().x / 2., height + gap)
+                + style.galley_offset(ui, &text);
+            paint_galley(&painter, origin, text, self.color.gamma_multiply(alpha));
         }
     }
 }
@@ -1012,6 +1037,118 @@ mod tests {
             frame(&ctx, vec![], draw).state.offset.y,
             moved.state.offset.y
         );
+    }
+
+    #[test]
+    fn refresh_indicator_scales_the_ring_and_reserves_the_caption_below_it() {
+        use crate::typography::FontWeight;
+
+        for custom in [false, true] {
+            let ctx = Context::default();
+            ctx.style_mut(|s| s.animation_time = 0.);
+            let mut fonts = egui::FontDefinitions::default();
+            let stack = fonts.families[&egui::FontFamily::Proportional].clone();
+            fonts.families.insert(FontWeight::Bold.family(), stack);
+            ctx.set_fonts(fonts);
+            let size = if custom { 32. } else { 20. };
+            let style = if custom {
+                TextStyle::new(16.).line_height(1.5)
+            } else {
+                TextStyle::new(14.).bold()
+            };
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400., 600.))),
+                ..Default::default()
+            };
+            let mut baseline_offset = 0.;
+            let output = ctx.run(input, |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    let mut active = true;
+                    let mut refresh = PullToRefresh::new(&mut active)
+                        .content_top_padding(8.)
+                        .color(Color32::BLUE)
+                        .refresh_texts(["Pull", "Release", "Loading", "Done"]);
+                    if custom {
+                        refresh = refresh.circle_size(size).refresh_text_style(style);
+                    }
+                    let out = refresh.show(ui, |_| ());
+                    assert_eq!(out.scroll.inner_rect.top(), size + 36.);
+                    assert_eq!(out.state.drag_offset, 25.);
+                    assert_eq!(out.state.pull_progress, 0.5);
+                    assert!(!out.refresh_requested);
+                    let caption = style.layout_galley(ui, "Loading", Color32::PLACEHOLDER, 400.);
+                    baseline_offset = style.galley_offset(ui, &caption).y;
+                });
+            });
+            let ring = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Circle(c) if c.stroke.color == Color32::BLUE => Some(c),
+                    _ => None,
+                })
+                .expect("outlined refresh ring");
+            assert_eq!(ring.radius, size / 2.);
+            assert_eq!(ring.stroke.width, size / 11.);
+            assert_eq!(ring.center, pos2(200., 8. + size / 1.8));
+            let text = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == "Loading" => Some(t),
+                    _ => None,
+                })
+                .expect("refresh caption");
+            let format = &text.galley.job.sections[0].format;
+            assert_eq!(format.font_id.size, style.font_size);
+            assert_eq!(format.line_height, Some(style.line_height_points()));
+            let family = if custom {
+                egui::FontFamily::Proportional
+            } else {
+                FontWeight::Bold.family()
+            };
+            assert_eq!(format.font_id.family, family);
+            assert_eq!(text.fallback_color, Color32::BLUE);
+            assert!((text.pos.y - baseline_offset - (8. + size + 6.)).abs() < 0.001);
+        }
+    }
+
+    #[test]
+    fn refresh_circle_size_changes_partial_and_stretched_height_without_rearming() {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let draw = |events, size| {
+            frame(&ctx, events, |ui| {
+                let mut active = false;
+                PullToRefresh::new(&mut active)
+                    .circle_size(size)
+                    .show(ui, |_| ())
+            })
+        };
+        let start = pos2(120., 80.);
+        draw(vec![], 20.);
+        draw(vec![Event::PointerMoved(start), button(start, true)], 20.);
+        let partial = draw(vec![Event::PointerMoved(start + vec2(0., 20.))], 32.);
+        assert_eq!(partial.state.phase, RefreshState::Pulling);
+        assert!((0.0..25.0).contains(&partial.state.drag_offset));
+        assert_eq!(
+            partial.scroll.inner_rect.top(),
+            (68. * partial.state.drag_offset / 25.).round()
+        );
+        let armed = draw(vec![Event::PointerMoved(start + vec2(0., 100.))], 32.);
+        assert_eq!(armed.state.phase, RefreshState::ThresholdReached);
+        assert_eq!(
+            armed.scroll.inner_rect.top(),
+            (68. + armed.state.drag_offset - 25.).round()
+        );
+        let changed = draw(vec![], 20.);
+        assert_eq!(changed.state.drag_offset, armed.state.drag_offset);
+        assert_eq!(changed.state.phase, armed.state.phase);
+        assert_eq!(
+            armed.scroll.inner_rect.top() - changed.scroll.inner_rect.top(),
+            12.
+        );
+        assert!(!changed.refresh_requested);
     }
 
     #[test]

@@ -133,6 +133,23 @@ mod windows_wheel {
     }
 
     #[test]
+    fn disabling_stretch_keeps_an_in_flight_line_wheel_animation() {
+        let mut scene = start(600.);
+        assert_eq!(draw(&mut scene, vec![line(-3.)]), 6.);
+        for _ in 0..30 {
+            scene.draw(vec![], |ui| {
+                let out = OverscrollArea::vertical()
+                    .line_wheel()
+                    .overscroll_enabled(false)
+                    .show(ui, |list| list.set_min_height(3000.));
+                assert!(!out.rebounding);
+                assert_eq!(out.overscroll_offset, 0.);
+            });
+        }
+        assert!((draw(&mut scene, vec![]) - 90.).abs() < 0.001);
+    }
+
+    #[test]
     fn point_input_does_not_replay_the_previous_line_tail() {
         let mut scene = start(600.);
         assert_eq!(draw(&mut scene, vec![line(-1.5)]), 6.);
@@ -147,11 +164,96 @@ mod windows_wheel {
             draw(&mut scene, vec![]);
         }
         assert!((draw(&mut scene, vec![]) - 31.).abs() < 0.001);
+
+        // At 60 Hz a half-line leaves ~13.63 points in egui. A 14 pt
+        // reversal brings the combined residual below its one-point
+        // cutoff. Account for the entire reversal even on that last tick.
+        let start = draw(&mut scene, vec![line(-0.5)]);
+        draw(&mut scene, vec![wheel(vec2(0., 14.))]);
+        for _ in 0..30 {
+            draw(&mut scene, vec![]);
+        }
+        assert!((draw(&mut scene, vec![]) - (start - 14.)).abs() < 0.001);
+
+        // The immediate +3 can outweigh the first smoothed part of -4
+        // even when both the raw total and the previous line are negative.
+        let start = draw(&mut scene, vec![line(-0.5)]);
+        let next = draw(&mut scene, vec![line(-0.1), wheel(vec2(0., 3.))]);
+        assert!(next < start);
+        for _ in 0..30 {
+            draw(&mut scene, vec![]);
+        }
+        assert!((draw(&mut scene, vec![]) - (start + 1.)).abs() < 0.001);
+    }
+
+    #[test]
+    fn a_later_list_cannot_reverse_wheel_input_spent_by_an_earlier_child() {
+        for (direction, partial) in [(-1., false), (1., false), (-1., true), (1., true)] {
+            let mut scene = Scene::new();
+            scene.ctx.style_mut(|style| style.animation_time = 0.);
+            for events in [
+                vec![Event::PointerMoved(pos2(80., 80.))],
+                vec![line(direction)],
+            ] {
+                scene.draw(events, |ui| {
+                    OverscrollArea::vertical()
+                        .id_salt("old")
+                        .line_wheel()
+                        .scroll_offset(100.)
+                        .show(ui, |list| list.set_min_height(1800.));
+                });
+            }
+            let (child, parent) = scene.draw(vec![line(direction)], |ui| {
+                let outer = egui::ScrollArea::vertical()
+                    .id_salt("parent")
+                    .vertical_scroll_offset(100.)
+                    .show(ui, |list| {
+                        let change = if partial {
+                            // A regular Miuix list reaches its limit after 18 pt.
+                            let start = if direction > 0. { 18. } else { 100. };
+                            list.allocate_ui(vec2(320., 300.), |ui| {
+                                OverscrollArea::vertical()
+                                    .scroll_offset(start)
+                                    .show(ui, |rows| rows.set_min_height(418.))
+                                    .wheel_delta
+                            })
+                            .inner
+                        } else {
+                            egui::ScrollArea::vertical()
+                                .id_salt("child")
+                                .vertical_scroll_offset(100.)
+                                .max_height(300.)
+                                .show(list, |rows| rows.set_min_size(vec2(320., 900.)))
+                                .state
+                                .offset
+                                .y
+                                - 100.
+                        };
+                        assert_eq!(list.input(|i| i.smooth_scroll_delta.y != 0.), partial);
+                        list.allocate_ui(vec2(320., 120.), |below| {
+                            OverscrollArea::vertical()
+                                .id_salt("later")
+                                .line_wheel()
+                                .show(below, |rows| rows.set_min_height(300.));
+                        });
+                        list.set_min_height(1800.);
+                        change
+                    });
+                (outer.inner, outer.state.offset.y)
+            });
+            assert!(child * direction < 0.);
+            assert_eq!(parent, 100.);
+        }
     }
 
     #[test]
     fn nested_list_owns_a_line_only_if_it_can_move() {
-        for (content_height, expected) in [(900., (45., 0.)), (302., (2., 0.)), (300., (0., 90.))] {
+        for (content_height, handoff, expected) in [
+            (900., false, (45., 0.)),
+            (302., false, (2., 0.)),
+            (300., false, (0., 90.)),
+            (302., true, (2., 30.)),
+        ] {
             let mut scene = Scene::new();
             let mut draw = |events| {
                 scene.draw(events, |ui| {
@@ -175,6 +277,12 @@ mod windows_wheel {
             };
             draw(vec![Event::PointerMoved(pos2(80., 80.))]);
             draw(vec![line(-3.)]);
+            if handoff {
+                // The child just hit its end. A fresh line on the very
+                // next frame uses the parent's 600 pt viewport, even
+                // while egui is smoothing the previous child's line.
+                assert_eq!(draw(vec![line(-0.5), line(-0.5)]), (2., 6.));
+            }
             for _ in 0..30 {
                 draw(vec![]);
             }
@@ -331,6 +439,156 @@ fn observed_drag_and_spring_follow_physical_displacement_on_both_axes() {
     }
     check::<false>();
     check::<true>();
+}
+
+#[test]
+fn disabling_a_rebound_keeps_the_list_and_resets_its_observer_once() {
+    fn check<const H: bool>() {
+        let mut scene = Scene::new();
+        let ctx = scene.ctx.clone();
+        let observer = record_offset('x');
+        let axis = usize::from(!H);
+        let mut size = scene.size;
+        size[axis] += 80.;
+        let mut draw = |enabled, events| {
+            scene.draw(events, |ui| {
+                let out = OverscrollArea::<H>::default()
+                    .overscroll_enabled(enabled)
+                    .show(ui, |list| {
+                        list.set_min_size(size);
+                        OverscrollState::of(list).is_active(list)
+                    });
+                out.on_offset_changed(ui, &observer);
+                out
+            })
+        };
+        let start = point::<H>(220.);
+        let end = point::<H>(80.);
+        let id = draw(true, vec![]).scroll.id;
+        draw(true, vec![Event::PointerMoved(start), button(start, true)]);
+        draw(true, vec![Event::PointerMoved(end)]);
+        for _ in 0..4 {
+            draw(true, vec![]);
+        }
+        draw(true, vec![button(end, false)]);
+        let spring = draw(true, vec![]);
+        assert!(spring.rebounding && spring.scroll.inner);
+        assert!(offset_log(&ctx).last().unwrap().1 < 0.);
+
+        let stopped = draw(false, vec![]);
+        assert_eq!(stopped.scroll.id, id);
+        assert_eq!(stopped.scroll.state.offset[axis], 80.);
+        assert_eq!(stopped.overscroll_offset, 0.);
+        assert!(!stopped.scroll.inner && !stopped.rebounding);
+        let mut delta = Vec2::ZERO;
+        delta[axis] = 3.;
+        let rolled = draw(false, vec![Event::PointerMoved(end), wheel(delta)]);
+        assert_eq!(rolled.wheel_delta, -3.);
+        let restored = draw(true, vec![]);
+        assert_eq!(restored.scroll.state.offset[axis], 77.);
+        assert!(!restored.rebounding && !restored.scroll.inner);
+        assert_eq!(offset_log(&ctx), vec![('x', 0.)]);
+    }
+    check::<false>();
+    check::<true>();
+}
+
+#[test]
+fn disabling_during_drag_forgets_stretch_even_with_multiple_moves_per_frame() {
+    let mut scene = Scene::new();
+    let mut draw = |enabled, events| {
+        scene.draw(events, |ui| {
+            OverscrollArea::vertical()
+                .overscroll_enabled(enabled)
+                .show(ui, |list| list.set_min_height(680.))
+        })
+    };
+    let at = point::<false>;
+    let moved = |y| Event::PointerMoved(at(y));
+    draw(true, vec![]);
+    draw(true, vec![moved(220.), button(at(220.), true)]);
+    assert!(draw(true, vec![moved(270.)]).overscroll_offset > 0.);
+    for (a, b, expected) in [(280., 252., 28.), (80., 95., 65.)] {
+        let out = draw(false, vec![moved(a), moved(b)]);
+        assert_eq!(out.scroll.state.offset.y, expected);
+        assert_eq!(out.overscroll_offset, 0.);
+        assert!(out.scrolling && !out.rebounding);
+    }
+    // Only the newly unconsumed ten points stretch after re-enabling.
+    let out = draw(true, vec![moved(70.)]);
+    assert_eq!(out.overscroll_offset, -damping(10., 600.));
+    let up = draw(false, vec![moved(50.), button(at(50.), false)]);
+    assert_eq!(up.scroll.state.offset.y, 80.);
+    assert_eq!(up.overscroll_offset, 0.);
+    assert!(!up.rebounding && !up.scrolling);
+}
+
+#[test]
+fn disabling_during_mouse_or_touch_inertia_preserves_travel_but_discards_impact() {
+    use egui::TouchPhase::{End, Move, Start};
+    for touch in [false, true] {
+        let mut scene = Scene::new();
+        let mut contacts = vec![];
+        let mut draw = |enabled, events| {
+            let out = scene.draw(events, |ui| {
+                OverscrollArea::vertical()
+                    .touch_slop(0.)
+                    .overscroll_enabled(enabled)
+                    .show(ui, |list| list.set_min_height(680.))
+            });
+            // Requests expire after the next frame. Drain each completed
+            // frame, including the collision and the idle frames after it.
+            for event in take_haptic_events(&scene.ctx) {
+                assert!(!enabled && !out.scrolling && !out.rebounding);
+                assert_eq!(out.scroll.state.offset.y, 80.);
+                contacts.push((event.kind, event.boundary));
+            }
+            out
+        };
+        let contact = |pos, phase| {
+            let mut events = vec![];
+            if touch {
+                events.push(Event::Touch {
+                    device_id: egui::TouchDeviceId(1),
+                    id: egui::TouchId(1),
+                    phase,
+                    pos,
+                    force: None,
+                });
+            }
+            events.push(Event::PointerMoved(pos));
+            if phase != Move {
+                events.push(button(pos, phase == Start));
+            }
+            if touch && phase == End {
+                events.push(Event::PointerGone);
+            }
+            events
+        };
+        draw(true, vec![]);
+        draw(true, contact(point::<false>(220.), Start));
+        draw(true, contact(point::<false>(205.), Move));
+        let up = draw(true, contact(point::<false>(190.), End));
+        assert!(up.scrolling);
+        let coast = draw(false, vec![]);
+        assert!(coast.scroll.state.offset.y > up.scroll.state.offset.y);
+        for _ in 0..8 {
+            let out = draw(false, vec![]);
+            assert_eq!(out.overscroll_offset, 0.);
+            assert!(!out.rebounding);
+        }
+        let end = draw(true, vec![]);
+        assert_eq!(end.scroll.state.offset.y, 80.);
+        assert!(!end.scrolling && !end.rebounding);
+        assert_eq!(
+            contacts,
+            [(
+                crate::HapticFeedbackType::TextHandleMove,
+                Some(ScrollBoundary::Bottom)
+            )],
+            "touch={touch}"
+        );
+    }
 }
 
 #[test]

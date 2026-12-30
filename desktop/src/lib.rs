@@ -22,6 +22,8 @@ pub mod compositor {
 }
 pub use host::{NativeWake, NativeWindow};
 pub use miuix;
+pub mod shader;
+pub use shader::{RuntimeShader, ShaderBrush, ShaderError};
 pub use tauri;
 mod fonts;
 pub use fonts::system_fonts;

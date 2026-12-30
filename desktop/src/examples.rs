@@ -423,10 +423,15 @@ impl Sliders {
         let widths = demo_widths(ui.available_width(), [1.; 5], scale);
         let thickness = platform_dp(ui, 25.);
         let length = platform_dp(ui, 160.);
+        // SliderSection.kt centers the entire column. Reuse the heights of
+        // the captions we actually paint instead of laying each out twice.
+        let key = ui.next_auto_id().with("vertical-slider-insets");
+        let insets = ui.data(|d| d.get_temp::<[u32; 5]>(key)).unwrap_or_default();
+        let mut heights = [0; 5];
         let mut left = origin.x;
         let mut height = 0.0_f32;
         for (i, (width, value)) in widths.into_iter().zip(&mut self.vertical).enumerate() {
-            let top = pos2(left, origin.y);
+            let top = pos2(left, origin.y + insets[i] as f32 / scale);
             let mut column = ui.new_child(
                 UiBuilder::new()
                     .layout(Layout::top_down(Align::Min))
@@ -458,14 +463,25 @@ impl Sliders {
                 3 => format!("{}%", value.round() as i32),
                 _ => percent(*value),
             };
-            column.add(
+            let caption = column.add(
                 miuix::Text::new(format!("{name}\n{label}"))
                     .font_size(12.)
                     .text_align(Align::Center)
                     .width(width),
             );
+            heights[i] = (caption.rect.height() * scale).round() as u32;
             height = height.max(column.min_size().y);
             left += width;
+        }
+        let tallest = heights.into_iter().max().unwrap();
+        let next = heights.map(|h| (tallest - h).div_ceil(2));
+        if next != insets {
+            ui.data_mut(|d| d.insert_temp(key, next));
+            ui.ctx()
+                .request_discard("Recenter wrapped vertical slider captions");
+            if !ui.ctx().will_discard() {
+                ui.ctx().request_repaint();
+            }
         }
         ui.advance_cursor_after_rect(Rect::from_min_size(origin, vec2(left - origin.x, height)));
     }

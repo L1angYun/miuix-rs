@@ -5,7 +5,7 @@
 use super::{BottomSheet, BottomSheetSurfaceScope};
 use egui::{Rect, Shape, Ui, layers::ShapeIdx, vec2};
 
-/// Geometry in screen coordinates, in logical points. The body already
+/// Geometry in screen coordinates, in logical points. By default the body
 /// includes the measured header inset, which scrolls with its content.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
@@ -22,8 +22,8 @@ pub struct BottomSheetLayerScope {
 }
 
 impl<'a> BottomSheet<'a> {
-    /// Let content scroll behind the pinned header. Like the progressive
-    /// glass sheet, the body starts below the measured header automatically.
+    /// Let content scroll behind the pinned header. [Self::show] places the
+    /// first item below it. [Self::show_with_padding] lets the body do that.
     /// The stacked layout (default) ignores all four overlay paint hooks.
     ///
     /// ```

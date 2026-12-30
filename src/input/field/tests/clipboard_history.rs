@@ -112,6 +112,97 @@ fn native_undo_redo_applies_neither_the_shortcut_nor_the_transform_twice() {
 }
 
 #[test]
+fn truncation_cannot_commit_a_prefix_the_same_filter_would_reject_on_redo() {
+    for password in [false, true] {
+        let ctx = Context::default();
+        let mut value = "A旧".to_owned();
+        let mut state = TextEditState::default();
+        let selected = CCursorRange::two(CCursor::new(2), CCursor::new(1));
+        state.cursor.set_char_range(Some(selected));
+        let mut run = |events| {
+            let (response, _) = frame(&ctx, events, |ui| {
+                ui.add(
+                    TextField::new(&mut value)
+                        .password(password)
+                        .state(&mut state)
+                        .input_transformation(|s| format!("{s}！"))
+                        .accept_insertion(|s| !s.ends_with('米'))
+                        .char_limit(3),
+                )
+            });
+            (response, value.clone(), state.cursor.char_range())
+        };
+        run(vec![]).0.request_focus();
+        // "小米！" passes the predicate, but only "小米" fits after "A".
+        for events in [
+            vec![Event::Paste("小米".into())],
+            vec![Event::Ime(ImeEvent::Preedit("xiaomi".into()))],
+            vec![Event::Ime(ImeEvent::Commit("小米".into()))],
+        ] {
+            let (response, text, range) = run(events);
+            assert!(!response.changed());
+            assert_eq!(text, "A旧");
+            assert_eq!(range, Some(selected));
+        }
+        assert_eq!(run(vec![Event::Paste("中文".into())]).1, "A中文");
+        assert_eq!(run(key(Key::Z, Modifiers::COMMAND)).1, "A旧");
+        assert_eq!(run(key(Key::Y, Modifiers::COMMAND)).1, "A中文");
+    }
+}
+
+#[test]
+fn history_validates_the_whole_selected_replacement_even_when_its_prefix_matches() {
+    for password in [false, true] {
+        let ctx = Context::default();
+        let mut value = "A中旧B".to_owned();
+        let mut state = TextEditState::default();
+        let selected = CCursorRange::two(CCursor::new(3), CCursor::new(1));
+        state.cursor.set_char_range(Some(selected));
+        let mut run = |events| {
+            let (response, out) = frame(&ctx, events, |ui| {
+                ui.add(
+                    TextField::new(&mut value)
+                        .password(password)
+                        .state(&mut state)
+                        .input_transformation(|s| format!("{s}！"))
+                        .accept_insertion(|s| s.starts_with('中'))
+                        .char_limit(4),
+                )
+            });
+            (
+                response,
+                value.clone(),
+                state.cursor.char_range(),
+                out.platform_output.commands,
+            )
+        };
+        run(vec![]).0.request_focus();
+        let (_, original, range, _) = run(vec![Event::Ime(ImeEvent::Preedit("zhongwen".into()))]);
+        assert_eq!(original, "A中旧B");
+        assert_eq!(range, Some(selected));
+        let (_, text, end, _) = run(vec![Event::Ime(ImeEvent::Commit("中文".into()))]);
+        assert_eq!(text, "A中文B");
+        assert_eq!(end.unwrap().as_sorted_char_range(), 3..3);
+        // A minimal diff would ask the predicate about "旧" and "文".
+        let (undo, old, range, _) = run(key(Key::Z, Modifiers::COMMAND));
+        assert!(undo.changed());
+        assert_eq!(old, original);
+        assert_eq!(range, Some(selected));
+        let commands = run(vec![Event::Copy]).3;
+        assert_eq!(
+            commands
+                .iter()
+                .any(|c| matches!(c, OutputCommand::CopyText(s) if s == "中旧")),
+            !password
+        );
+        let (redo, restored, range, _) = run(key(Key::Y, Modifiers::COMMAND));
+        assert!(redo.changed());
+        assert_eq!(restored, text);
+        assert_eq!(range, end);
+    }
+}
+
+#[test]
 fn changing_length_and_fragment_rules_can_veto_history_without_consuming_it() {
     let ctx = Context::default();
     let mut value = "数😀米".to_owned();

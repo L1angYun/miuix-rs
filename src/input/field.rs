@@ -256,6 +256,8 @@ impl<'a> TextField<'a> {
         self
     }
 
+    /// Validate the transformed insertion and, if [Self::char_limit] shortens
+    /// it, the nonempty prefix that would actually replace the selection.
     pub fn accept_insertion(mut self, predicate: fn(&str) -> bool) -> Self {
         self.editor = self.editor.accept_insertion(predicate);
         self

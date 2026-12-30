@@ -23,6 +23,11 @@ name = "glass"
 path = "examples/glass.rs"
 required-features = ["demo"]
 
+[[example]]
+name = "runtime_shader"
+path = "examples/runtime_shader.rs"
+required-features = ["demo"]
+
 [features]
 default = ["demo"]
 demo = ["dep:tauri-build", "dep:png", "dep:image-webp", "dep:open"]

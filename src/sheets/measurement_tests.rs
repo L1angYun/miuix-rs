@@ -13,6 +13,64 @@ fn screen(height: f32) -> RawInput {
 }
 
 #[test]
+fn first_visible_sheet_frame_and_nested_preference_use_the_current_label() {
+    let ctx = Context::default();
+    ctx.style_mut(|style| style.animation_time = 0.2);
+    let frame = |time, mut open: bool, label: &str| {
+        let mut panel = None;
+        let mut raw = screen(800.);
+        raw.time = Some(time);
+        let output = ctx.run(raw, |ctx| {
+            panel = BottomSheet::new("opening update")
+                .title(label)
+                .show(ctx, &mut open, |ui| {
+                    crate::Preference::new("Details")
+                        .summary(&format!("State {label}"))
+                        .show(ui, |_| ());
+                    ui.add_space(500.);
+                })
+                .rect;
+        });
+        // Read the submitted text, not the value returned by the body closure.
+        let painted: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|command| match &command.shape {
+                Shape::Text(t) if command.clip_rect.intersects(t.visual_bounding_rect()) => {
+                    Some(t.galley.text().to_owned())
+                }
+                _ => None,
+            })
+            .collect();
+        (panel, painted)
+    };
+    assert!(frame(0., false, "Loading").1.is_empty());
+    for time in [0.016, 0.032] {
+        assert!(frame(time, true, "Loading").1.is_empty());
+    }
+    // Advance the slide enough to expose the child as well as the title.
+    for (time, label, opening) in [
+        (0.132, "Ready", true),
+        (0.148, "Updated", true),
+        (2., "Updated", false),
+        (2.016, "Complete", false),
+    ] {
+        let (panel, mut painted) = frame(time, true, label);
+        let rect = panel.unwrap();
+        assert!(rect.top() < 808.);
+        assert_eq!(rect.bottom() > 808., opening);
+        painted.sort_unstable();
+        let mut expected = [
+            "Details".to_owned(),
+            label.to_owned(),
+            format!("State {label}"),
+        ];
+        expected.sort_unstable();
+        assert_eq!(painted, expected, "frame at {time}s");
+    }
+}
+
+#[test]
 fn scrolling_sheets_track_every_keyboard_and_window_step_in_one_layout() {
     for glass in [false, true] {
         let ctx = Context::default();

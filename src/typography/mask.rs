@@ -9,6 +9,7 @@
 use ab_glyph::{Font, FontRef, GlyphId, OutlinedGlyph, point};
 use egui::{
     Color32, ColorImage, Id, Painter, Pos2, Rect, TextureHandle, TextureOptions,
+    emath::TSTransform,
     epaint::text::{FontData, Galley},
     pos2,
 };
@@ -110,13 +111,14 @@ impl Run<'_> {
         fits: impl Fn([usize; 2], egui::Vec2) -> bool,
         build: impl FnOnce(&FontData) -> Option<(ColorImage, egui::Vec2)>,
     ) -> bool {
-        self.paint_at_phase(painter, 0, fits, build)
+        self.paint_at_phase(painter, 0, None, fits, build)
     }
 
     fn paint_at_phase(
         self,
         painter: &Painter,
         phase: u8,
+        layer: Option<TSTransform>,
         fits: impl Fn([usize; 2], egui::Vec2) -> bool,
         build: impl FnOnce(&FontData) -> Option<(ColorImage, egui::Vec2)>,
     ) -> bool {
@@ -214,6 +216,7 @@ impl Run<'_> {
         };
         let size = egui::vec2(w as f32, h as f32);
         let rect = Rect::from_min_size((origin + offset) / density, size / density);
+        let rect = layer.map_or(rect, |layer| layer.inverse() * rect);
         painter.image(
             texture,
             rect,
@@ -339,7 +342,7 @@ pub(crate) fn editor_line(
             rect.left()
         };
         let origin = pos2(x, out.galley_pos.y) + style.galley_offset(ui, &line);
-        let _ = atlas::paint_at(&ui.painter_at(clip), origin, &line, ink, Some(index));
+        let _ = atlas::paint_at(&ui.painter_at(clip), origin, &line, ink, Some(index), None);
     }
 }
 
@@ -356,6 +359,24 @@ fn plain_run(g: &Galley) -> bool {
         && g.job.sections.iter().all(|s| s.format == *f)
 }
 
+/// Rasterize the original center-aligned row before applying its layer
+/// transform. Only the source baseline is pixel-snapped. The destination
+/// center still follows fractional scroll offsets.
+pub(crate) fn scaled_label(
+    painter: &Painter,
+    center: Pos2,
+    line: &Arc<Galley>,
+    scale: f32,
+    color: Color32,
+) -> bool {
+    debug_assert_eq!(line.job.halign, egui::Align::Center);
+    let origin = pos2(center.x, 0.);
+    let pivot = pos2(center.x, line.rect.center().y);
+    let transform =
+        egui::emath::TSTransform::new(center.to_vec2() - pivot.to_vec2() * scale, scale);
+    atlas::paint_at(painter, origin, line, color, None, Some(transform)).is_some()
+}
+
 /// Center one unelided desktop label on its measured baseline. Shaping
 /// advances stay fractional until the final glyph is rasterized.
 pub(crate) fn platform_label(
@@ -364,7 +385,7 @@ pub(crate) fn platform_label(
     center_baseline: Pos2,
     color: Color32,
 ) -> bool {
-    platform_line(painter, galley, center_baseline, color, true, 0)
+    platform_line(painter, galley, center_baseline, color, true, 0, None)
 }
 
 /// Place a left-aligned run at the edge of its measured layout box. Rounding
@@ -375,7 +396,7 @@ pub(crate) fn platform_title(
     left_baseline: Pos2,
     color: Color32,
 ) -> bool {
-    platform_line(painter, galley, left_baseline, color, false, 0)
+    platform_line(painter, galley, left_baseline, color, false, 0, None)
 }
 
 /// A 16sp layer scaled to 12sp has an origin on the eighth-pixel grid.
@@ -400,7 +421,38 @@ pub(crate) fn platform_layer_title(
         color,
         false,
         eighths.rem_euclid(8) as u8,
+        None,
     )
+}
+
+/// GlassTransformPopup scales its row layer after layout. Rasterize at
+/// the destination size, then record the quad back in local coordinates
+/// so replay scales it exactly once, including on a half-pixel anchor.
+pub(crate) fn popup_title(
+    painter: &Painter,
+    galley: &Galley,
+    origin: Pos2,
+    color: Color32,
+    layer: TSTransform,
+) -> bool {
+    let ctx = painter.ctx();
+    if !cfg!(windows) || !super::platform_enabled(ctx) {
+        return false;
+    }
+    let Some(section) = galley.job.sections.first() else {
+        return false;
+    };
+    if !super::face_metrics(ctx, &section.format.font_id).is_some_and(|f| f.subpixel_masks) {
+        return false;
+    }
+    let [row] = galley.rows.as_slice() else {
+        return false;
+    };
+    let Some(first) = row.glyphs.first() else {
+        return false;
+    };
+    let baseline = origin + row.pos.to_vec2() + first.pos.to_vec2();
+    platform_line(painter, galley, baseline, color, false, 0, Some(layer))
 }
 
 fn platform_line(
@@ -410,6 +462,7 @@ fn platform_line(
     color: Color32,
     centered: bool,
     phase: u8,
+    layer: Option<TSTransform>,
 ) -> bool {
     let Some(first) = galley.job.sections.first() else {
         return false;
@@ -435,10 +488,22 @@ fn platform_line(
         return false;
     }
     let density = painter.pixels_per_point();
-    let em = font.size * density;
+    let scale = layer.map_or(1., |layer| layer.scaling);
+    let em = font.size * density * scale;
     if !(8.0..=192.0).contains(&em) {
         return false;
     }
+    let (baseline, phase) = if let Some(layer) = layer {
+        use egui::emath::GuiRounding;
+        let at = layer * baseline.round_to_pixels(density);
+        let eighths = (at.x * density * 8.).round() as i32;
+        (
+            pos2(eighths.div_euclid(8) as f32 / density, at.y),
+            eighths.rem_euclid(8) as u8,
+        )
+    } else {
+        (baseline, phase)
+    };
     let ctx = painter.ctx();
     let Some(face) = ctx.fonts(|fonts| {
         let lock = fonts.lock();
@@ -457,7 +522,7 @@ fn platform_line(
     let half = cx.fract() != 0.;
     let origin = pos2(cx.floor(), (baseline.y * density).round());
     let fits = |[w, h]: [usize; 2], offset: egui::Vec2| {
-        let width = galley.job.wrap.max_width * density;
+        let width = galley.job.wrap.max_width * density * scale;
         let (lo, hi) = if centered {
             (-0.5 * width, 0.5 * width)
         } else {
@@ -475,9 +540,13 @@ fn platform_line(
         ink,
         origin,
         color,
-        cache_id: Id::new(("miuix::platform::labels", centered)),
+        cache_id: if layer.is_some() {
+            Id::new("miuix::popup::labels")
+        } else {
+            Id::new(("miuix::platform::labels", centered))
+        },
     }
-    .paint_at_phase(painter, phase, fits, |face| {
+    .paint_at_phase(painter, phase, layer, fits, |face| {
         shaped_ink(face, label, em, true, centered.then_some(half), ink, phase)
     })
 }

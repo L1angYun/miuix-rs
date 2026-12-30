@@ -310,7 +310,7 @@ pub(super) fn solid(ui: &Ui, id: Id, color: Color32) -> Color32 {
 
 #[derive(Clone, Copy, Hash)]
 pub(super) enum ImageKey {
-    Checkerboard,
+    Checkerboard { mask: bool },
     Palette((usize, usize, bool)),
 }
 
@@ -353,17 +353,88 @@ pub(super) fn alpha_slider(
     hit
 }
 
-fn checkerboard(ui: &Ui, rect: Rect, extension: f32) {
-    let slot = visible_texture(ui, ImageKey::Checkerboard);
-    let checker = slot.get_or_init(|| {
-        let light = Color32::from_gray(0xcc);
-        let dark = Color32::from_gray(0xaa);
+/// A repeating transparency background for a color preview or custom control.
+///
+/// Paint the checkerboard first, then draw the content over the same rectangle.
+/// The top-left cell is light. Dark cells overlay the light color, so either
+/// color may be translucent.
+///
+/// ```
+/// # fn preview(ui: &mut egui::Ui, color: egui::Color32) {
+/// use miuix::Checkerboard;
+/// let (rect, _) = ui.allocate_exact_size(egui::vec2(96., 24.), egui::Sense::hover());
+/// Checkerboard { cell_size: 4., ..Default::default() }.paint(ui, rect);
+/// ui.painter().rect_filled(rect, 0., color);
+/// # }
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Checkerboard {
+    /// Side length in logical points, at least one physical pixel.
+    pub cell_size: f32,
+    pub light_color: Color32,
+    pub dark_color: Color32,
+}
+
+impl Default for Checkerboard {
+    fn default() -> Self {
+        Self {
+            cell_size: 3.,
+            light_color: Color32::from_gray(0xcc),
+            dark_color: Color32::from_gray(0xaa),
+        }
+    }
+}
+
+impl Checkerboard {
+    fn period(self, ui: &Ui) -> f32 {
+        2. * self.cell_size.max(1. / ui.pixels_per_point())
+    }
+
+    /// Draw inside `rect` without allocating space or registering interaction.
+    pub fn paint(self, ui: &Ui, rect: Rect) {
+        if !rect.is_positive() || !rect.is_finite() || !ui.is_rect_visible(rect) {
+            return;
+        }
+        let defaults = Self::default();
+        let mask =
+            self.light_color != defaults.light_color || self.dark_color != defaults.dark_color;
+        let tint = if mask {
+            ui.painter().rect_filled(rect, 0., self.light_color);
+            self.dark_color
+        } else {
+            Color32::WHITE
+        };
+        let uv = Rect::from_min_size(Pos2::ZERO, rect.size() / self.period(ui));
+        with_checker_tile(ui, mask, |tile| {
+            ui.painter().image(tile.id(), rect, uv, tint);
+        });
+    }
+}
+
+// Keep the original opaque slider tile and a single reusable mask. Tinting
+// the latter per draw keeps animated colors out of the texture cache.
+fn with_checker_tile(ui: &Ui, mask: bool, paint: impl FnOnce(&TextureHandle)) {
+    let slot = visible_texture(ui, ImageKey::Checkerboard { mask });
+    let tile = slot.get_or_init(|| {
+        let (light, dark) = if mask {
+            (Color32::TRANSPARENT, Color32::WHITE)
+        } else {
+            let style = Checkerboard::default();
+            (style.light_color, style.dark_color)
+        };
         let image = ColorImage::new([2, 2], vec![light, dark, dark, light]);
         ui.ctx()
             .load_texture("Transparency grid", image, TextureOptions::NEAREST_REPEAT)
     });
-    texture(ui, rect, CAP, extension, checker, |pos| {
-        ((pos - rect.min) / 6.).to_pos2()
+    paint(tile);
+}
+
+fn checkerboard(ui: &Ui, rect: Rect, extension: f32) {
+    let period = Checkerboard::default().period(ui);
+    with_checker_tile(ui, false, |tile| {
+        texture(ui, rect, CAP, extension, tile, |pos| {
+            ((pos - rect.min) / period).to_pos2()
+        });
     });
 }
 
@@ -703,6 +774,110 @@ mod tests {
         typography::{FontWeight, set_platform_metrics},
     };
     use egui::{CentralPanel, Context, Event, Frame, Modifiers, PointerButton, RawInput, Shape};
+
+    #[test]
+    fn checkerboard_shares_the_alpha_tile_and_clamps_cells_to_one_pixel() {
+        let ctx = Context::default();
+        ctx.set_pixels_per_point(2.);
+        let bounds = Rect::from_min_size(pos2(3., 7.), vec2(30., 12.));
+        let out = ctx.run(Default::default(), |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                let before = ui.cursor();
+                crate::Checkerboard::default().paint(ui, bounds);
+                crate::Checkerboard {
+                    cell_size: 0.1,
+                    ..Default::default()
+                }
+                .paint(ui, bounds);
+                assert_eq!(ui.cursor(), before);
+                checkerboard(ui, bounds, 1.);
+            });
+        });
+        let meshes = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Mesh(m) if m.texture_id != egui::TextureId::default() => Some(m),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(meshes.len(), 3);
+        assert!(meshes.iter().all(|m| m.texture_id == meshes[0].texture_id));
+        assert_eq!(meshes[0].vertices[0].uv, Pos2::ZERO);
+        assert_eq!(meshes[0].vertices[3].uv, pos2(5., 2.));
+        assert_eq!(meshes[1].vertices[3].uv, pos2(30., 12.));
+        let (_, delta) = out
+            .textures_delta
+            .set
+            .iter()
+            .find(|(id, _)| *id == meshes[0].texture_id)
+            .unwrap();
+        assert_eq!(delta.options, TextureOptions::NEAREST_REPEAT);
+        let egui::ImageData::Color(image) = &delta.image;
+        let (a, b) = (Color32::from_gray(0xcc), Color32::from_gray(0xaa));
+        assert_eq!(image.pixels, [a, b, b, a]);
+    }
+
+    #[test]
+    fn checkerboard_colors_are_per_draw_and_unused_masks_are_freed() {
+        let ctx = Context::default();
+        let render = |light: Color32, dark: Color32| {
+            ctx.run(Default::default(), |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    for (i, (light_color, dark_color)) in
+                        [(light, dark), (dark, light)].into_iter().enumerate()
+                    {
+                        let rect =
+                            Rect::from_min_size(pos2(10. + 32. * i as f32, 10.), vec2(30., 12.));
+                        Checkerboard {
+                            cell_size: 2.5,
+                            light_color,
+                            dark_color,
+                        }
+                        .paint(ui, rect);
+                    }
+                });
+            })
+        };
+        let dark = Color32::from_black_alpha(128);
+        let first = render(Color32::RED, dark);
+        let mut tiles = vec![];
+        let mut fills = vec![];
+        for item in first.shapes {
+            match item.shape {
+                Shape::Rect(r) if r.rect.size() == vec2(30., 12.) => fills.push(r.fill),
+                Shape::Mesh(m) if m.texture_id != egui::TextureId::default() => {
+                    assert_eq!(m.vertices[3].uv.x, 6.);
+                    tiles.push((m.texture_id, m.vertices[0].color));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(fills, [Color32::RED, dark]);
+        let id = tiles[0].0;
+        assert_eq!(tiles, [(id, dark), (id, Color32::RED)]);
+        let (_, delta) = first
+            .textures_delta
+            .set
+            .iter()
+            .find(|(key, _)| *key == id)
+            .unwrap();
+        let egui::ImageData::Color(image) = &delta.image;
+        let (a, b) = (Color32::TRANSPARENT, Color32::WHITE);
+        assert_eq!(image.pixels, [a, b, b, a]);
+        for gray in 0..16 {
+            let out = render(Color32::from_gray(gray), Color32::BLUE);
+            assert!(
+                out.textures_delta
+                    .set
+                    .iter()
+                    .all(|(key, _)| *key == egui::TextureId::default())
+            );
+        }
+        assert!(ctx.tex_manager().read().meta(id).is_some());
+        let _ = ctx.run(Default::default(), |_| {});
+        assert!(ctx.tex_manager().read().meta(id).is_none());
+    }
 
     #[test]
     fn gradient_cache_respects_channel_dependencies_and_releases_unused_stops() {

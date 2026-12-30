@@ -60,6 +60,7 @@ pub struct Surface {
     padding: Margin,
     clickable: bool,
     indication: bool,
+    indication_style: Option<crate::MiuixIndication>,
     feedback: crate::PressFeedback,
     held: bool,
     enabled: bool,
@@ -83,6 +84,7 @@ impl Surface {
             padding: Margin::ZERO,
             clickable: false,
             indication: true,
+            indication_style: None,
             feedback: crate::PressFeedback::new(PressFeedbackType::None),
             held: false,
             enabled: true,
@@ -138,6 +140,19 @@ impl Surface {
     /// Control the hover, focus and press tint independently of click handling.
     pub fn show_indication(mut self, enabled: bool) -> Self {
         self.indication = enabled;
+        self
+    }
+
+    /// Alias for [Self::show_indication] matching the tab row and breadcrumb API.
+    pub fn indication(self, enabled: bool) -> Self {
+        self.show_indication(enabled)
+    }
+
+    /// Override the press, hover and focus tint. Pass `None` to follow the
+    /// local theme again. [Self::show_indication] controls visibility even
+    /// when a style is supplied.
+    pub fn indication_style(mut self, style: impl Into<Option<crate::MiuixIndication>>) -> Self {
+        self.indication_style = style.into();
         self
     }
 
@@ -235,7 +250,13 @@ impl Surface {
             Stroke::NONE,
         ));
         if self.clickable && self.indication {
-            let tint = crate::actions::Indication::overlay(ui, &out.response, self.held, p);
+            let tint = crate::actions::Indication::overlay_with_style(
+                ui,
+                &out.response,
+                self.held,
+                p,
+                self.indication_style,
+            );
             if tint != Color32::TRANSPARENT {
                 layers.push(Shape::convex_polygon(
                     corners.points(rect, self.radius),
@@ -462,7 +483,9 @@ impl TooltipAnchorPosition {
 }
 
 mod tooltip;
-pub use tooltip::{RichTooltipBox, RichTooltipColors, TooltipBox, TooltipState};
+pub use tooltip::{
+    RichTooltipBox, RichTooltipColors, TooltipBox, TooltipPosition, TooltipPriority, TooltipState,
+};
 
 #[cfg(test)]
 mod tests {

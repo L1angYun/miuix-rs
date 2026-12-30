@@ -144,8 +144,8 @@ enum RenderSource<'a> {
     Software(&'a LayerBackdrop, &'a mut Option<TextureHandle>),
 }
 
-// Both content paths share the silhouette. Only GlassPanel applies the
-// surface opacity to its children when the backdrop is unavailable.
+// A panel measures its content before resolving the material. An action
+// bar draws its buttons afterwards, once the fallback is known.
 #[derive(Clone, Copy)]
 pub(crate) enum GlassTarget {
     Body,
@@ -154,6 +154,7 @@ pub(crate) enum GlassTarget {
     // A bar draws its surface before its own clipped foreground. Its reading
     // direction can differ from the parent UI's packing direction.
     Bar(Option<GlassShadow>, bool),
+    ActionBar(Option<GlassShadow>, bool),
 }
 
 // Keep the two possible lighting passes separate. Bars reserve their
@@ -162,6 +163,7 @@ pub(crate) enum GlassTarget {
 pub(crate) struct GlassFront {
     stroke: Option<std::sync::Arc<egui::Mesh>>,
     rim: Option<std::sync::Arc<egui::Mesh>>,
+    pub(crate) action_fallback_alpha: Option<f32>,
 }
 
 impl GlassFront {
@@ -622,7 +624,7 @@ impl<'a> GlassEffect<'a> {
         let right_to_left = match target {
             // The bar already resolved its explicit corner preference and
             // reading direction for hit testing and foreground clipping.
-            GlassTarget::Bar(_, rtl) => rtl,
+            GlassTarget::Bar(_, rtl) | GlassTarget::ActionBar(_, rtl) => rtl,
             _ => {
                 if self.shape.extension != 1. && !crate::Squircle::of(ui).enabled() {
                     self.shape = self.shape.extension(1.);
@@ -642,9 +644,18 @@ impl<'a> GlassEffect<'a> {
             return front;
         }
         let panel_slot = matches!(target, GlassTarget::Panel(_)).then_some(slot);
+        let actions = matches!(target, GlassTarget::ActionBar(..));
         if !self.draws_body() {
             // At zero opacity a shaded panel's children remain visible only
             // over a working backdrop. A host can still decline this frame.
+            if actions
+                && self.texture().is_none()
+                && self
+                    .resolve_texture(ui, rect, None, right_to_left)
+                    .is_none()
+            {
+                front.action_fallback_alpha = Some(0.);
+            }
             if panel_slot.is_some()
                 && self.renderer.is_some()
                 && self.texture().is_none()
@@ -661,7 +672,9 @@ impl<'a> GlassEffect<'a> {
             return front;
         }
         let mut body = Vec::with_capacity(if self.alpha > 0.0 { 5 } else { 1 });
-        if let GlassTarget::Panel(Some(shadow)) | GlassTarget::Bar(Some(shadow), _) = target
+        if let GlassTarget::Panel(Some(shadow))
+        | GlassTarget::Bar(Some(shadow), _)
+        | GlassTarget::ActionBar(Some(shadow), _) = target
             && self.alpha > 0.0
             && let Some(mesh) = brushes.shadow(shadow, self.alpha)
         {
@@ -673,8 +686,11 @@ impl<'a> GlassEffect<'a> {
             (blend, end)
         });
         let surface = self.tint.unwrap_or(self.style.inner.tint);
-        let texture = self
-            .resolve_texture(ui, rect, panel_slot, right_to_left)
+        let texture = self.resolve_texture(ui, rect, panel_slot, right_to_left);
+        if actions && self.alpha < 1. && texture.is_none() {
+            front.action_fallback_alpha = Some(self.alpha);
+        }
+        let texture = texture
             .filter(|&(_, opacity)| opacity > 0.0)
             .and_then(|(id, opacity)| backdrop(ui.painter(), path, id, opacity));
         let flat = |color: Color32| {

@@ -4,7 +4,7 @@
 
 //! Retained painters for variable symbols.
 
-use super::{Symbol, SymbolWeights};
+use super::{Symbol, SymbolRef, SymbolWeights, VariableSymbol};
 use crate::Icon;
 use egui::{Color32, Painter, Rect, Vec2, vec2};
 
@@ -37,7 +37,7 @@ impl<T: Copy> Value<'_, T> {
 /// # }
 /// ```
 pub struct VariableSymbolPainter<'a> {
-    pub(crate) symbol: Symbol,
+    pub(crate) symbol: SymbolRef<'a>,
     height: f32,
     weight: Value<'a, f32>,
     tint: Value<'a, Option<Color32>>,
@@ -48,10 +48,19 @@ pub struct VariableSymbolPainter<'a> {
 impl<'a> VariableSymbolPainter<'a> {
     /// Start at regular weight with native color and a 24-point height.
     pub const fn new(symbol: Symbol) -> Self {
+        Self::from_source(SymbolRef::Catalog(symbol), SymbolWeights::REGULAR)
+    }
+
+    /// Borrow a decoded custom symbol and start at its default weight.
+    pub fn from_variable(symbol: &'a VariableSymbol) -> Self {
+        Self::from_source(SymbolRef::Custom(symbol), symbol.metrics().default_weight)
+    }
+
+    const fn from_source(symbol: SymbolRef<'a>, weight: f32) -> Self {
         Self {
             symbol,
             height: 24.0,
-            weight: Value::Fixed(SymbolWeights::REGULAR),
+            weight: Value::Fixed(weight),
             tint: Value::Fixed(None),
             alpha: 1.0,
             filter: None,
@@ -70,7 +79,7 @@ impl<'a> VariableSymbolPainter<'a> {
         }
     }
 
-    /// Replace any weight provider. The renderer clamps weights to 150–700.
+    /// Replace any weight provider. The renderer clamps to the symbol's axis.
     pub fn set_weight(&mut self, weight: f32) {
         self.weight = Value::Fixed(weight);
     }
@@ -125,7 +134,7 @@ impl<'a> VariableSymbolPainter<'a> {
         }
         if let Some(color) = self.color(None) {
             self.symbol
-                .paint_weighted(painter, rect, color, self.weight());
+                .paint_in_box(painter, rect, color, self.weight(), false);
         }
     }
 

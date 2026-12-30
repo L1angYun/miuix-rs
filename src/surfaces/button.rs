@@ -56,6 +56,7 @@ pub struct Button<'a> {
     colors: Option<ButtonColors>,
     enabled: bool,
     indication: bool,
+    indication_style: Option<crate::MiuixIndication>,
     single_line: bool,
     text_style: Option<TextStyle>,
 }
@@ -72,6 +73,7 @@ impl<'a> Button<'a> {
             colors: None,
             enabled: true,
             indication: true,
+            indication_style: None,
             single_line: false,
             text_style: None,
         }
@@ -134,6 +136,19 @@ impl<'a> Button<'a> {
     /// Toggle the hover, press and focus overlay. The focus ring remains.
     pub fn show_indication(mut self, show: bool) -> Self {
         self.indication = show;
+        self
+    }
+
+    /// Alias for [Self::show_indication] matching the tab row and breadcrumb API.
+    pub fn indication(self, enabled: bool) -> Self {
+        self.show_indication(enabled)
+    }
+
+    /// Override the press, hover and focus tint. Pass `None` to follow the
+    /// local theme again. [Self::show_indication] controls visibility even
+    /// when a style is supplied.
+    pub fn indication_style(mut self, style: impl Into<Option<crate::MiuixIndication>>) -> Self {
+        self.indication_style = style.into();
         self
     }
 
@@ -326,7 +341,13 @@ impl Button<'_> {
             corners.fill(ui.painter(), surface, self.radius, bg);
             if self.indication {
                 let held = response.enabled() && crate::list_popup::present(&response);
-                let overlay = Indication::overlay(ui, &response, held, palette);
+                let overlay = Indication::overlay_with_style(
+                    ui,
+                    &response,
+                    held,
+                    palette,
+                    self.indication_style,
+                );
                 if overlay.a() > 0 {
                     corners.fill(ui.painter(), surface, self.radius, overlay);
                 }
@@ -428,7 +449,7 @@ impl Widget for Button<'_> {
             crate::typography::paint_galley(&ui.painter_at(rect), pos, g, fg);
             false
         } else if measured {
-            measured_label(ui, label_rect, self.label, style, fg)
+            measured_label(ui, label_rect, self.label, style, fg, advance)
         } else if let Some(intrinsic) = intrinsic
             && !self.label.contains('\n')
             && intrinsic.size().x <= room

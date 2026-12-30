@@ -349,7 +349,235 @@ fn annotation_formats_and_inline_content_survive_layout() {
 }
 
 #[test]
+fn selectable_text_copies_a_styled_range_without_the_surrounding_text() {
+    check_selection_copy(
+        || {
+            Text::new("A ")
+                .span(
+                    "héllo",
+                    TextFormat::simple(FontId::monospace(16.), Color32::GREEN),
+                )
+                .append(" Z")
+        },
+        2..7,
+        "héllo",
+    );
+}
+
+#[test]
+fn horizontal_drag_from_inside_a_cjk_link_copies_across_styles_without_clicking() {
+    check_selection_copy(
+        || {
+            Text::new("前 ")
+                .link("去文", |_| panic!("dragging activated the link"))
+                .span(
+                    "档hé",
+                    TextFormat::simple(FontId::monospace(16.), Color32::GREEN),
+                )
+                .append(" 后")
+        },
+        3..7,
+        "文档hé",
+    );
+}
+
+fn check_selection_copy<'a>(
+    build: impl Fn() -> Text<'a>,
+    selected: std::ops::Range<usize>,
+    expected: &str,
+) {
+    let ctx = Context::default();
+    let host_copy = Cell::new(false);
+    let frame = |events: Vec<Event>| {
+        let copying = events.contains(&Event::Copy);
+        let mut points = [Pos2::ZERO; 2];
+        let out = ctx.run(
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    if host_copy.get() {
+                        ctx.copy_text("host".into());
+                    }
+                    let clip = ui.clip_rect();
+                    let output = build().selectable(true).show(ui);
+                    if copying {
+                        assert!(ui.input(|i| i.events.contains(&Event::Copy)));
+                    }
+                    assert_eq!(clip, ui.clip_rect());
+                    assert!(!output.response.sense.senses_drag());
+                    let origin = output.response.rect.min + output.layout.offset;
+                    let range = output.layout.run_rects(selected.clone(), origin)[0];
+                    points = [range.left_center(), range.right_center()];
+                });
+            },
+        );
+        (points, out.platform_output.commands)
+    };
+    let ([start, end], _) = frame(vec![]);
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    frame(vec![Event::PointerMoved(start), button(start, true)]);
+    frame(vec![Event::PointerMoved(end)]);
+    frame(vec![button(end, false)]);
+    let (_, commands) = frame(vec![Event::Copy]);
+    assert!(matches!(
+        commands.as_slice(),
+        [egui::OutputCommand::CopyText(s)] if s == expected
+    ));
+    host_copy.set(true);
+    let (_, commands) = frame(vec![Event::Copy]);
+    assert!(matches!(
+        commands.as_slice(),
+        [egui::OutputCommand::CopyText(s)] if s == "host"
+    ));
+    host_copy.set(false);
+    frame(vec![button(end, true)]);
+    frame(vec![button(end, false)]);
+    assert!(frame(vec![Event::Copy]).1.is_empty());
+}
+
+#[test]
+fn selectable_text_leaves_row_clicks_and_horizontal_wheel_to_the_parent() {
+    let ctx = Context::default();
+    let mut pager = crate::PagerState::new(1);
+    let viewport = Rect::from_min_size(Pos2::ZERO, vec2(400., 240.));
+    let mut frame = |events| {
+        let mut clicked = false;
+        let mut pos = Pos2::ZERO;
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(viewport),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                pager.update(
+                    ctx,
+                    1,
+                    3,
+                    viewport,
+                    Some(crate::PagerGesture::Horizontal),
+                    false,
+                );
+                CentralPanel::default().show(ctx, |ui| {
+                    clicked = ui
+                        .interact(ui.max_rect(), ui.id().with("row"), Sense::click())
+                        .clicked();
+                    pos = ui
+                        .add(Text::new("可选择 Text").selectable(true))
+                        .rect
+                        .center();
+                });
+            },
+        );
+        (pos, clicked, pager.position())
+    };
+    let (pos, _, _) = frame(vec![]);
+    for pressed in [true, false] {
+        let (_, clicked, _) = frame(vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        assert_eq!(clicked, !pressed);
+    }
+    let (_, _, position) = frame(vec![Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(-40., 0.),
+        modifiers: Modifiers::NONE,
+    }]);
+    assert!(position > 1.);
+}
+
+#[test]
+fn selectable_text_in_an_inline_slot_copies_only_the_displayed_range() {
+    let ctx = Context::default();
+    let frame = |width, events| {
+        let mut bounds = Rect::NOTHING;
+        let mut displayed = String::new();
+        let out = ctx.run(
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    ui.add(
+                        Text::new("前 ")
+                            .selectable(true)
+                            .inline_content("编号", vec2(width, 36.), |child| {
+                                let output = Text::new("版本 ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+                                    .max_lines(1)
+                                    .overflow(TextOverflow::Ellipsis)
+                                    .selectable(true)
+                                    .show(child);
+                                let row = &output.layout.galley.rows[0];
+                                let origin = output.response.rect.min + output.layout.offset;
+                                bounds = row.rect().translate(origin.to_vec2());
+                                displayed = row.text();
+                            })
+                            .append(" 后"),
+                    );
+                });
+            },
+        );
+        (bounds, displayed, out.platform_output.commands)
+    };
+    let (bounds, displayed, _) = frame(100., vec![]);
+    assert!(displayed.ends_with('…'));
+    let start = bounds.left_center() + vec2(1., 0.);
+    let end = bounds.right_center() + vec2(1., 0.);
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    frame(100., vec![Event::PointerMoved(start), button(start, true)]);
+    frame(100., vec![Event::PointerMoved(end)]);
+    frame(100., vec![button(end, false)]);
+    let (_, _, commands) = frame(100., vec![Event::Copy]);
+    assert!(matches!(commands.as_slice(), [egui::OutputCommand::CopyText(s)] if s == &displayed));
+    let (_, narrower, commands) = frame(52., vec![Event::Copy]);
+    assert_ne!(narrower, displayed);
+    assert!(commands.is_empty());
+}
+
+#[test]
+fn selection_is_opt_in_and_never_copies_inline_placeholders() {
+    with_ui(|ui| {
+        let id = ui.next_auto_id();
+        let plain = ui.add(Text::new("plain"));
+        assert_eq!(plain.id, id);
+        assert_eq!(plain.sense, Sense::hover());
+        let inline =
+            Text::new("A")
+                .selectable(true)
+                .inline_content("icon", Vec2::splat(12.), |_| {});
+        assert!(!ui.add(inline).sense.senses_drag());
+        let disabled = ui.add_enabled(false, Text::new("B").selectable(true));
+        assert!(!disabled.sense.senses_drag());
+    });
+}
+
+#[test]
 fn link_only_activates_on_its_own_range_and_respects_disabled_state() {
+    check_link_activation(false);
+    check_link_activation(true);
+}
+
+fn check_link_activation(selectable: bool) {
     let ctx = Context::default();
     let count = Cell::new(0);
     let frame = |events, enabled| {
@@ -363,6 +591,7 @@ fn link_only_activates_on_its_own_range_and_respects_disabled_state() {
                 CentralPanel::default().show(ctx, |ui| {
                     ui.add_enabled_ui(enabled, |ui| {
                         let output = Text::new("See ")
+                            .selectable(selectable)
                             .link("docs", |_| count.set(count.get() + 1))
                             .show(ui);
                         let origin = output.response.rect.min + output.layout.offset;

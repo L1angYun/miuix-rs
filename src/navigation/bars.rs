@@ -263,7 +263,12 @@ impl NavigationBarInsets {
         id: Id,
         content: impl FnOnce(&mut Ui) -> R,
     ) -> egui::InnerResponse<R> {
-        let gap = self.floating_bottom_padding(ui, id);
+        // An unpadded sibling must leave the shared caption tween alone.
+        let gap = if self.disabled {
+            0.
+        } else {
+            self.floating_bottom_padding(ui, id)
+        };
         let available = ui.available_rect_before_wrap();
         let mut bounds = available;
         bounds.max.y = (bounds.max.y - gap).max(bounds.min.y);
@@ -443,12 +448,14 @@ struct FloatingLayout {
 impl FloatingLayout {
     // Non-weighted Row children are measured in order. Earlier destinations
     // keep their preferred sizes, and the last child gets the remaining width.
-    fn slot(&self, index: usize) -> (f32, f32) {
+    fn slot(&self, index: usize, ppp: f32) -> (f32, f32) {
         let inner = (self.width - 2. * self.inset).max(0.);
         let offset = ((self.item + self.gap) * index as f32).min(inner);
         (
             self.start + self.inset + offset,
-            self.item.min(inner - offset),
+            // Compose measures the remaining width in whole pixels. A tiny
+            // positive subtraction residue would otherwise create a tab stop.
+            self.item.min((inner - offset).round_to_pixels(ppp)),
         )
     }
 }
@@ -834,7 +841,7 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
         cells.reserve(len - cells.len());
         for i in 0..len {
             let slot = if F {
-                floating.slot(i)
+                floating.slot(i, ppp)
             } else {
                 docked_slot(usable, count, i, ppp)
             };
@@ -953,7 +960,7 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
             let (slot, height) = if let Some(item) = cells.get(i) {
                 (item.slot, item.height)
             } else if F {
-                (floating.slot(i), floating.item)
+                (floating.slot(i, ppp), floating.item)
             } else {
                 (docked_slot(usable, count as f32, i, ppp), row)
             };
@@ -1313,6 +1320,29 @@ mod tests {
     }
 
     #[test]
+    fn exhausted_floating_slots_do_not_leave_fractional_hit_targets() {
+        // Both rows fit all preceding items and gaps exactly in physical pixels.
+        for (ppp, width_px, count) in [(1.25, 334., 5usize), (1.75, 572., 6)] {
+            let ctx = Context::default();
+            ctx.set_pixels_per_point(ppp);
+            frame(&ctx, 0., |ui| {
+                let labels = [""; 6];
+                for extra in [0., 1.] {
+                    let mut selected = 0;
+                    let bar = FloatingNavigationBar::new(&mut selected, &labels[..count])
+                        .width((width_px + extra) / ppp)
+                        .icon_painter(|_, _, _, _, _| {});
+                    let response = ui.add(bar);
+                    let last = ui.ctx().read_response(response.id.with(count - 1)).unwrap();
+                    assert_eq!((last.rect.width() * ppp).round(), extra);
+                    assert_eq!(last.interact_rect.is_positive(), extra > 0.);
+                    assert_eq!(last.sense.is_focusable(), extra > 0.);
+                }
+            });
+        }
+    }
+
+    #[test]
     fn equal_weights_absorb_rounding_errors_in_the_first_slots() {
         for (width, widths) in [
             (721., [181., 180., 180., 180.]),
@@ -1536,6 +1566,15 @@ mod tests {
                 let footer = insets.with_bottom_padding(ui, id, |ui| ui.label("Pager"));
                 let gap = footer.response.rect.bottom() - footer.inner.rect.bottom();
                 assert_eq!((gap * ppp).round(), floating);
+                // Opting out midway must leave the shared caption at 54 px.
+                if time == 0.25 {
+                    let sibling = NavigationBarInsets {
+                        disabled: true,
+                        ..insets
+                    };
+                    let bare = sibling.with_bottom_padding(ui, id, |_| ());
+                    assert_eq!(bare.response.rect.height(), 0.);
+                }
                 ui.push_id("different scope", |ui| {
                     let mut selected = 0;
                     let bar = FloatingNavigationBar::new(&mut selected, &["Home"])

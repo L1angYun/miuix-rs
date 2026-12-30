@@ -4,6 +4,148 @@ use super::*;
 use std::{cell::Cell, sync::Arc};
 
 #[test]
+fn desktop_ime_and_selection_share_the_shaped_final_stop() {
+    // Ubuntu Light's m advances 863/1000 em. At 17 sp and 1.75x the
+    // integer atlas gives 25.405 px while the shaped pen is at 25.674 px.
+    let ctx = crate::typography::test_metrics_context(true);
+    ctx.set_pixels_per_point(1.75);
+    let mut value = String::new();
+    let mut draw = |events| {
+        let mut layout = None;
+        let (response, output) = frame(&ctx, events, |ui| {
+            ui.add(TextField::new(&mut value).on_text_layout(|l| layout = Some(l)))
+        });
+        (response, layout.unwrap(), output.platform_output.ime)
+    };
+    draw(vec![]).0.request_focus();
+    let (_, empty, _) = draw(vec![]);
+    let (_, mark, _) = draw(vec![Event::Ime(ImeEvent::Preedit("m".into()))]);
+    assert_eq!(mark.cursor_range.unwrap().as_sorted_char_range(), 0..1);
+    let (_, done, ime) = draw(vec![Event::Ime(ImeEvent::Commit("m".into()))]);
+    assert_eq!(done.cursor_range.unwrap().as_sorted_char_range(), 1..1);
+    let caret = ime.unwrap().cursor_rect;
+    assert_eq!(done.cursor_rect, Some(caret));
+    assert_eq!(
+        ((caret.center().x - empty.galley_pos.x) * 1.75).round(),
+        26.
+    );
+    let row = &done.galley.rows[0];
+    assert_eq!(mark.galley.rows[0].size.x, row.size.x);
+    assert_eq!(row.glyphs[0].max_x(), row.size.x);
+    assert_eq!(row.char_at(12.75 / 1.75), 0);
+    assert_eq!(row.char_at(13. / 1.75), 1);
+    let (_, deleted, _) = draw(key(Key::Backspace, Modifiers::NONE));
+    assert_eq!(deleted.cursor_rect, empty.cursor_rect);
+
+    // The trailing space adds 228/1000 em. Its shaped end rounds DOWN to
+    // 32 px, while a rounded start at 26 plus the atlas advance reaches 33.
+    let (_, spaced, ime) = draw(vec![Event::Text("m ".into())]);
+    assert_eq!(spaced.cursor_range.unwrap().primary.index, 2);
+    assert_eq!(spaced.cursor_rect, Some(ime.unwrap().cursor_rect));
+    assert_eq!((spaced.galley.rows[0].x_offset(2) * 1.75).round(), 32.);
+    let (_, space, _) = draw(key(Key::ArrowLeft, Modifiers::SHIFT));
+    assert_eq!(space.cursor_range.unwrap().as_sorted_char_range(), 1..2);
+    let (_, accent, _) = draw(vec![Event::Text("e\u{301}".into())]);
+    assert_eq!(accent.galley.text(), "me\u{301}");
+    assert_eq!(accent.cursor_range.unwrap().primary.index, 3);
+    let (_, restored, _) = draw(key(Key::Backspace, Modifiers::NONE));
+    assert_eq!(restored.galley.text(), "m");
+    assert_eq!(restored.cursor_rect, done.cursor_rect);
+}
+
+#[test]
+fn desktop_midline_commit_keeps_the_ime_anchor_before_the_suffix() {
+    let ctx = crate::typography::test_metrics_context(true);
+    ctx.set_pixels_per_point(1.75);
+    let mut text = "AxyM ".to_owned();
+    let mut state = TextEditState::default();
+    let reverse = CCursorRange::two(CCursor::new(3), CCursor::new(1));
+    state.cursor.set_char_range(Some(reverse));
+    let mut draw = |events| {
+        let mut layout = None;
+        let (response, output) = frame(&ctx, events, |ui| {
+            ui.add(
+                GlassTextField::new(&mut text)
+                    .state(&mut state)
+                    .on_text_layout(|l| layout = Some(l)),
+            )
+        });
+        let layout = layout.unwrap();
+        assert_eq!(
+            layout.cursor_rect,
+            output.platform_output.ime.map(|i| i.cursor_rect)
+        );
+        (response, layout, state.cursor.char_range())
+    };
+    draw(vec![]).0.request_focus();
+    let (response, mark, model) = draw(vec![Event::Ime(ImeEvent::Preedit("mi\u{301}".into()))]);
+    assert!(!response.changed() && mark.composing);
+    assert_eq!(model, Some(reverse));
+    assert_eq!(mark.cursor_range.unwrap().as_sorted_char_range(), 1..4);
+    let (response, done, model) = draw(vec![Event::Ime(ImeEvent::Commit("米".into()))]);
+    assert!(response.changed() && !done.composing);
+    assert_eq!(text, "A米M ");
+    assert_eq!(model, done.cursor_range);
+    assert_eq!(model.unwrap().as_sorted_char_range(), 2..2);
+    let x = done.galley_pos.x + done.galley.rows[0].glyphs[2].pos.x;
+    assert!((done.cursor_rect.unwrap().center().x - x).abs() < 0.001);
+}
+
+#[cfg(windows)]
+#[test]
+fn desktop_misans_commit_advances_one_full_em_and_backspace_returns_to_origin() {
+    use crate::typography::FontWeight;
+    let Ok(bytes) = std::fs::read("C:/Windows/Fonts/MiSans-Medium.ttf") else {
+        return;
+    };
+    let mut fonts = egui::FontDefinitions::default();
+    fonts
+        .font_data
+        .insert("MiSans".into(), egui::FontData::from_owned(bytes).into());
+    fonts
+        .families
+        .insert(FontWeight::Normal.family(), vec!["MiSans".into()]);
+    let ctx = crate::typography::test_metrics_context(true);
+    ctx.set_fonts(fonts);
+    ctx.set_pixels_per_point(1.75);
+    let mut text = String::new();
+    let mut draw = |events| frame(&ctx, events, |ui| ui.add(GlassTextField::new(&mut text)));
+    draw(vec![]).0.request_focus();
+    let x = |out: FullOutput| out.platform_output.ime.unwrap().cursor_rect.center().x;
+    let origin = x(draw(vec![]).1);
+    let committed = x(draw(vec![Event::Ime(ImeEvent::Commit("米".into()))]).1);
+    assert_eq!(((committed - origin) * 1.75).round(), 30.);
+    assert_eq!(x(draw(key(Key::Backspace, Modifiers::NONE)).1), origin);
+}
+
+#[test]
+fn desktop_wrapped_fields_retain_each_native_row_end() {
+    let ctx = crate::typography::test_metrics_context(true);
+    ctx.set_pixels_per_point(1.75);
+    for count in [80, 4097] {
+        let mut value = "m".repeat(count);
+        frame(&ctx, vec![], |ui| {
+            let mut layout = None;
+            let response = ui.add(
+                TextField::new(&mut value)
+                    .width(144.)
+                    .max_lines(2)
+                    .on_text_layout(|l| layout = Some(l)),
+            );
+            let actual = layout.unwrap().galley;
+            let original = ui.painter().layout_job((*actual.job).clone());
+            assert!(actual.rows.len() > 1, "expected {count} glyphs to wrap");
+            assert_eq!(actual.rows.len(), original.rows.len());
+            for (line, expected) in actual.rows.iter().zip(&original.rows) {
+                assert_eq!(line.glyphs.len(), expected.glyphs.len());
+                assert_eq!(line.size.x, expected.size.x);
+            }
+            response
+        });
+    }
+}
+
+#[test]
 fn the_change_frame_exposes_the_painted_galley_and_the_translated_ime_anchor() {
     for glass in [false, true] {
         let ctx = Context::default();
@@ -230,6 +372,83 @@ fn a_parent_clip_stays_fixed_when_the_label_rises() {
         let (_, settled, _) = draw(vec![]);
         assert_eq!(clip, settled);
         assert!(clip.unwrap().contains_rect(viewport));
+    }
+}
+
+#[test]
+fn single_line_preedit_keeps_a_scrolled_midline_caret_in_place() {
+    for (glass, rtl, scale) in [(false, false, 1.), (true, true, 1.75), (false, true, 2.5)] {
+        let ctx = crate::typography::test_metrics_context(true);
+        ctx.set_pixels_per_point(scale);
+        let mut text = "m".repeat(40);
+        let mut state = TextEditState::default();
+        let mut draw = |events, caret: Option<usize>| {
+            if let Some(i) = caret {
+                state
+                    .cursor
+                    .set_char_range(Some(CCursorRange::one(CCursor::new(i))));
+            }
+            let mut layout = None;
+            let (response, out) = frame(&ctx, events, |ui| {
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new().ui_stack_info(crate::menus::direction_info(rtl)),
+                );
+                let report = |l| layout = Some(l);
+                if glass {
+                    child.add(
+                        GlassTextField::new(&mut text)
+                            .width(180.)
+                            .single_line(true)
+                            .state(&mut state)
+                            .on_text_layout(report),
+                    )
+                } else {
+                    child.add(
+                        TextField::new(&mut text)
+                            .width(180.)
+                            .single_line(true)
+                            .state(&mut state)
+                            .on_text_layout(report),
+                    )
+                }
+            });
+            let layout = layout.unwrap();
+            if response.has_focus() {
+                let ime = out.platform_output.ime.unwrap();
+                assert!(
+                    ime.cursor_rect
+                        .center()
+                        .distance(layout.cursor_rect.unwrap().center())
+                        < 0.001
+                );
+                assert_eq!(ime.rect.x_range(), layout.text_clip_rect.x_range());
+                assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
+                    if t.pos == layout.galley_pos && t.galley.text() == layout.galley.text())));
+            }
+            (response, layout)
+        };
+        draw(vec![], Some(40)).0.request_focus();
+        let (_, tail) = draw(vec![], Some(40));
+        let (_, before) = draw(vec![], Some(35));
+        assert!(before.galley_pos.x < before.text_clip_rect.left());
+        assert_eq!(tail.galley_pos, before.galley_pos);
+        let mark = |s: &str| vec![Event::Ime(ImeEvent::Preedit(s.into()))];
+        let (_, short) = draw(mark("mi"), None);
+        assert_eq!(short.cursor_range.unwrap().as_sorted_char_range(), 35..37);
+        assert!((short.galley_pos.x - before.galley_pos.x).abs() < 0.001);
+        let (_, long) = draw(mark(&"m".repeat(32)), None);
+        assert!(long.galley_pos.x < before.galley_pos.x);
+        assert!(
+            (long.cursor_rect.unwrap().center().x - before.text_clip_rect.right()).abs() < 0.001
+        );
+        let (_, cancelled) = draw(vec![Event::Ime(ImeEvent::Disabled)], None);
+        assert_eq!(cancelled.galley_pos, before.galley_pos);
+        draw(mark("mi"), None);
+        let (_, done) = draw(vec![Event::Ime(ImeEvent::Commit("米".into()))], None);
+        assert_eq!(done.cursor_range.unwrap().as_sorted_char_range(), 36..36);
+        assert_eq!(done.galley_pos, before.galley_pos);
+        draw(key(Key::Z, Modifiers::COMMAND), None);
+        assert_eq!(text, "m".repeat(40));
     }
 }
 

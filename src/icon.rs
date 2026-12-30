@@ -8,7 +8,7 @@
 use crate::Palette;
 use crate::{
     Symbol,
-    symbols::{SymbolWeights, painter::VariableSymbolPainter},
+    symbols::{SymbolRef, VariableSymbol, painter::VariableSymbolPainter},
 };
 use egui::{
     Color32, ColorImage, Context, Painter, Rect, Response, Sense, Shape, TextureHandle, TextureId,
@@ -21,8 +21,8 @@ const DEFAULT_SIZE: f32 = 24.0;
 type Draw<'a> = Box<dyn FnOnce(&Painter, Rect, Option<Color32>) + 'a>;
 
 enum Source<'a> {
-    Symbol(Symbol),
-    SymbolBox(Symbol),
+    Symbol(SymbolRef<'a>),
+    SymbolBox(SymbolRef<'a>),
     Retained(&'a VariableSymbolPainter<'a>),
     Bitmap(&'a ColorImage),
     Texture(SizedTexture),
@@ -76,7 +76,14 @@ impl Symbol {
     /// # }
     /// ```
     pub fn widget<'a>(self) -> Icon<'a> {
-        Icon::with_source(Source::SymbolBox(self)).tint(None)
+        Icon::with_source(Source::SymbolBox(SymbolRef::Catalog(self))).tint(None)
+    }
+}
+
+impl VariableSymbol {
+    /// A square, native-color icon with the same sizing as [Symbol::widget].
+    pub fn widget(&self) -> Icon<'_> {
+        Icon::with_source(Source::SymbolBox(SymbolRef::Custom(self))).tint(None)
     }
 }
 
@@ -93,7 +100,12 @@ impl<'a> Icon<'a> {
 
     /// A variable symbol with an intrinsic height of 24 points.
     pub fn new(symbol: Symbol) -> Self {
-        Self::with_source(Source::Symbol(symbol))
+        Self::with_source(Source::Symbol(SymbolRef::Catalog(symbol)))
+    }
+
+    /// Borrow a decoded symbol with a fixed intrinsic aspect ratio across weights.
+    pub fn from_variable(symbol: &'a VariableSymbol) -> Self {
+        Self::with_source(Source::Symbol(SymbolRef::Custom(symbol)))
     }
 
     pub(crate) fn from_retained(painter: &'a VariableSymbolPainter<'a>) -> Self {
@@ -143,7 +155,7 @@ impl<'a> Icon<'a> {
         self
     }
 
-    /// Set the variable symbol weight (150–700). Other sources ignore it.
+    /// Set a weight on the symbol's axis (150–700 by default). Other sources ignore it.
     pub fn weight(mut self, weight: f32) -> Self {
         self.weight = DrawValue::Fixed(weight);
         self
@@ -241,7 +253,7 @@ impl Widget for Icon<'_> {
                     rect,
                     tint.or_else(|| symbol.default_color())
                         .unwrap_or(Color32::BLACK),
-                    self.weight.resolve(|| SymbolWeights::REGULAR),
+                    self.weight.resolve(|| symbol.metrics().default_weight),
                     intrinsic.is_some(),
                 );
             }

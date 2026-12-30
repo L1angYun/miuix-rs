@@ -7,15 +7,17 @@ use crate::{
     Colors, SafeInsets, Text, TextOverflow, geometry::squircle_shape, typography::TextStyles,
 };
 use egui::{
-    Align, Area, Button, Color32, InnerResponse, LayerId, Layout, Order, Rect, Response,
+    Align, Area, Button, Color32, InnerResponse, LayerId, Layout, Order, Pos2, Rect, Response,
     ScrollArea, Sense, Shape, Stroke, Ui, UiBuilder, Vec2, WidgetInfo, WidgetType,
     emath::TSTransform, pos2, vec2,
 };
 
 mod state;
 use state::Runtime;
-pub use state::TooltipState;
+pub use state::{TooltipPriority, TooltipState};
 
+#[cfg(test)]
+mod position_tests;
 #[cfg(test)]
 mod tests;
 
@@ -25,6 +27,59 @@ pub type TooltipBox<'a> = AnchoredTooltip<'a, false>;
 /// A persistent, focusable tooltip. Its action dismisses the popup after the
 /// callback runs. Custom bodies can request dismissal with `ui.close()`.
 pub type RichTooltipBox<'a> = AnchoredTooltip<'a, true>;
+
+/// Inputs to a tooltip position provider, in logical screen coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TooltipPosition {
+    /// Anchor after the owner's layer transform.
+    pub anchor: Rect,
+    /// Full viewport, including its origin.
+    pub window: Rect,
+    /// Available rectangle after window frame and explicit safe insets.
+    pub bounds: Rect,
+    /// Measured size including padding and caret, before animation.
+    pub size: Vec2,
+    /// Reading direction of the anchor's UI.
+    pub rtl: bool,
+    /// Anchor spacing rounded to a physical pixel.
+    pub gap: f32,
+    /// Preferred side used by [Self::default_position].
+    pub positioning: TooltipAnchorPosition,
+}
+
+impl TooltipPosition {
+    /// Prefer the requested side, flipping if only the opposite side fits.
+    pub fn default_position(self) -> Pos2 {
+        self.positioning
+            .place(self.anchor, self.bounds, self.size, self.gap, self.rtl)
+            .0
+            .min
+    }
+
+    fn resolve(self, provider: Option<Provider<'_>>) -> Rect {
+        let mut pos = provider
+            .map(|f| (f.0)(self))
+            .filter(|p| p.is_finite())
+            .unwrap_or_else(|| self.default_position());
+        // constrainTooltipPosition delegates unchanged in an ordinary window.
+        if provider.is_some() && self.bounds != self.window {
+            pos = pos.clamp(
+                self.bounds.min,
+                (self.bounds.max - self.size).max(self.bounds.min),
+            );
+        }
+        Rect::from_min_size(pos, self.size)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Provider<'a>(&'a dyn Fn(TooltipPosition) -> Pos2);
+
+impl std::fmt::Debug for Provider<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TooltipPositionProvider")
+    }
+}
 
 /// The four content roles of a rich tooltip.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +110,7 @@ pub struct AnchoredTooltip<'a, const RICH: bool> {
     title: Option<&'a str>,
     action: Option<&'a str>,
     position: TooltipAnchorPosition,
+    provider: Option<Provider<'a>>,
     state: Option<TooltipState>,
     enabled: bool,
     persistent: bool,
@@ -106,6 +162,7 @@ impl<'a, const RICH: bool> AnchoredTooltip<'a, RICH> {
             title: None,
             action: None,
             position: TooltipAnchorPosition::Below,
+            provider: None,
             state: None,
             enabled: true,
             persistent: RICH,
@@ -129,6 +186,23 @@ impl<'a, const RICH: bool> AnchoredTooltip<'a, RICH> {
 
     pub fn positioning(mut self, position: TooltipAnchorPosition) -> Self {
         self.position = position;
+        self
+    }
+
+    /// Provide the top-left corner once per layout pass after measurement.
+    /// The callback receives the full window and the safe bounds. When
+    /// insets are present, the result is clamped to those bounds. Non-finite
+    /// results fall back to [Self::positioning].
+    ///
+    /// ```
+    /// fn hint(ui: &egui::Ui, anchor: &egui::Response) {
+    ///     miuix::TooltipBox::new("Saved")
+    ///         .position_provider(&|p| p.anchor.right_bottom() + egui::vec2(p.gap, p.gap))
+    ///         .attach(ui, anchor);
+    /// }
+    /// ```
+    pub fn position_provider(mut self, provider: &'a dyn Fn(TooltipPosition) -> Pos2) -> Self {
+        self.provider = Some(Provider(provider));
         self
     }
 
@@ -249,7 +323,11 @@ impl<'a, const RICH: bool> AnchoredTooltip<'a, RICH> {
             .state
             .unwrap_or_else(|| TooltipState::for_anchor(anchor))
             .key(ctx);
-        let safe = self.safe_insets.apply(ctx.screen_rect());
+        let window = ctx.screen_rect();
+        let mut safe = self.safe_insets.apply(window);
+        if let Some(frame) = crate::WindowComponentFrame::of(ui) {
+            safe = safe.intersect(frame.bounds(window));
+        }
         let available =
             (custom || !self.text.is_empty() || self.title.is_some() || self.action.is_some())
                 && ui.is_rect_visible(anchor.rect)
@@ -273,25 +351,34 @@ impl<'a, const RICH: bool> AnchoredTooltip<'a, RICH> {
         colors.container_color = self.container.unwrap_or(colors.container_color);
         colors.content_color = self.content.unwrap_or(colors.content_color);
 
-        let rtl = ui.layout().prefer_right_to_left();
         let limit = safe.size().min(vec2(self.max_width, f32::INFINITY));
         let gap = (self.gap * ui.pixels_per_point()).round() / ui.pixels_per_point();
-        let place = |size: Vec2| {
-            self.position
-                .place(anchor.rect, safe, size.min(limit), gap, rtl)
-                .0
-        };
         let estimate = if state.size == Vec2::ZERO {
             vec2(limit.x, 40.).min(limit)
         } else {
             state.size.min(limit)
         };
-        let initial = place(estimate);
+        let placement = TooltipPosition {
+            anchor: anchor.rect,
+            window,
+            bounds: safe,
+            size: estimate,
+            rtl: crate::controls::reading_rtl(ui),
+            gap,
+            positioning: self.position,
+        };
+        // Give a custom body the entire safe area for measurement. Never
+        // expose the estimated size to a provider or clip a newly wrapped row.
+        let initial = if self.provider.is_some() {
+            safe.min
+        } else {
+            placement.default_position()
+        };
         let layer = LayerId::new(Order::Tooltip, id);
         let active = state.open() && self.focusable;
         let measured = Area::new(id)
             .order(layer.order)
-            .fixed_pos(initial.min)
+            .fixed_pos(initial)
             .default_size(estimate)
             .constrain_to(safe)
             .interactable(active)
@@ -311,11 +398,11 @@ impl<'a, const RICH: bool> AnchoredTooltip<'a, RICH> {
                 // across that boundary for both built-in and custom content.
                 TextStyles::of(ui)
                     .scope(popup, |popup| {
-                        self.surface(popup, limit, anchor.rect, colors, content, on_action)
+                        self.surface(popup, limit, colors, content, on_action)
                     })
                     .inner
             });
-        let (inner, scroll) = measured.inner;
+        let (inner, scroll, background) = measured.inner;
         state.scroll = Some(scroll);
         let mut out = InnerResponse {
             inner,
@@ -327,7 +414,18 @@ impl<'a, const RICH: bool> AnchoredTooltip<'a, RICH> {
         if (estimate - state.size).length_sq() > 0.01 {
             ctx.request_repaint();
         }
-        let target = place(state.size);
+        let target = TooltipPosition {
+            size: state.size,
+            ..placement
+        }
+        .resolve(self.provider);
+        let shift = target.min - out.response.rect.min;
+        background.paint(
+            anchor.rect.center().x - shift.x,
+            safe.translate(-shift),
+            self.radius,
+            colors.container_color,
+        );
         let scale = state.scale();
         // Use an input-aware layer transform so the action and its visible
         // hit target track the same center throughout the scale transition.
@@ -354,11 +452,10 @@ impl<'a, const RICH: bool> AnchoredTooltip<'a, RICH> {
         self,
         ui: &mut Ui,
         limit: Vec2,
-        anchor: Rect,
         colors: RichTooltipColors,
         content: impl FnOnce(&mut Ui, Color32) -> R,
         on_action: impl FnOnce(),
-    ) -> (R, egui::Id) {
+    ) -> (R, egui::Id, Background) {
         use TooltipAnchorPosition::{Above, Below};
         let caret = self.caret && matches!(self.position, Above | Below);
         let caret_height = if caret { 8_f32.min(limit.y) } else { 0. };
@@ -428,29 +525,48 @@ impl<'a, const RICH: bool> AnchoredTooltip<'a, RICH> {
         );
         let size = body.size() + vec2(0., caret_height);
         ui.set_min_size(size);
-        let mut shapes = vec![
-            shadow(body, self.radius, 10., 26),
-            squircle_shape(body, self.radius, colors.container_color),
-        ];
-        let center_limit = self.radius + 8.;
-        if caret && size.x >= center_limit * 2. {
-            let x = anchor
-                .center()
-                .x
-                .clamp(body.left() + center_limit, body.right() - center_limit);
-            let (tip, base) = if self.position == Below {
+        let background = Background {
+            painter: ui.painter().clone(),
+            index: bg,
+            body,
+            caret: caret.then_some(if self.position == Below {
                 (origin.y, body.top())
             } else {
                 (origin.y + size.y, body.bottom())
-            };
+            }),
+        };
+        (result.inner, result.id, background)
+    }
+}
+
+// The tip points at the actual anchor even when the provider moves a
+// newly measured tooltip away from its provisional area.
+struct Background {
+    painter: egui::Painter,
+    index: egui::layers::ShapeIdx,
+    body: Rect,
+    caret: Option<(f32, f32)>,
+}
+
+impl Background {
+    fn paint(mut self, anchor_x: f32, clip: Rect, radius: f32, color: Color32) {
+        let mut shapes = vec![
+            shadow(self.body, radius, 10., 26),
+            squircle_shape(self.body, radius, color),
+        ];
+        let limit = radius + 8.;
+        if let Some((tip, base)) = self.caret
+            && self.body.width() >= limit * 2.
+        {
+            let x = anchor_x.clamp(self.body.left() + limit, self.body.right() - limit);
             shapes.push(Shape::convex_polygon(
                 vec![pos2(x, tip), pos2(x - 8., base), pos2(x + 8., base)],
-                colors.container_color,
+                color,
                 Stroke::NONE,
             ));
         }
-        ui.painter().set(bg, Shape::Vec(shapes));
-        (result.inner, result.id)
+        self.painter.set_clip_rect(clip);
+        self.painter.set(self.index, Shape::Vec(shapes));
     }
 }
 

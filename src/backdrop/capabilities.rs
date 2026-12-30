@@ -85,6 +85,14 @@ impl RenderDevice {
         });
     }
 
+    /// True only while this exact live device owns the context's current report.
+    /// Separate devices may advertise identical capabilities.
+    pub fn is_installed(self: &Arc<Self>, ctx: &Context) -> bool {
+        ctx.data(|data| data.get_temp::<Weak<Self>>(RenderCapabilities::key()))
+            .is_some_and(|current| current.ptr_eq(&Arc::downgrade(self)))
+            && self.capabilities().is_some()
+    }
+
     pub fn capabilities(&self) -> Option<RenderCapabilities> {
         self.live
             .load(Ordering::Acquire)

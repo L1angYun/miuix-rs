@@ -188,6 +188,7 @@ struct Transition {
     start: Option<f64>,
     awaiting_frame: bool,
     focus_pending: bool,
+    cleared_at: Option<f64>,
     ime_hidden: bool,
     ime: Option<egui::output::IMEOutput>,
     escape: SearchEscape,
@@ -271,6 +272,7 @@ impl Transition {
         self.expanded = expanded;
         self.start = (animate && self.from != Sample::endpoint(expanded)).then_some(now);
         self.focus_pending = expanded;
+        self.cleared_at = None;
         self.ime_hidden = !expanded;
         self.ime = None;
         self.escape = SearchEscape::default();
@@ -694,6 +696,25 @@ impl<'a> GlassSearchOverlay<'a> {
         (icon(lens, self.rtl), edit, icon(button, !self.rtl))
     }
 
+    // Clearing drops TextEditState (including its private blink epoch).
+    // request_focus alone would restart it at app time zero. Until the
+    // next interaction use the click time and the host's cursor durations.
+    fn blink_after_clear(edit: &mut Ui, cleared_at: f64) -> Option<usize> {
+        let elapsed = edit.input(|i| (i.time - cleared_at).max(0.));
+        let cursor = &mut edit.visuals_mut().text_cursor;
+        let period = cursor.on_duration + cursor.off_duration;
+        if !cursor.blink || !period.is_finite() || period <= 0. {
+            return None;
+        }
+        cursor.blink = false;
+        let phase = (elapsed % f64::from(period)) as f32;
+        let hidden = phase >= cursor.on_duration;
+        let next = if hidden { period } else { cursor.on_duration };
+        edit.ctx().request_repaint_after_secs(next - phase);
+        // Wait for TextEdit to process this batch before hiding anything.
+        hidden.then(|| hint::next(edit))
+    }
+
     fn editor(
         &self,
         ui: &mut Ui,
@@ -768,6 +789,10 @@ impl<'a> GlassSearchOverlay<'a> {
         let decoration = (!reserve_clear).then(|| draw_hint(&edit, text));
         let editor_start = reserve_clear.then(|| hint::next(&edit));
         let label = hint::semantics(&edit, self.label);
+        let hidden_caret = state
+            .cleared_at
+            .filter(|_| active && was_empty && !restoring && ui.input(|i| i.focused))
+            .and_then(|start| Self::blink_after_clear(&mut edit, start));
         let (mut field, submitted, preediting) =
             edit_query(&mut edit, id, query, active, margin, font, |editor| {
                 editor
@@ -789,6 +814,21 @@ impl<'a> GlassSearchOverlay<'a> {
         if keep_focus && ui.memory(|m| m.focused().is_none()) {
             field.request_focus();
             ui.ctx().request_repaint();
+        }
+        if state.cleared_at.is_some()
+            && (!active
+                || !field.has_focus()
+                || field.changed()
+                || field.interact_pointer_pos().is_some()
+                || field.clicked()
+                || preediting
+                || !query.is_empty())
+        {
+            state.cleared_at = None;
+        } else if let Some(start) = hidden_caret {
+            // A focused empty editor paints only the caret. The hint was
+            // drawn separately and the native IME rectangle stays intact.
+            hint::hide(&edit, start..hint::next(&edit));
         }
         if active && field.has_focus() {
             ui.memory_mut(|m| {
@@ -829,6 +869,7 @@ impl<'a> GlassSearchOverlay<'a> {
                 field.request_focus();
                 state.ime_hidden = false;
                 reset_query(ui.ctx(), id);
+                state.cleared_at = Some(ui.input(|i| i.time));
             }
             clear
         });

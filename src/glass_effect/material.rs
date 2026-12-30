@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from GlassMaterial.kt, GlassMaterials.kt, GlassUniforms.kt and GlassShader.kt (Apache-2.0).
 
+#[cfg(test)]
+mod preset_tests;
+
 use super::GlassColorLayer;
 use egui::Color32;
 
@@ -193,8 +196,8 @@ impl GlassMaterial {
     }
 }
 
-// GlassUniforms.buildColorBlendEffect merges the underlay and surface in
-// one pass. Keep up to six uniforms on the stack with no intermediate image.
+// GlassColorBlend.kt specializes common stacks to limit shader branching.
+// CPU replay can keep all six layers on the stack and quantize just once.
 pub(super) struct ColorPass {
     layers: [(GlassColorBlendMode, [f32; 4]); 6],
     count: usize,
@@ -210,14 +213,25 @@ impl ColorPass {
             layers: [(GlassColorBlendMode::SrcOver, [0.0; 4]); 6],
             count: 0,
         };
+        let mut leading_clip = false;
         for (material, opacity) in [(underlay, 1.0), (Some(material), alpha)] {
             let Some(material) = material else { continue };
             for layer in material.layers() {
                 let uniform = layer.uniform(opacity);
-                if uniform[3] > 0.0 {
-                    pass.layers[pass.count] = (layer.mode, uniform);
-                    pass.count += 1;
+                if uniform[3] == 0.0 {
+                    // Even a transparent first layer clamps extended input
+                    // before the next blend. Later layers are already bounded.
+                    leading_clip = pass.count == 0;
+                    continue;
                 }
+                if leading_clip {
+                    // Keep just one zero-alpha SrcOver in the initial slot.
+                    // A fully transparent placeholder still needs no pass.
+                    pass.count = 1;
+                    leading_clip = false;
+                }
+                pass.layers[pass.count] = (layer.mode, uniform);
+                pass.count += 1;
             }
         }
         pass
@@ -312,6 +326,63 @@ fn prepared_pass_matches_both_ordered_materials_during_a_fade() {
                 let base = underlay.blend_rgb(rgb, 1.0);
                 assert_eq!(pass.apply(rgb), primary.blend_rgb(base, alpha));
             }
+        }
+    }
+}
+
+#[test]
+fn only_a_leading_transparent_layer_clamps_before_the_first_visible_blend() {
+    use GlassColorBlendMode::*;
+    let transparent = GlassMaterialLayer::from_argb(0, SrcOver);
+    let black = GlassMaterialLayer::from_argb(0x80000000, SrcOver);
+    let surface = GlassMaterial::new(0., black);
+    let clear = GlassMaterial::new(0., transparent);
+    // An additive contribution raised red above coverage. With no preceding
+    // layer it stays extended until after the black tint has been mixed.
+    let input = Color32::from_rgba_premultiplied(192, 64, 32, 128);
+    let render = |underlay, material| {
+        let pass = ColorPass::new(underlay, material, 1.);
+        map_rgb(input, |rgb| pass.apply(rgb)).to_array()
+    };
+    assert_eq!(render(None, surface), [96, 32, 16, 128]);
+    assert_eq!(
+        render(None, surface.with_overlays(transparent, None)),
+        [96, 32, 16, 128]
+    );
+    assert_eq!(render(Some(clear), surface), [64, 32, 16, 128]);
+    let prefixed = clear.with_overlays(transparent, Some(black));
+    assert_eq!(render(None, prefixed), prefixed.blend(input, 1.).to_array());
+    assert_eq!(render(None, prefixed), [64, 32, 16, 128]);
+    assert!(ColorPass::new(None, clear, 1.).is_empty());
+}
+
+#[test]
+fn prepared_six_layer_stack_clamps_once_for_any_zero_strength_prefix() {
+    use GlassColorBlendMode::*;
+    let layer = GlassMaterialLayer::from_argb;
+    let surface = GlassMaterial::new(0., layer(0x700c0400, SoftLight)).with_overlays(
+        layer(0x4a7040de, Luminosity),
+        Some(layer(0xb38f0557, Overlay)),
+    );
+    for mode in [
+        SrcOver,
+        PlusDarker,
+        PlusLighter,
+        SoftLight,
+        HardLight,
+        Overlay,
+        Luminosity,
+        ColorDodge,
+        ColorBurn,
+    ] {
+        let base = GlassMaterial::new(0., layer(0x00123456, mode)).with_overlays(
+            layer(0x702334ef, PlusDarker),
+            Some(layer(0xa0c0e0a0, HardLight)),
+        );
+        let pass = ColorPass::new(Some(base), surface, 0.63);
+        for rgb in [[1.5, 0.5, 0.25], [0.1, 1.25, 8.], [0.9, 0.5, 0.2]] {
+            let expected = surface.blend_rgb(base.blend_rgb(rgb, 1.), 0.63);
+            assert_eq!(pass.apply(rgb), expected, "{mode:?}, {rgb:?}");
         }
     }
 }

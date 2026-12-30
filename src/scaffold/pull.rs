@@ -69,6 +69,19 @@ impl Gesture {
         delta
     }
 
+    // Return the list's movement and the part still available at an edge.
+    fn scroll(&self, mut delta: f32, offset: &mut f32, max: f32) -> (f32, f32) {
+        // TopAppBar.onPreScroll consumes the entire last upward packet,
+        // even when only part of it was needed to collapse the title.
+        if self.finger && delta < 0. && *offset < self.header {
+            delta = delta.max(*offset - self.header);
+        }
+        let next = (*offset - delta).clamp(0., max);
+        let used = *offset - next;
+        *offset = next;
+        (used, delta - used)
+    }
+
     fn shift(&mut self, mut delta: f32, offset: &mut f32, max: f32, range: f32, density: f32) {
         // An exposed header takes the entire reversing pre-scroll event.
         // Its signed offset can cross zero without scrolling the list twice.
@@ -86,27 +99,19 @@ impl Gesture {
             self.edge += undo;
             delta -= undo;
         }
-        // TopAppBar.onPreScroll consumes the entire last upward packet,
-        // even when only part of it was needed to collapse the title.
-        if self.finger && delta < 0. && *offset < self.header {
-            delta = delta.max(*offset - self.header);
-        }
-        let next = (*offset - delta).clamp(0., max);
-        let used = *offset - next;
-        *offset = next;
+        let (used, available) = self.scroll(delta, offset, max);
         // Newly appended rows can consume motion in the same direction as
         // the old stretch. Unwind that stale displacement as they scroll in.
         if self.edge * used > 0. {
             self.edge -= used.signum() * used.abs().min(self.edge.abs());
         }
-        let available = delta - used;
-        if available > 0. && next == 0. {
+        if available > 0. && *offset == 0. {
             if self.refresh {
                 self.pull = (self.pull + available).min(range);
             } else {
                 self.edge = (self.edge + available).min(range);
             }
-        } else if available < 0. && next == max {
+        } else if available < 0. && *offset == max {
             self.edge = (self.edge + available).max(-range);
         }
     }
@@ -243,6 +248,14 @@ impl PullToRefreshState {
         range: f32,
         trigger: Option<f32>,
     ) -> Option<f32> {
+        if input.overscroll_disabled {
+            // The modifier may disappear between layout passes, or while the
+            // finger is held. Drop both the spring and its raw drag distance.
+            self.edge = Edge::default();
+            if let Some(gesture) = &mut self.gesture {
+                gesture.edge = 0.;
+            }
+        }
         if !self.haptic.begin_frame(ui.ctx()) {
             return None;
         }
@@ -377,7 +390,12 @@ impl PullToRefreshState {
                             let pos = local(pos);
                             let delta = gesture.drag_delta(pos, axis, input.free_pan);
                             if delta != 0. {
-                                gesture.shift(delta, &mut self.offset, max, range, density);
+                                if input.overscroll_disabled {
+                                    // A reversal in this same batch immediately moves the list.
+                                    gesture.scroll(delta, &mut self.offset, max);
+                                } else {
+                                    gesture.shift(delta, &mut self.offset, max, range, density);
+                                }
                             }
                             if !HORIZONTAL {
                                 self.haptic.on_pre_scroll(delta * density);
@@ -467,6 +485,12 @@ impl PullToRefreshState {
                     self.gesture = None;
                     if animate && claimed {
                         self.release(velocity, density, input.free_pan);
+                        if input.overscroll_disabled
+                            && ((self.offset == 0. && self.velocity > 0.)
+                                || (self.offset == max && self.velocity < 0.))
+                        {
+                            self.velocity = 0.;
+                        }
                         self.spline = None;
                         if finger {
                             self.launch_touch(now, input.header, previous_padding);
@@ -505,6 +529,11 @@ impl PullToRefreshState {
                 } else {
                     self.coast(dt, max, density)
                 };
+                // Both mouse and touch decay transfer impact velocity to the
+                // edge. Discard that transfer before scheduling or painting.
+                if input.overscroll_disabled && remaining.is_some() {
+                    self.edge = Edge::default();
+                }
                 if moving {
                     scroll_to = Some(self.offset);
                 }

@@ -226,6 +226,16 @@ fn glass_splits_independent_quads_and_merges_overlapping_halos() {
         [[0, 0, 128, 31], [0, 225, 128, 31]]
     );
     assert_eq!(bands.scissors(115).collect::<Vec<_>>(), [[0, 0, 128, 256]]);
+    // Each pass has its own default scissor. A large horizontal halo can
+    // join the bands without changing the next vertical pass's two clips.
+    for (padding, expected) in [
+        (0, &[true, true][..]),
+        (115, &[false][..]),
+        (0, &[true, true][..]),
+    ] {
+        let changes = scissor_changes([128, 256], bands.scissors(padding));
+        assert!(changes.map(|(_, set)| set).eq(expected.iter().copied()));
+    }
 
     jobs[0].primitive = Primitive::Mesh(strips(clip_rect, 128.));
     let bands = GlassBands::collect(&mut jobs, id, [128, 256], 0.5).unwrap();

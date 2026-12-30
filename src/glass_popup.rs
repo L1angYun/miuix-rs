@@ -47,7 +47,9 @@ pub(crate) use dropdown::row as dropdown_row;
 pub(crate) use dropdown::{MenuFocus, MenuRows, divider, measure_rows};
 pub use surface::{GlassPopupFrame, GlassPopupPlacement, GlassPopupVisuals};
 pub(crate) use transform::origin;
-pub use transform::{GlassPopupAnchor, GlassPopupFilter, GlassTransformPopup};
+pub use transform::{
+    GlassPopupAnchor, GlassPopupAnchorContent, GlassPopupFilter, GlassTransformPopup,
+};
 pub use transform::{origin as anchor_bounds, place_glass_popup};
 
 // boundsInWindow clips in the owner's coordinates before applying the layer

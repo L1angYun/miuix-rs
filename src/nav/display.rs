@@ -395,7 +395,7 @@ pub struct NavDisplay<K> {
     predictive_generation: usize,
     predictive_progress: Option<f32>,
     predictive_gesture: Option<super::NavBackGesture>,
-    predictive_exit: Option<Id>,
+    gesture_exit: Option<Id>,
     window_gesture: Option<std::sync::Weak<WindowNavigationEventScope>>,
     entries: Vec<Entry<K>>,
     // Includes leaving entries, whose logical indices may no longer
@@ -425,6 +425,12 @@ pub struct NavDisplay<K> {
     /// Optional per-destination override. None returned by the callback
     /// inherits [Self::transition]. See [NavTransitionSpec] for an example.
     pub entry_transition: Option<fn(&K) -> Option<NavTransitionSpec>>,
+    /// Override a custom transform with the rendered page's full context.
+    /// See [super::NavGraphicsCallback] for coordinate conversion and fallback.
+    pub transform_with_context: Option<super::NavGraphicsCallback<K, super::NavTransform>>,
+    /// Override the custom boundary's dim multiplier using the covered page.
+    /// Return None to keep the descriptor's scrim or the default depth curve.
+    pub scrim_with_context: Option<super::NavGraphicsCallback<K, f32>>,
     /// Disable pointer-driven back without disabling keyboard or platform back.
     pub swipe_enabled: bool,
     /// Use RightToLeft for an RTL back swipe. A change during a swipe
@@ -445,7 +451,7 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
             predictive_generation: 0,
             predictive_progress: None,
             predictive_gesture: None,
-            predictive_exit: None,
+            gesture_exit: None,
             window_gesture: None,
             entries: vec![],
             indices: HashMap::new(),
@@ -466,6 +472,8 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
             cross_activity: false,
             transition: None,
             entry_transition: None,
+            transform_with_context: None,
+            scrim_with_context: None,
             swipe_enabled: true,
             swipe_direction: NavSwipeDirection::default(),
             system_back_enabled: true,
@@ -562,24 +570,36 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
     /// Absolute platform samples during a gesture and its commit or cancel
     /// settle. A displacement-only session does not supply absolute positions.
     pub fn predictive_gesture(&self) -> Option<super::NavBackGesture> {
+        self.gesture_sample(self.predictive_gesture)
+    }
+
+    fn gesture_sample<T>(&self, sample: Option<T>) -> Option<T> {
+        let sample = sample?;
         match self.driver.phase() {
-            NavPhase::Gesture | NavPhase::Cancel => self.predictive_gesture,
+            NavPhase::Gesture | NavPhase::Cancel => Some(sample),
             NavPhase::Commit | NavPhase::Programmatic => {
                 // A custom Back can retarget a commit across several pages.
-                // Keep the raw sample only until its original page unloads.
-                let &index = self.indices.get(&self.predictive_exit?)?;
-                self.predictive_gesture
-                    .filter(|_| index >= self.live && self.driver.depth() - index as f32 > -1.)
+                // Both pointer and platform samples follow the original exit,
+                // even after the driver switches to a programmatic settle.
+                let &index = self.indices.get(&self.gesture_exit?)?;
+                (index >= self.live && self.driver.depth() - index as f32 > -1.).then_some(sample)
             }
             NavPhase::Idle => None,
         }
     }
 
     fn entry_context<'a>(&self, entry: &'a Entry<K>) -> super::NavTransitionContext<'a, K> {
-        let scope = self.entry_scope(entry);
+        self.layer_context(entry, self.entry_scope(entry))
+    }
+
+    fn layer_context<'a>(
+        &self,
+        entry: &'a Entry<K>,
+        scope: super::NavTransitionScope,
+    ) -> super::NavTransitionContext<'a, K> {
         super::NavTransitionContext {
             scope,
-            swipe: scope.gesture.and(self.swipe_gesture),
+            swipe: self.gesture_sample(self.swipe_gesture),
             predictive: self.predictive_gesture(),
             route_key: &entry.key,
             layout_direction: self.layout_direction,
@@ -729,11 +749,15 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         depth: f32,
     ) -> f32 {
         if let NavTransition::Custom(spec) = transition
-            && let Some(scrim) = spec.scrim
+            && (self.scrim_with_context.is_some() || spec.scrim.is_some())
         {
             let below = &self.entries[at - 1];
-            let fraction = scrim(self.layer_scope(below, window.paint_depth - below.index as f32));
-            if fraction.is_finite() {
+            let scope = self.layer_scope(below, window.paint_depth - below.index as f32);
+            let fraction = self
+                .scrim_with_context
+                .and_then(|scrim| scrim(spec, self.layer_context(below, scope)))
+                .or_else(|| spec.scrim.map(|scrim| scrim(scope)));
+            if let Some(fraction) = fraction.filter(|v| v.is_finite()) {
                 return fraction.clamp(0., 1.);
             }
         }
@@ -762,8 +786,12 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         {
             transition = NavTransition::MiuixDefault;
         }
-        let (translation, translation_y, opacity) =
-            transition.transform(d, || self.layer_scope(entry, d));
+        let (translation, translation_y, opacity) = transition.transform(d, |spec| {
+            let scope = self.layer_scope(entry, d);
+            self.transform_with_context
+                .and_then(|transform| transform(spec, self.layer_context(entry, scope)))
+                .unwrap_or_else(|| (spec.transform)(scope))
+        });
         let removing = index >= self.live;
         NavLayer {
             key: &entry.key,
@@ -838,7 +866,7 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         }
         let first = self.live == 0;
         self.change = edit;
-        self.predictive_exit = None;
+        self.gesture_exit = None;
         let replacing = self.live == stack.len();
         self.swipe = None;
         if stack.is_empty() {
@@ -1134,7 +1162,7 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
                 self.driver.animate_to(self.live - 1, now);
             }
         }
-        self.predictive_exit = owner.filter(|_| gesture && popped && self.change.is_pop());
+        self.gesture_exit = owner.filter(|_| gesture && popped && self.change.is_pop());
         popped
     }
 

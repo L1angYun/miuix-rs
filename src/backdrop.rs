@@ -32,6 +32,7 @@
 
 mod blend;
 mod capabilities;
+mod chain;
 mod clip;
 mod colors;
 mod effects;
@@ -44,6 +45,7 @@ mod tests;
 pub use capabilities::{
     RenderAdapter, RenderCapabilities, RenderDevice, RenderTarget, is_render_effect_supported,
 };
+pub use chain::{BackdropEffectChain, BackdropPixel};
 pub use clip::BackdropClip;
 pub use colors::{BlendColorEntry, BlurBlendMode, BlurColors, BlurDefaults};
 pub use effects::{BackdropEffect, BackdropEffects, ProgressiveBlur, blur_image};

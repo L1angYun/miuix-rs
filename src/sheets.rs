@@ -265,6 +265,17 @@ impl<'a> BottomSheet<'a> {
         self.in_owner(ui).show(ui.ctx(), open, content)
     }
 
+    /// Like [Self::show_with_padding], inheriting the same owner, direction and
+    /// local scaffold as [Self::show_in_ui].
+    pub fn show_in_ui_with_padding<R>(
+        self,
+        ui: &Ui,
+        open: &mut bool,
+        content: impl FnOnce(&mut Ui, f32) -> R,
+    ) -> BottomSheetResponse<R> {
+        self.in_owner(ui).show_with_padding(ui.ctx(), open, content)
+    }
+
     /// Keep a separate vertical scroll position for each page in one sheet.
     /// Changing the page key leaves the sheet's presentation and header intact.
     pub fn body_scroll_id(mut self, id: impl Hash) -> Self {
@@ -423,7 +434,36 @@ impl<'a> BottomSheet<'a> {
         open: &mut bool,
         content: impl FnOnce(&mut Ui) -> R,
     ) -> BottomSheetResponse<R> {
-        self.show_with(ctx, open, None, content)
+        self.show_with(ctx, open, None, true, |ui, _| content(ui))
+    }
+
+    /// Let the body place its own top padding, as in Compose's
+    /// `BottomSheetOverlayLayout`. The second argument is the measured height in
+    /// points of the overlaid header, including its handle and pinned slots.
+    /// It is zero for a stacked header. Inside margins still apply.
+    ///
+    /// [Self::show] inserts this space automatically. Use this variant to
+    /// place the inset inside each page of a pager, or draw behind the header
+    /// before laying out the first interactive item. Keep using the supplied
+    /// scroll area so wheel, drag and focus handling stay with the sheet.
+    ///
+    /// ```
+    /// use miuix::{BottomSheet, egui::Context};
+    /// fn files(ctx: &Context, open: &mut bool) {
+    ///     BottomSheet::new("files").overlay_header(true).title("Files")
+    ///         .show_with_padding(ctx, open, |ui, top| {
+    ///             ui.add_space(top + 8.);
+    ///             ui.label("Downloads");
+    ///         });
+    /// }
+    /// ```
+    pub fn show_with_padding<R>(
+        self,
+        ctx: &Context,
+        open: &mut bool,
+        content: impl FnOnce(&mut Ui, f32) -> R,
+    ) -> BottomSheetResponse<R> {
+        self.show_with(ctx, open, None, false, content)
     }
 
     pub(crate) fn show_with<R>(
@@ -431,7 +471,8 @@ impl<'a> BottomSheet<'a> {
         ctx: &Context,
         open: &mut bool,
         decoration: Option<&dyn SheetDecoration>,
-        content: impl FnOnce(&mut Ui) -> R,
+        insert_header_padding: bool,
+        content: impl FnOnce(&mut Ui, f32) -> R,
     ) -> BottomSheetResponse<R> {
         let mut result = BottomSheetResponse {
             inner: None,
@@ -811,27 +852,30 @@ impl<'a> BottomSheet<'a> {
                     ..egui::scroll_area::ScrollSource::ALL
                 });
                 let scroll = area.show_viewport(&mut column, |ui, viewport| {
-                    if overlay {
+                    let covered_top = if overlay { state.header_h } else { 0. };
+                    if overlay && insert_header_padding {
                         // The header inset scrolls away with the first item.
-                        ui.add_space(state.header_h);
+                        ui.add_space(covered_top);
                     }
+                    let draw = |ui: &mut Ui| content(ui, covered_top);
                     let result = if let Some(page) = self.body_scroll_id {
                         let info = egui::UiStackInfo::default()
                             .with_tag_value("miuix.sheet.viewport", viewport);
-                        ui.scope_builder(
-                            UiBuilder::new().id_salt(page).ui_stack_info(info),
-                            content,
-                        )
-                        .inner
+                        ui.scope_builder(UiBuilder::new().id_salt(page).ui_stack_info(info), draw)
+                            .inner
                     } else {
-                        content(ui)
+                        draw(ui)
                     };
-                    let covered_top = if overlay { state.header_h } else { 0. };
                     crate::dialog::reveal_new_focus(ui, covered_top);
                     result
                 });
                 state.scroll_y = scroll.state.offset.y;
                 state.scroll_area = Some(scroll.id);
+                if self.body_scroll_id.is_none() {
+                    // Keep ownership across page changes, even if the caller
+                    // supplies another key on the frame that hides the sheet.
+                    state.default_scroll = Some(scroll.id);
+                }
                 let overflow = (scroll.content_size.y - scroll.inner_rect.height()).max(0.);
                 let mut full_height = column.min_rect().height() + bottom + overflow;
                 let scroll_offset = self.scroll_offset.unwrap_or(state.scroll_y);
@@ -862,9 +906,11 @@ impl<'a> BottomSheet<'a> {
                     );
                     let measured = header.min_rect().height().min(max_h);
                     if (measured - state.header_h).abs() > 0.1 {
-                        // The body just used the old inset. Include the actual
-                        // header now so the corrected pass already fits.
-                        full_height += measured - state.header_h;
+                        // Only automatic padding necessarily adds the entire
+                        // header. A pager can absorb it inside a fixed height.
+                        if insert_header_padding {
+                            full_height += measured - state.header_h;
+                        }
                         state.header_h = measured;
                         header_resized = true;
                     }
@@ -1055,12 +1101,13 @@ impl<'a> BottomSheet<'a> {
     fn watch_session(&self, ctx: &Context, key: Id, state: &State) {
         // Keep the in-place animation slot above. A removed route or viewport
         // cannot call clear_session, so register only its transient resources.
-        let scroll = if self.body_scroll_id.is_none() {
-            state.scroll_area
-        } else {
-            None
-        };
-        crate::list_popup::store_popup_with_input::<State>(ctx, key, None, [scroll, None], None);
+        crate::list_popup::store_popup_with_input::<State>(
+            ctx,
+            key,
+            None,
+            [state.default_scroll, None],
+            None,
+        );
         if state.drag.is_some() {
             crate::list_popup::store_popup_with_input::<GestureVelocity>(
                 ctx,
@@ -1079,9 +1126,7 @@ impl<'a> BottomSheet<'a> {
             d.remove::<GestureVelocity>(self.id.with("handle"));
             // The default body belongs to the dismissed content. Explicit
             // pager keys keep their caller-owned scroll positions on reopen.
-            if self.body_scroll_id.is_none()
-                && let Some(id) = state.scroll_area
-            {
+            if let Some(id) = state.default_scroll {
                 d.remove::<egui::scroll_area::State>(id);
             }
         });
@@ -1336,6 +1381,7 @@ struct State {
     scroll_y: f32,
     body_offset: Option<f32>,
     scroll_area: Option<Id>,
+    default_scroll: Option<Id>,
     drag: Option<Drag>,
     corner_press: bool,
     exit: Exit,
@@ -1372,6 +1418,7 @@ impl State {
             scroll_y: 0.,
             body_offset: None,
             scroll_area: None,
+            default_scroll: None,
             drag: None,
             corner_press: false,
             exit: Exit::default(),
@@ -1437,7 +1484,7 @@ impl State {
     }
 
     fn close(&mut self, dismissible: bool) {
-        self.dim = self.opacity(dismissible);
+        let drag_alpha = self.drag_alpha(dismissible);
         // Retain an interrupted slide's velocity, but stop a positive drag
         // rebound at its current offset before sliding the sheet down.
         let held = if self.phase == Phase::Opening {
@@ -1455,7 +1502,7 @@ impl State {
             self.y += entry.y;
             self.velocity = entry.velocity;
         }
-        self.exit = Exit::new(held);
+        self.exit = Exit::new(held, drag_alpha);
         self.begin(Phase::Closing);
     }
 
@@ -1471,6 +1518,11 @@ impl State {
     }
 
     fn begin(&mut self, phase: Phase) {
+        if self.phase == Phase::Closing && phase == Phase::Opening {
+            // Compose resets dragOffsetY and dimAlpha on re-entry. Preserve
+            // only the slide and its velocity, and the independent dim tween.
+            self.y -= self.exit.held;
+        }
         self.dim_start = self.dim;
         self.elapsed = 0.;
         self.animation_start = None;
@@ -1525,15 +1577,22 @@ impl State {
     }
 
     fn opacity(&self, dismissible: bool) -> f32 {
+        self.dim * self.drag_alpha(dismissible)
+    }
+
+    fn drag_alpha(&self, dismissible: bool) -> f32 {
+        if self.phase == Phase::Closing {
+            return self.exit.drag_alpha;
+        }
         if dismissible
             && matches!(
                 self.phase,
                 Phase::Settling | Phase::Fling | Phase::Back | Phase::BackCancel
             )
         {
-            self.dim * (1. - self.y / self.height()).clamp(0., 1.)
+            (1. - self.y / self.height()).clamp(0., 1.)
         } else {
-            self.dim
+            1.
         }
     }
 
@@ -1935,7 +1994,7 @@ mod tests {
     }
 
     #[test]
-    fn scrim_exit_interrupts_rebound_and_reopening_preserves_position() {
+    fn reopening_drops_the_frozen_rebound_but_preserves_the_exit_slide() {
         let mut s = State::new(240.);
         s.advance(1., 600., SheetMotion::Default, false);
         s.begin(Phase::Settling);
@@ -1947,9 +2006,13 @@ mod tests {
         assert_eq!(s.opacity(true), dim);
         s.advance(0.016, 600., SheetMotion::Default, true);
         assert!(s.y > y);
-        let y = s.y;
+        let slide = s.y - y;
+        let velocity = s.velocity;
+        let fade = s.opacity(true) / dim;
         s.begin(Phase::Opening);
-        assert_eq!(s.y, y);
+        assert_eq!(s.y, slide);
+        assert_eq!(s.velocity, velocity);
+        assert!((s.opacity(true) - fade).abs() < 0.0001);
         for _ in 0..90 {
             s.advance(1. / 60., 600., SheetMotion::Default, true);
         }

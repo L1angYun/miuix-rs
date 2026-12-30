@@ -2,7 +2,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from DrawBackdropModifier.kt and internal/ShapeProvider.kt (Apache-2.0).
 
-use super::{BackdropEffects, BackdropPipeline, BackdropRegion, BackdropSample, LayerBackdrop};
+use super::{
+    BackdropEffectChain, BackdropEffects, BackdropPipeline, BackdropRegion, BackdropSample,
+    LayerBackdrop, chain::Plan,
+};
 use crate::GlassShape;
 use egui::{Color32, ColorImage, Pos2, Rect, TextureId, Ui, Vec2};
 
@@ -64,6 +67,32 @@ impl BackdropClip {
         pipeline: &BackdropPipeline<'_>,
         texture: impl FnMut(TextureId) -> Option<&'a ColorImage>,
     ) -> Option<BackdropRegion> {
+        self.render_plan(ui, source, rect, effects.plan(), pipeline, texture)
+    }
+
+    /// As [Self::render], with custom software filters interleaved with
+    /// built-in passes. Filter the padded input before clipping the result.
+    pub fn render_chain<'a>(
+        &mut self,
+        ui: &Ui,
+        source: &LayerBackdrop,
+        rect: Rect,
+        chain: &BackdropEffectChain<'_>,
+        pipeline: &BackdropPipeline<'_>,
+        texture: impl FnMut(TextureId) -> Option<&'a ColorImage>,
+    ) -> Option<BackdropRegion> {
+        self.render_plan(ui, source, rect, chain.plan(), pipeline, texture)
+    }
+
+    fn render_plan<'a>(
+        &mut self,
+        ui: &Ui,
+        source: &LayerBackdrop,
+        rect: Rect,
+        plan: Plan<'_>,
+        pipeline: &BackdropPipeline<'_>,
+        texture: impl FnMut(TextureId) -> Option<&'a ColorImage>,
+    ) -> Option<BackdropRegion> {
         if !pipeline.clip_rect.is_positive() {
             return None;
         }
@@ -71,7 +100,7 @@ impl BackdropClip {
             clip_rect: pipeline.clip_rect.intersect(ui.clip_rect()),
             ..*pipeline
         };
-        source.sample_with_transform(ui, rect, effects, |sample, consumer| {
+        source.sample_with_transform(ui, rect, plan.first, |sample, consumer| {
             // Tessellate exactly as egui does, in viewport points, so zoom
             // cannot select a different font atlas or snap in the wrong grid.
             let density = sample.pixels_per_point;
@@ -82,7 +111,7 @@ impl BackdropClip {
                 rect: consumer * rect,
                 ..sample
             };
-            let mut region = sample.render_layers(&pipeline, consumer, texture)?;
+            let mut region = sample.render_layers(&pipeline, consumer, plan, texture)?;
             let origin = ((region.rect.min - view.min) * density).round();
             let key = Key {
                 shape: self.shape,

@@ -40,7 +40,13 @@ impl Rules<'_> {
 
     // A historical snapshot already includes any insertion transform. Never
     // run it twice or truncate the snapshot when the constraints have changed.
-    fn allows_restore(&self, before: &str, after: &str) -> bool {
+    fn allows_restore(
+        &self,
+        before: &str,
+        from: CCursorRange,
+        after: &str,
+        to: CCursorRange,
+    ) -> bool {
         if self
             .limit
             .is_some_and(|limit| after.encode_utf16().count() > limit)
@@ -49,7 +55,7 @@ impl Rules<'_> {
             return false;
         }
         self.accept.is_none_or(|accept| {
-            let inserted = restored_fragment(before, after);
+            let inserted = restored_fragment(before, from, after, to);
             inserted.is_empty() || accept(inserted)
         })
     }
@@ -57,7 +63,32 @@ impl Rules<'_> {
 
 // Validate only the replacement, excluding any unchanged prefix or suffix
 // (for instance a fixed unit alongside editable digits).
-fn restored_fragment<'a>(before: &str, after: &'a str) -> &'a str {
+fn restored_fragment<'a>(
+    before: &str,
+    from: CCursorRange,
+    after: &'a str,
+    to: CCursorRange,
+) -> &'a str {
+    // Replacing a selection can preserve part of the selected text. When
+    // the other snapshot has the matching end caret, validate the entire
+    // replacement, including any shared characters inside the selection.
+    let from = from.as_sorted_char_range();
+    let to = to.as_sorted_char_range();
+    if before != after && from.is_empty() != to.is_empty() {
+        let start = if from.is_empty() {
+            to.start
+        } else {
+            from.start
+        };
+        if start <= from.end
+            && start <= to.end
+            && before.chars().take(start).eq(after.chars().take(start))
+            && before.chars().skip(from.end).eq(after.chars().skip(to.end))
+        {
+            return egui::text_selection::text_cursor_state::slice_char_range(after, start..to.end);
+        }
+    }
+    // Coalesced edits need not describe a single replacement.
     fn common_bytes(a: impl Iterator<Item = char>, b: impl Iterator<Item = char>) -> usize {
         a.zip(b)
             .take_while(|(a, b)| a == b)
@@ -249,6 +280,13 @@ pub(crate) fn remember_offset(ui: &Ui, id: Id, x: f32) {
     ui.data_mut(|d| *d.get_temp_mut_or_default::<f32>(id.with("editor-offset")) = x);
 }
 
+pub(crate) fn remembered_offset(ui: &Ui, id: Id) -> f32 {
+    ui.data(|d| {
+        d.get_temp::<f32>(id.with("editor-offset"))
+            .unwrap_or_default()
+    })
+}
+
 fn editing_key(event: &Event) -> bool {
     matches!(
         event,
@@ -364,10 +402,7 @@ pub(crate) fn filter(
     if let Some(response) = ui.ctx().read_response(id)
         && let Some(pos) = response.interact_pointer_pos()
     {
-        let x = ui.data(|d| {
-            d.get_temp::<f32>(id.with("editor-offset"))
-                .unwrap_or_default()
-        });
+        let x = remembered_offset(ui, id);
         let origin = (response.rect - rules.margin).min + egui::vec2(x, 0.);
         let galley = layout(text);
         let hit = galley.cursor_from_pos(pos - origin);
@@ -507,7 +542,7 @@ pub(crate) fn filter(
                 let Some((range, next)) = target else {
                     return true;
                 };
-                if !rules.allows_restore(&proposal, next) || !accept(next, *range) {
+                if !rules.allows_restore(&proposal, cursor, next, *range) || !accept(next, *range) {
                     if let Some(previous) = rollback {
                         *history = previous;
                     }
@@ -545,8 +580,14 @@ pub(crate) fn filter(
                     }
                     if rules.char_limit < usize::MAX {
                         let available = rules.char_limit.saturating_sub(next.chars().count());
+                        let full_len = s.len();
                         grapheme::truncate(s, available);
-                        if s.is_empty() {
+                        // A valid insertion can have an invalid prefix. Keep the
+                        // full-input veto and also check what would reach history.
+                        if s.is_empty()
+                            || (s.len() != full_len
+                                && rules.accept.is_some_and(|accept| !accept(s)))
+                        {
                             return false;
                         }
                     }

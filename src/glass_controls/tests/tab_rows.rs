@@ -1491,6 +1491,96 @@ fn segmented_drag_owns_the_pointer_inside_a_horizontal_scroller() {
 }
 
 #[test]
+fn scroll_padding_follows_both_logical_ends_and_reclamps_on_resize() {
+    for rtl in [false, true] {
+        let ctx = Context::default();
+        let mut selected = 0;
+        let mut draw = |events, width, start, end| {
+            frame(&ctx, events, |ui| {
+                let align = if rtl { Align::Max } else { Align::Min };
+                ui.with_layout(Layout::top_down(align), |ui| {
+                    let row = ui.add(
+                        GlassTabRow::new(&mut selected, &["A", "B", "C"])
+                            .width(width)
+                            .content_padding(start, end)
+                            .vertical_content_padding(5., 7.)
+                            .scrollable(true),
+                    );
+                    assert_eq!(row.rect.size(), vec2(width, 52.));
+                });
+            })
+        };
+        let center = |out: &FullOutput, label: &str| {
+            let pos = text_slot(out, label).center();
+            pos2(if rtl { 360. - pos.x } else { pos.x }, pos.y)
+        };
+        let key = |k| vec![key_event(k, true), key_event(k, false)];
+        let first = draw(vec![], 160., 24., 8.);
+        assert_eq!(center(&first, "A"), pos2(24. + 38., 25.));
+        draw(key(Key::Tab), 160., 24., 8.);
+        draw(vec![], 160., 24., 8.);
+        draw(key(Key::End), 160., 24., 8.);
+        for _ in 0..35 {
+            draw(vec![], 160., 24., 8.);
+        }
+        let last = draw(vec![], 160., 24., 8.);
+        assert_eq!(center(&last, "C"), pos2(160. - 8. - 38., 25.));
+        let smaller = draw(vec![], 160., 4., 2.);
+        assert_eq!(center(&smaller, "C"), pos2(160. - 2. - 38., 25.));
+        let wide = draw(vec![], 360., 24., 8.);
+        assert_eq!(center(&wide, "A"), center(&first, "A"));
+        assert_eq!(center(&wide, "C"), pos2(24. + 2. * 88. + 38., 25.));
+    }
+}
+
+#[test]
+fn scroll_padding_is_outside_tab_hits_and_ignored_by_other_modes() {
+    let ctx = Context::default();
+    let mut selected = 1;
+    let mut draw = |events| {
+        frame(&ctx, events, |ui| {
+            ui.add(
+                GlassTabRow::new(&mut selected, &["A", "B"])
+                    .scrollable(true)
+                    .content_padding(24., 8.)
+                    .vertical_content_padding(8., 8.)
+                    .shadow(false),
+            );
+        });
+        selected
+    };
+    draw(vec![]);
+    for (point, expected) in [
+        (pos2(12., 28.), 1),
+        (pos2(62., 3.), 1),
+        (pos2(62., 53.), 1),
+        (pos2(62., 28.), 0),
+    ] {
+        draw(vec![Event::PointerMoved(point), button(point, true)]);
+        assert_eq!(draw(vec![button(point, false)]), expected);
+    }
+    for segmented in [false, true] {
+        let compare = |padded| {
+            frame(&ctx, vec![], |ui| {
+                let mut current = 0;
+                let row = GlassTabRow::new(&mut current, &["A", "B"]).segmented(segmented);
+                let row = if padded {
+                    row.content_padding(24., 8.)
+                        .vertical_content_padding(8., 8.)
+                } else {
+                    row
+                };
+                assert_eq!(ui.add(row).rect.height(), GlassTabRow::HEIGHT);
+            })
+        };
+        assert_eq!(
+            text_slot(&compare(true), "A"),
+            text_slot(&compare(false), "A")
+        );
+    }
+}
+
+#[test]
 fn scroll_keeps_its_logical_distance_when_tabs_or_viewport_change() {
     for rtl in [false, true] {
         let ctx = Context::default();

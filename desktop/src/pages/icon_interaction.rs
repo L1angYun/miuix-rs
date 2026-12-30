@@ -73,12 +73,86 @@ fn glass_suggestion_fills_and_refocuses_the_editor_at_the_end() {
     let [alarm, search, settings] =
         ["Alarm", "Search", "Settings"].map(|s| label(&visible, s).unwrap());
     assert!(alarm.y < search.y && search.y < settings.y);
-    click(&ctx, &mut pages, alarm);
+    let search_id = Id::new(("miuix_search", "icon.search"));
+    let empty = visible.platform_output.ime.unwrap();
+    let chosen = click(&ctx, &mut pages, alarm);
     assert_eq!(pages.query, "Alarm");
+    assert_eq!(pages.last_query, pages.query);
+    assert_eq!(pages.matches.first(), Some(&Symbol::Alarm));
+    assert!(pages.searching && pages.pending_icon.is_none());
+    assert!(ctx.memory(|m| m.has_focus(search_id.with("query"))));
+    assert!(label(&chosen, "Settings").is_none());
+    assert!(chosen.platform_output.ime.unwrap().cursor_rect.left() > empty.cursor_rect.left());
+    let clear = ctx
+        .read_response(search_id.with("clear"))
+        .unwrap()
+        .rect
+        .center();
     frame(&ctx, &mut pages, vec![Event::Text("X".into())]);
     assert_eq!(pages.query, "AlarmX");
     frame(&ctx, &mut pages, vec![]);
     assert!(pages.matches.is_empty());
+    // No scrolling or material change can incidentally request a new pass.
+    let cleared = click(&ctx, &mut pages, clear);
+    assert!(pages.query.is_empty() && pages.last_query.is_empty());
+    assert_eq!(cleared.platform_output.ime, Some(empty));
+    assert_eq!(label(&cleared, "Settings"), Some(settings));
+    assert!(ctx.memory(|m| m.has_focus(search_id.with("query"))));
+}
+
+#[test]
+fn choosing_a_scrolled_suggestion_resets_the_header_in_one_retry() {
+    for limit in [2_usize, 4] {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        ctx.options_mut(|o| o.max_passes = limit.try_into().unwrap());
+        let mut pages = Pages::default();
+        pages.icon_viewport(Rect::from_min_size(Pos2::ZERO, vec2(420., 192.)), 0., 0.);
+        pages.toggle_search();
+        settle(&ctx, &mut pages);
+        frame(
+            &ctx,
+            &mut pages,
+            vec![
+                Event::PointerMoved(Pos2::new(180., 120.)),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0., -32.),
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        let scrolled = settle(&ctx, &mut pages);
+        assert!(pages.search_offset > 8.);
+        let pos = label(&scrolled, "Search").unwrap();
+        let selected = click(&ctx, &mut pages, pos);
+        assert_eq!(pages.matches.first(), Some(&Symbol::Search));
+        assert!(pages.searching && pages.pending_icon.is_none());
+        assert_eq!(pages.search_offset, 0.);
+        assert_eq!(selected.platform_output.num_completed_passes, 2);
+        assert!(!selected.platform_output.requested_discard());
+        let idle = frame(&ctx, &mut pages, vec![]);
+        assert_eq!(idle.platform_output.num_completed_passes, 1);
+    }
+}
+
+#[test]
+fn single_pass_glass_suggestion_keeps_focus_until_the_repaint() {
+    let ctx = Context::default();
+    ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+    let mut pages = Pages::default();
+    pages.toggle_search();
+    let visible = settle(&ctx, &mut pages);
+    let pos = label(&visible, "Search").unwrap();
+    let selected = click(&ctx, &mut pages, pos);
+    assert_eq!(pages.query, "Search");
+    assert_eq!(selected.platform_output.num_completed_passes, 1);
+    assert!(selected.platform_output.requested_discard());
+    assert!(ctx.has_requested_repaint());
+    assert!(ctx.memory(|m| m.has_focus(Id::new(("miuix_search", "icon.search")).with("query"))));
+    frame(&ctx, &mut pages, vec![]);
+    assert_eq!(pages.matches.first(), Some(&Symbol::Search));
+    assert!(pages.searching && pages.pending_icon.is_none());
 }
 
 #[test]
@@ -344,8 +418,8 @@ fn keyboard_back_clears_results_without_moving_the_grid() {
         pages.toggle_search();
         settle(&ctx, &mut pages);
         frame(&ctx, &mut pages, vec![Event::Text("Search".into())]);
-        frame(&ctx, &mut pages, vec![key(back)]);
-        if back == Key::Escape {
+        let pressed = frame(&ctx, &mut pages, vec![key(back)]);
+        let closed = if back == Key::Escape {
             // GlassSearchOverlay.kt handles Escape in onPreviewKeyEvent on key up.
             assert!(pages.searching);
             assert_eq!(pages.query, "Search");
@@ -353,8 +427,14 @@ fn keyboard_back_clears_results_without_moving_the_grid() {
             if let Event::Key { pressed, .. } = &mut release {
                 *pressed = false;
             }
-            frame(&ctx, &mut pages, vec![release]);
-        }
+            frame(&ctx, &mut pages, vec![release])
+        } else {
+            pressed
+        };
+        let editor = Id::new(("miuix_search", "icon.search")).with("query");
+        assert!(!pages.searching && pages.query.is_empty());
+        assert!(!ctx.memory(|m| m.has_focus(editor)));
+        assert!(closed.platform_output.ime.is_none());
         settle(&ctx, &mut pages);
         assert!(!pages.searching && pages.query.is_empty());
         assert!(pages.pending_icon.is_none() && pages.preview.is_none());

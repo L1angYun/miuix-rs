@@ -984,6 +984,177 @@ fn downscaled_noise_skips_subtle_dither_and_replays_visible_grain_once() {
 }
 
 #[test]
+fn custom_pass_reads_a_completed_blur_before_the_final_tint() {
+    let blur = BackdropEffects::new().blur(vec2(3., 0.));
+    let tint = BackdropEffects::new().tint(Color32::from_rgba_unmultiplied(255, 0, 0, 96));
+    let mut image = striped_backdrop(16, 2);
+    let mut expected = image.clone();
+    blur.apply(&mut expected, 1.);
+    let blurred = expected.clone();
+    for y in 0..2 {
+        for x in 0..16_usize {
+            let value = blurred[(x.saturating_sub(1), y)].r();
+            expected[(x, y)] = Color32::from_rgb(0, value, 0);
+        }
+    }
+    tint.apply(&mut expected, 1.);
+    blur.effect(vec2(1., 0.), |p| {
+        Color32::from_rgb(0, p.sample(-1, 0).r(), 0)
+    })
+    .then(tint)
+    .apply(&mut image, 1.);
+    assert_eq!(image, expected);
+}
+
+#[test]
+fn custom_radii_round_per_pass_then_add_and_clamp_on_both_edges() {
+    let chain = BackdropEffects::new()
+        .effect(vec2(1.1, f32::NAN), |p| p.sample(i32::MIN, i32::MAX))
+        .effect(vec2(0.1, -2.), |p| p.sample(i32::MAX, i32::MIN));
+    assert_eq!(chain.plan().padding(2.), vec2(4., 0.));
+    let mut image = ColorImage::filled([8, 2], Color32::BLACK);
+    for (i, c) in image.pixels.iter_mut().enumerate() {
+        *c = Color32::from_gray(i as u8);
+    }
+    let original = image.clone();
+    chain.apply(&mut image, f32::NAN);
+    assert_eq!(image, original);
+    chain.apply(&mut image, 2.);
+    for y in 0..2 {
+        for x in 0..8_usize {
+            let from = (x + 1).min(7).saturating_sub(3);
+            assert_eq!(image[(x, y)], original[(from, y)]);
+        }
+    }
+}
+
+#[test]
+fn pointwise_custom_passes_visit_only_the_scissored_pixels_once_per_pass() {
+    let source = LayerBackdrop::new(Id::new("custom-pointwise")).background(Color32::BLACK);
+    let mut clip = BackdropClip::new(crate::GlassShape::RECTANGLE);
+    frame(&Context::default(), 2., |ui, rect| {
+        source.record(ui, rect, |_| {});
+        let first = std::cell::Cell::new(0_usize);
+        let second = std::cell::Cell::new(0_usize);
+        let chain = BackdropEffects::new()
+            .effect(Vec2::ZERO, |p| {
+                first.set(first.get() + 1);
+                Color32::from_rgb(p.position.x as u8, p.position.y as u8, 0)
+            })
+            .effect(Vec2::ZERO, |p| {
+                second.set(second.get() + 1);
+                p.sample(i32::MIN, i32::MAX)
+            });
+        let pipeline = BackdropPipeline {
+            clip_rect: Rect::from_min_size(rect.min + vec2(3., 4.), vec2(4., 3.)),
+            ..Default::default()
+        };
+        let tile = clip
+            .render_chain(ui, &source, rect, &chain, &pipeline, |_| None)
+            .unwrap();
+        assert_eq!(tile.image.size, [8, 6]);
+        assert_eq!((first.get(), second.get()), (48, 48));
+        assert_eq!(tile.image[(0, 0)], Color32::from_rgb(6, 8, 0));
+        assert_eq!(tile.image[(7, 5)], Color32::from_rgb(13, 13, 0));
+    });
+}
+
+#[test]
+fn custom_chain_uses_the_source_outside_the_scissor_and_clamps_at_the_recording() {
+    let source = LayerBackdrop::new(Id::new("custom-source")).background(Color32::BLACK);
+    let mut clip = BackdropClip::new(crate::GlassShape::RECTANGLE);
+    frame(&Context::default(), 2., |ui, rect| {
+        let recording = rect.shrink(4.);
+        source.record(ui, recording, |ui| {
+            let edge = Rect::from_min_size(recording.min, vec2(2., recording.height()));
+            ui.painter().rect_filled(edge, 0, Color32::RED);
+        });
+        let chain = BackdropEffects::new()
+            .effect(vec2(2., 0.), |p| p.sample(-4, 0))
+            .effect(vec2(3., 0.), |p| p.sample(-6, 0));
+        let pipeline = BackdropPipeline {
+            clip_rect: Rect::from_min_size(rect.min + vec2(3., 20.), vec2(12., 4.)),
+            ..Default::default()
+        };
+        let tile = clip
+            .render_chain(ui, &source, rect, &chain, &pipeline, |_| None)
+            .unwrap();
+        assert_eq!(tile.image.size, [24, 8]);
+        assert_eq!(tile.image[(0, 4)], Color32::TRANSPARENT);
+        assert_eq!(tile.image[(2, 4)], Color32::RED);
+        assert_eq!(tile.image[(14, 4)], Color32::RED);
+        assert_eq!(tile.image[(19, 4)], Color32::BLACK);
+        // The red strip is entirely outside this scissor. Both custom
+        // passes must contribute to the requested left padding.
+        let narrow = BackdropPipeline {
+            clip_rect: Rect::from_min_size(rect.min + vec2(10., 20.), vec2(3., 4.)),
+            ..pipeline
+        };
+        let crop = clip
+            .render_chain(ui, &source, rect, &chain, &narrow, |_| None)
+            .unwrap();
+        assert_eq!(crop.image[(0, 4)], Color32::RED);
+        assert_eq!(crop.image[(5, 4)], Color32::BLACK);
+        let hidden = BackdropPipeline {
+            mask: Some(&[]),
+            ..pipeline
+        };
+        let skip = BackdropEffects::new().effect(Vec2::ZERO, |_| panic!("masked"));
+        let image = clip
+            .render_chain(ui, &source, rect, &skip, &hidden, |_| None)
+            .unwrap()
+            .image;
+        assert!(image.pixels.iter().all(|c| *c == Color32::TRANSPARENT));
+    });
+}
+
+#[test]
+fn custom_tiles_keep_the_full_coordinates_and_the_later_blur_phase() {
+    let source = LayerBackdrop::new(Id::new("custom-tile")).background(Color32::BLACK);
+    let mut clip = BackdropClip::new(crate::GlassShape::RECTANGLE);
+    frame(&Context::default(), 4., |ui, rect| {
+        source.record(ui, rect, |ui| {
+            for x in (0..48).step_by(3) {
+                let stripe = Rect::from_min_size(rect.min + vec2(x as f32, 0.), vec2(1., 48.));
+                ui.painter().rect_filled(stripe, 0, Color32::WHITE);
+            }
+        });
+        let panel = rect.shrink2(vec2(0., 22.));
+        let chain = BackdropEffects::new()
+            .effect(vec2(2., 0.), |p| p.sample(-8, 0))
+            .then(BackdropEffects::new().blur(vec2(2., 0.)))
+            .effect(vec2(0., 1.), |p| {
+                assert_eq!(p.pixels_per_point, 4.);
+                assert_eq!(p.size, vec2(192., 16.));
+                Color32::from_rgb(p.sample(0, -4).r(), p.position.x as u8, p.position.y as u8)
+            });
+        let mut render = |clip_rect| {
+            let pipeline = BackdropPipeline {
+                clip_rect,
+                ..Default::default()
+            };
+            clip.render_chain(ui, &source, panel, &chain, &pipeline, |_| None)
+                .unwrap()
+                .image
+        };
+        let full = render(panel);
+        for start in [73, 89] {
+            let tile = render(Rect::from_min_size(
+                panel.min + vec2(start as f32 / 4., 1.),
+                vec2(4., 2.),
+            ));
+            assert_eq!(tile.size, [16, 8]);
+            for y in 0..8 {
+                for x in 0..16 {
+                    assert_eq!(tile[(x, y)], full[(start + x, 4 + y)]);
+                    assert_eq!(tile[(x, y)].g(), (start + x) as u8);
+                }
+            }
+        }
+    });
+}
+
+#[test]
 fn downsampled_tiles_keep_the_full_recording_phase_and_neighbouring_texels() {
     let source = LayerBackdrop::new(Id::new("tile-phase")).background(Color32::BLACK);
     frame(&Context::default(), 4., |ui, rect| {

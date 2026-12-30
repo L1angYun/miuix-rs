@@ -441,7 +441,7 @@ impl<const HORIZONTAL: bool> ScrollBar<HORIZONTAL> {
     }
 
     /// Mirror horizontal scrolling, or move the vertical thumb to the left.
-    /// Defaults to the surrounding layout direction.
+    /// Defaults to the surrounding reading direction, including popup and action slots.
     pub fn right_to_left(mut self, rtl: bool) -> Self {
         self.rtl = Some(rtl);
         self
@@ -580,9 +580,7 @@ impl<const HORIZONTAL: bool> ScrollBar<HORIZONTAL> {
         let max = adapter.max_scroll_offset();
         let viewport = adapter.viewport_size();
         let content = adapter.content_size();
-        let rtl = self
-            .rtl
-            .unwrap_or_else(|| ui.layout().prefer_right_to_left());
+        let rtl = self.rtl.unwrap_or_else(|| crate::controls::reading_rtl(ui));
         let low_edge = !HORIZONTAL && rtl;
         let [before, after] = self.padding;
         let start = view.min[Self::AXIS] + before.max(0.);
@@ -593,9 +591,15 @@ impl<const HORIZONTAL: bool> ScrollBar<HORIZONTAL> {
             view.max[Self::CROSS]
         };
         let available = view.size()[Self::CROSS];
+        // A wheel impulse can request a second pass. Keyboard and pointer
+        // events still belong to the first pass even though its painter is hidden.
+        let active_layout = ui.ctx().will_discard()
+            && ui.is_enabled()
+            && !ui.is_sizing_pass()
+            && ui.clip_rect().intersects(view);
         if !view.is_finite()
             || !view.is_positive()
-            || (!ui.is_rect_visible(view) && !ui.ctx().is_being_dragged(id))
+            || !(active_layout || ui.is_rect_visible(view) || ui.ctx().is_being_dragged(id))
             || !max.is_finite()
             || max <= 0.
             || !viewport.is_finite()

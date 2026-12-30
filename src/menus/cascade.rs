@@ -290,31 +290,6 @@ fn panel<R>(
     (scroll.inner, scroll.id)
 }
 
-// A smaller viewport can clip a focused row without changing focus. Only
-// follow a row that was visible, so resizing does not undo manual scrolling.
-fn keep_child_focus_visible(ui: &Ui) {
-    let Some(id) = ui.memory(|m| m.focused()) else {
-        return;
-    };
-    let layer = ui.layer_id();
-    let target = ui.ctx().viewport(|vp| {
-        let old = vp.prev_pass.widgets.get(id)?;
-        let row = vp.this_pass.widgets.get(id)?;
-        (row.enabled
-            && row.layer_id == layer
-            && old.interact_rect.contains(old.rect.center())
-            && !row.interact_rect.contains_rect(row.rect))
-        .then_some(row.rect)
-    });
-    if let Some(rect) = target {
-        ui.scroll_to_rect(rect, None);
-        if ui.style().animation_time <= 0. {
-            ui.ctx()
-                .request_discard("Show focused submenu row after resize");
-        }
-    }
-}
-
 fn start(ui: &Ui) -> ShapeIdx {
     ui.ctx().graphics_mut(|g| g.entry(ui.layer_id()).next_idx())
 }
@@ -517,7 +492,7 @@ impl State {
                     draw_divider(ui);
                     let picked = draw_list(ui, sub, &mut child_list, colors);
                     if shrank && ui.is_enabled() && !header.clicked() && picked.is_none() {
-                        keep_child_focus_visible(ui);
+                        crate::list_popup::keep_popup_focus_visible(ui);
                     }
                     (header, picked)
                 },

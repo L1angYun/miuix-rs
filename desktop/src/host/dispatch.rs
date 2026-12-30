@@ -100,3 +100,53 @@ pub(super) fn update_viewport(
     }
     previous != (*size, *scale)
 }
+
+// Tao 0.38's GTK configure callback reports physical Resized events, but
+// notify::scale-factor only updates the value returned by scale_factor().
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn sync_gtk_scale(input: &mut super::Input, scale: &mut f32, observed: f64) -> bool {
+    let next = observed as f32;
+    if !next.is_finite() || next <= 0. || next == *scale {
+        return false;
+    }
+    *scale = next;
+    input.dpi_changed(next);
+    true
+}
+
+#[test]
+fn gtk_resize_only_cancels_capture_on_a_new_scale() {
+    use egui::{Event, TouchDeviceId, TouchId, TouchPhase, pos2};
+    let mut input = super::Input::default();
+    let mut scale = 1.;
+    let point = pos2(80., 40.);
+    let contact = |input: &mut super::Input, phase| {
+        input.touch(TouchDeviceId(1), TouchId(7), phase, point, None)
+    };
+    for next in [2., 1.] {
+        assert!(contact(&mut input, TouchPhase::Start));
+        let same = f64::from(scale);
+        assert!(!sync_gtk_scale(&mut input, &mut scale, same));
+        assert!(contact(&mut input, TouchPhase::Move));
+        assert!(sync_gtk_scale(&mut input, &mut scale, next));
+        assert_eq!(f64::from(scale), next);
+        assert!(!contact(&mut input, TouchPhase::End));
+        let raw = input.take([800, 600], scale, 0.);
+        assert_eq!(raw.viewport().native_pixels_per_point, Some(scale));
+        assert_eq!(
+            raw.events
+                .iter()
+                .filter(|e| matches!(
+                    e,
+                    Event::Touch {
+                        phase: TouchPhase::Cancel,
+                        ..
+                    }
+                ))
+                .count(),
+            1
+        );
+    }
+    assert!(contact(&mut input, TouchPhase::Start));
+    assert!(contact(&mut input, TouchPhase::End));
+}

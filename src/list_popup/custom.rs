@@ -4,10 +4,11 @@
 
 use super::{Host, RecordedRows, fade, replay_rows, store_popup_with_input};
 use crate::{
-    Colors, SinOutEasing, Squircle,
+    Colors, OverlayMotion, OverlayTransition, Squircle,
+    dismiss::OverlayClock,
     glass_popup::{clear_transform, release_targets},
 };
-use egui::{Id, LayerId, Popup, Ui, UiBuilder, Vec2, emath::TSTransform, vec2};
+use egui::{Id, LayerId, Popup, Ui, UiBuilder, emath::TSTransform};
 use std::{hash::Hash, time::Duration};
 
 /// Custom foreground content without a menu surface or automatic outside dismissal.
@@ -38,15 +39,13 @@ pub struct PopupLayout {
     interactive: bool,
     back: bool,
     dim: bool,
-    content: [Duration; 2],
-    backdrop: Option<[Duration; 2]>,
+    motion: OverlayMotion,
+    standard_dim: bool,
 }
 
 #[derive(Default, Clone)]
 struct State {
-    since: f64,
-    leaving: bool,
-    from: Vec2,
+    clock: OverlayClock,
     rows: Option<RecordedRows>,
 }
 
@@ -60,8 +59,8 @@ impl PopupLayout {
             interactive: true,
             back: true,
             dim: true,
-            content: [200, 150].map(Duration::from_millis),
-            backdrop: None,
+            motion: OverlayMotion::default(),
+            standard_dim: true,
         }
     }
 
@@ -102,9 +101,29 @@ impl PopupLayout {
         self
     }
 
+    /// Customize all four fade curves independently. A later [Self::content_fade]
+    /// or [Self::dim_fade] resets only that layer to its standard easing.
+    ///
+    /// ```
+    /// use miuix::{OverlayMotion, OverlayTransition, PopupLayout};
+    /// use std::time::Duration;
+    /// let ms = Duration::from_millis;
+    /// let mut content = OverlayTransition::new(ms(180), ms(110), |t| t * t);
+    /// content.exit_easing = |t| t;
+    /// let popup = PopupLayout::new("notice").motion(OverlayMotion {
+    ///     content,
+    ///     dim: Some(OverlayTransition::new(ms(240), ms(90), |t| t.sqrt())),
+    /// });
+    /// ```
+    pub fn motion(mut self, motion: OverlayMotion) -> Self {
+        self.standard_dim = motion.dim.is_none();
+        self.motion = motion;
+        self
+    }
+
     /// Content uses Compose's default tween. Zero applies the change immediately.
     pub fn content_fade(mut self, enter: Duration, exit: Duration) -> Self {
-        self.content = [enter, exit];
+        self.motion.content = OverlayTransition::new(enter, exit, fade);
         self
     }
 
@@ -112,35 +131,9 @@ impl PopupLayout {
     /// With dimming off, an explicit exit duration keeps an enabled
     /// transparent blocker alive. By default it detaches immediately.
     pub fn dim_fade(mut self, enter: Duration, exit: Duration) -> Self {
-        self.backdrop = Some([enter, exit]);
+        self.motion.dim = Some(OverlayTransition::dim(enter, exit));
+        self.standard_dim = true;
         self
-    }
-
-    fn backdrop_active(&self) -> bool {
-        self.dim || (self.block && self.backdrop.is_some())
-    }
-
-    fn opacity(&self, state: &State, now: f64, animate: bool) -> Vec2 {
-        let t = |durations: [Duration; 2]| {
-            let duration = durations[usize::from(state.leaving)];
-            if !animate || duration.is_zero() {
-                1.
-            } else {
-                ((now - state.since) / duration.as_secs_f64()).clamp(0., 1.) as f32
-            }
-        };
-        let goal = f32::from(!state.leaving);
-        vec2(
-            egui::lerp(state.from.x..=goal, fade(t(self.content))),
-            if self.backdrop_active() {
-                let durations = self
-                    .backdrop
-                    .unwrap_or([300, 150].map(Duration::from_millis));
-                egui::lerp(state.from.y..=goal, SinOutEasing.transform(t(durations)))
-            } else {
-                0.
-            },
-        )
     }
 
     /// Use screen coordinates in the supplied Ui. Returns the closure's
@@ -162,8 +155,9 @@ impl PopupLayout {
         let input = LayerId::new(host.layer.order, key.with("input"));
         let now = ctx.input(|i| i.time);
         let animate = owner.style().animation_time > 0.;
+        let backdrop = self.dim || (self.block && self.motion.dim.is_some());
         let fresh = || State {
-            since: now,
+            clock: OverlayClock::new(now),
             ..Default::default()
         };
         let mut state = match ctx.data_mut(|d| d.remove_temp::<State>(key)) {
@@ -173,6 +167,17 @@ impl PopupLayout {
                 fresh()
             }
             None => return None,
+        };
+        let frame = OverlayClock::frame(ctx);
+        let sample = |clock: &mut OverlayClock| {
+            clock.sample(
+                frame,
+                self.motion,
+                now,
+                animate,
+                backdrop,
+                self.standard_dim,
+            )
         };
         if self.back {
             if !host.is_open(ctx) {
@@ -186,12 +191,12 @@ impl PopupLayout {
             host.close(ctx);
         }
         clear_transform(ctx, input);
-        if state.leaving && *visible && self.opacity(&state, now, animate) == Vec2::ZERO {
+        if state.clock.leaving && *visible && sample(&mut state.clock).finished {
             state = fresh();
         }
 
         let mut result = None;
-        if !state.leaving && *visible && bounds.is_positive() {
+        if !state.clock.leaving && *visible && bounds.is_positive() {
             ctx.set_sublayer(host.layer, input);
             let start = ctx.graphics_mut(|g| g.entry(input).next_idx().0);
             // The detached UI has no parent stack. Forward the current window
@@ -235,15 +240,14 @@ impl PopupLayout {
                 release_targets(ctx, input);
             }
         }
-        if !state.leaving && !*visible {
+        if !state.clock.leaving && !*visible {
             host.release_focus(&owner.response(), Some(input), false);
-            state.from = self.opacity(&state, now, animate);
-            state.leaving = true;
-            state.since = now;
+            let current = sample(&mut state.clock);
+            state.clock.leave(current);
         }
-        let alpha = self.opacity(&state, now, animate);
+        let alpha = sample(&mut state.clock);
         let shifted = ctx.layer_transform_to_global(input).map(|_| input);
-        if state.leaving && alpha == Vec2::ZERO {
+        if alpha.finished {
             host.close(ctx);
             if shifted.is_some() {
                 store_popup_with_input(ctx, key, None::<State>, [None; 2], shifted);
@@ -252,14 +256,14 @@ impl PopupLayout {
         }
         if bounds.is_positive() {
             let mut painter = ctx.layer_painter(host.layer).with_clip_rect(bounds);
-            if self.dim && alpha.y > 0. {
+            if self.dim && alpha.dim > 0. {
                 painter.rect_filled(
                     bounds,
                     0.,
-                    Colors::of(owner).window_dimming.gamma_multiply(alpha.y),
+                    Colors::of(owner).window_dimming.gamma_multiply(alpha.dim),
                 );
             }
-            if self.block && (!state.leaving || alpha.y > 0.) {
+            if self.block && (!state.clock.leaving || !alpha.dim_done) {
                 let blocker = Ui::new(
                     ctx.clone(),
                     key,
@@ -268,18 +272,18 @@ impl PopupLayout {
                 crate::menus::block_popup_background(&blocker, self.id, bounds);
                 host.consume_scroll(ctx);
             }
-            if alpha.x > 0.
+            if alpha.content > 0.
                 && let Some(rows) = &mut state.rows
             {
-                if state.leaving {
+                if state.clock.leaving {
                     rows.refresh(ctx);
                 }
-                painter.set_opacity(alpha.x);
+                painter.set_opacity(alpha.content);
                 let shift = TSTransform::from_translation(bounds.min - rows.host.min);
                 replay_rows(&painter, &rows.shapes, bounds, shift);
             }
         }
-        if state.leaving || alpha != vec2(1., f32::from(self.backdrop_active())) {
+        if !alpha.settled {
             ctx.request_repaint();
         }
         store_popup_with_input(ctx, key, Some(state), [None; 2], shifted);
@@ -292,7 +296,7 @@ mod tests {
     use super::*;
     use egui::{
         CentralPanel, Color32, Context, Event, Frame, Key, Modifiers, PointerButton, RawInput,
-        Rect, Sense, Shape, pos2,
+        Rect, Sense, Shape, pos2, vec2,
     };
 
     fn run(ctx: &Context, raw: RawInput, mut draw: impl FnMut(&mut Ui)) -> egui::FullOutput {
@@ -550,6 +554,41 @@ mod tests {
     }
 
     #[test]
+    fn a_custom_dim_curve_cannot_drop_the_blocker_or_reopen_early() {
+        let ctx = Context::default();
+        let draw = |time, mut open, block| {
+            let mut live = false;
+            let blocker = PopupLayout::new("plateau").id.with("dismiss");
+            let raw = RawInput {
+                time: Some(time),
+                ..Default::default()
+            };
+            let _ = run(&ctx, raw, |ui| {
+                live = PopupLayout::new("plateau")
+                    .motion(OverlayMotion {
+                        dim: Some(OverlayTransition::new(
+                            Duration::ZERO,
+                            Duration::from_millis(500),
+                            |_| 1.,
+                        )),
+                        ..Default::default()
+                    })
+                    .content_fade(Duration::ZERO, Duration::ZERO)
+                    .enable_touch_blocking(block)
+                    .show(ui, &mut open, |_| ())
+                    .is_some();
+            });
+            let blocked = ctx.viewport(|v| v.prev_pass.widgets.get(blocker).is_some());
+            (live, blocked)
+        };
+        assert_eq!(draw(0., true, true), (true, true));
+        assert_eq!(draw(0.125, false, true), (false, true));
+        assert_eq!(draw(0.25, true, true), (false, true));
+        assert_eq!(draw(0.375, true, false), (false, false));
+        assert_eq!(draw(0.625, true, true), (true, true));
+    }
+
+    #[test]
     fn content_and_backdrop_fade_separately_and_reopen_after_both() {
         let ctx = Context::default();
         let frame = |time, mut visible| {
@@ -583,6 +622,186 @@ mod tests {
         assert_eq!(frame(0.12, false), (false, [true, true]));
         assert_eq!(frame(0.34, true), (false, [false, true]));
         assert_eq!(frame(0.54, true), (true, [true, false]));
+    }
+
+    #[test]
+    fn a_queued_reopen_samples_each_curve_once_even_across_a_sizing_pass() {
+        use std::cell::Cell;
+        thread_local! {
+            static CONTENT: Cell<usize> = const { Cell::new(0) };
+            static DIM: Cell<usize> = const { Cell::new(0) };
+        }
+        let ctx = Context::default();
+        let exit = Duration::from_millis(500);
+        let motion = OverlayMotion {
+            content: OverlayTransition::new(Duration::ZERO, exit, |t| {
+                CONTENT.set(CONTENT.get() + 1);
+                t
+            }),
+            dim: Some(OverlayTransition::new(Duration::ZERO, exit, |t| {
+                DIM.set(DIM.get() + 1);
+                t
+            })),
+        };
+        let draw = |time, mut visible, retry| {
+            let raw = RawInput {
+                time,
+                ..Default::default()
+            };
+            let mut calls = 0;
+            let out = run(&ctx, raw, |ui| {
+                let _ = PopupLayout::new("notice")
+                    .motion(motion)
+                    .show(ui, &mut visible, |_| calls += 1);
+                if retry && ui.ctx().current_pass_index() == 0 {
+                    ui.ctx().request_discard("measure page");
+                }
+            });
+            if retry {
+                assert_eq!(out.platform_output.num_completed_passes, 2);
+            }
+            calls
+        };
+        assert_eq!(draw(Some(0.), true, false), 1);
+        assert_eq!(draw(Some(0.25), false, false), 0);
+        assert_eq!(draw(Some(0.5), true, true), 0);
+        assert_eq!((CONTENT.get(), DIM.get()), (1, 1));
+        // Without a supplied clock egui advances time on every sizing pass.
+        assert_eq!(draw(None, true, true), 0);
+        assert_eq!((CONTENT.get(), DIM.get()), (2, 2));
+        assert_eq!(draw(Some(0.75), true, false), 1);
+    }
+
+    #[test]
+    fn standard_dim_fades_release_blocking_and_back_when_the_sine_rounds_to_zero_opacity() {
+        let variants: [fn(PopupLayout) -> PopupLayout; 4] = [
+            |popup| popup,
+            |popup| popup.motion(OverlayMotion::default()),
+            |popup| popup.dim_fade(Duration::ZERO, Duration::from_millis(150)),
+            |popup| {
+                popup
+                    .enable_window_dim(false)
+                    .dim_fade(Duration::ZERO, Duration::from_millis(150))
+            },
+        ];
+        for configure in variants {
+            let ctx = Context::default();
+            let draw = |time, mut visible| {
+                let raw = RawInput {
+                    time: Some(time),
+                    ..Default::default()
+                };
+                let id = PopupLayout::new("default").id;
+                let _ = run(&ctx, raw, |ui| {
+                    let _ = configure(PopupLayout::new("default"))
+                        .content_fade(Duration::ZERO, Duration::ZERO)
+                        .show(ui, &mut visible, |_| ());
+                });
+                let blocked =
+                    ctx.viewport(|v| v.prev_pass.widgets.get(id.with("dismiss")).is_some());
+                (blocked, Popup::is_id_open(&ctx, id))
+            };
+            assert_eq!(draw(0., true), (true, true));
+            assert_eq!(draw(0.5, false), (true, true));
+            assert_eq!(draw(0.64, false), (true, true));
+            // The old layout used the actual f32 dim opacity as the hit guard.
+            assert_eq!(crate::SinOutEasing.transform(0.14999 / 0.15), 1.);
+            assert_eq!(draw(0.64999, false), (false, false));
+        }
+    }
+
+    #[test]
+    fn a_sizing_pass_cannot_finish_an_exit_or_reopen_before_the_next_frame() {
+        for reopen in [false, true] {
+            for retry in [false, true] {
+                let ctx = Context::default();
+                let id = PopupLayout::new("deadline").id;
+                let draw = |time, mut visible, measure| {
+                    let mut calls = 0;
+                    let raw = RawInput {
+                        time,
+                        predicted_dt: 0.02,
+                        ..Default::default()
+                    };
+                    let out = run(&ctx, raw, |ui| {
+                        let _ = PopupLayout::new("deadline")
+                            .content_fade(Duration::ZERO, Duration::ZERO)
+                            .dim_fade(Duration::ZERO, Duration::from_millis(150))
+                            .show(ui, &mut visible, |_| calls += 1);
+                        if measure && ui.ctx().current_pass_index() == 0 {
+                            ui.ctx().request_discard("remeasure sheet title");
+                        }
+                    });
+                    assert_eq!(
+                        out.platform_output.num_completed_passes,
+                        1 + usize::from(measure)
+                    );
+                    let blocked =
+                        ctx.viewport(|v| v.prev_pass.widgets.get(id.with("dismiss")).is_some());
+                    (calls, blocked, Popup::is_id_open(&ctx, id))
+                };
+                assert_eq!(draw(Some(0.), true, false), (1, true, true));
+                draw(Some(0.5), false, false);
+                draw(Some(0.62), false, false);
+                // 140 ms into a 150 ms exit. A second pass would report 160 ms.
+                assert_eq!(draw(None, reopen, retry), (0, true, true));
+                assert_eq!(
+                    draw(Some(0.7), reopen, false),
+                    (usize::from(reopen), reopen, reopen)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn first_nested_owner_hands_back_to_parent_and_scene_removal_leaves_no_input() {
+        let ctx = Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let parent = PopupLayout::new("parent").id;
+        let child = PopupLayout::new("child").id;
+        let mut outer = true;
+        let mut inner = true;
+        let escape = || RawInput {
+            events: [true, false]
+                .map(|pressed| Event::Key {
+                    key: Key::Escape,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                })
+                .to_vec(),
+            ..Default::default()
+        };
+        for (raw, top) in [(RawInput::default(), child), (escape(), parent)] {
+            let _ = run(&ctx, raw, |ui| {
+                let _ = PopupLayout::new("parent")
+                    .motion(OverlayMotion::default())
+                    .show(ui, &mut outer, |ui| {
+                        let _ = PopupLayout::new("child")
+                            .motion(OverlayMotion::default())
+                            .show(ui, &mut inner, |ui| ui.label("Child"));
+                    });
+            });
+            assert!(Popup::is_id_open(&ctx, top));
+            assert!(outer);
+            assert_eq!(inner, top == child);
+        }
+        // Navigate away without giving the parent a final hide pass.
+        let _ = run(&ctx, RawInput::default(), |_| {});
+        assert!(!Popup::is_any_open(&ctx));
+        assert!(ctx.data(|d| {
+            [parent, child]
+                .into_iter()
+                .all(|id| d.get_temp::<State>(id).is_none())
+        }));
+        outer = false;
+        let _ = run(&ctx, escape(), |ui| {
+            let hidden =
+                PopupLayout::new("parent").show(ui, &mut outer, |_| panic!("hidden content"));
+            assert!(hidden.is_none());
+            assert!(ui.input(|i| i.key_pressed(Key::Escape)));
+        });
     }
 
     #[test]

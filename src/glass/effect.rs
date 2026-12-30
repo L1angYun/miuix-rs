@@ -56,11 +56,16 @@ impl<'a> GlassNavigationBar<'a> {
         }
         .extension(if self.squircle { self.extension } else { 1. });
         let slot = ui.painter().add(Shape::Noop);
+        let target = if self.selected.is_none() {
+            GlassTarget::ActionBar(self.shadow, rtl)
+        } else {
+            GlassTarget::Bar(self.shadow, rtl)
+        };
         let front = effect
             .bar_defaults(self.backdrop_texture, fill, self.surface_alpha)
             .shape(shape)
             .stroke(self.stroke.resolve(dark))
-            .decorate_body(ui, rect, slot, GlassTarget::Bar(self.shadow, rtl));
+            .decorate_body(ui, rect, slot, target);
         // The pointer and content still need their clip at zero opacity.
         let clip = matches!(self.corners, BarCorners::Custom(_))
             .then(|| Arc::new(PreparedClip::new(&shape.contour(rect, rtl))));

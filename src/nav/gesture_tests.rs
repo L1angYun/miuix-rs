@@ -342,6 +342,149 @@ fn an_echoed_touch_lift_cannot_start_or_advance_a_swipe() {
 }
 
 #[test]
+fn custom_multi_pop_keeps_the_swipe_pivot_only_until_its_page_exits() {
+    use std::time::Duration;
+
+    static SLIDE: NavGraphicsTransition = NavGraphicsTransition {
+        motion: NavMotion {
+            programmatic: NavSettleSpec::linear(Duration::from_secs(1)),
+            ..NavMotion::DEFAULT
+        },
+        ..NavGraphicsTransition::new(|_| NavTransform::default())
+    };
+    let mut h = Host::new();
+    h.nav.push(3);
+    h.display.transition =
+        Some(NavTransition::Custom(&SLIDE).with_swipe(NavSwipeDirection::LeftToRight));
+    h.display.set_on_back(|nav| nav.pop_until(|key| *key == 1));
+    h.display.transform_with_context = Some(|_, page| {
+        let touch = page.swipe?;
+        Some(NavTransform {
+            translation_y: (touch.touch_y - touch.initial_touch_y) / page.scope.bounds.height(),
+            ..Default::default()
+        })
+    });
+    h.display.scrim_with_context = Some(|_, covered| Some(covered.swipe?.progress));
+    h.frame(0., vec![button(10., true)]);
+    let owner = h.display.current_id().unwrap();
+    let point = pos2(318., 260.);
+    h.frame(0.2, vec![Event::PointerMoved(point)]);
+    let touch = h.display.transition_context(owner).unwrap().swipe.unwrap();
+    let scrim = h.display.layers().last().unwrap().scrim;
+    assert!(scrim > 0.);
+
+    h.frame(0.4, vec![button_at(point, false)]);
+    assert_eq!(h.nav.back_stack, [1]);
+    let page = h.display.transition_context(owner).unwrap();
+    assert_eq!(page.swipe, Some(touch));
+    assert!(page.predictive.is_none());
+    let top = h.display.layers().last().unwrap();
+    assert_eq!((top.translation_y, top.scrim), (0.1, scrim));
+
+    h.frame(0.9, vec![]);
+    assert!(!h.display.contains(owner));
+    let next = h.display.layers().last().unwrap();
+    assert!(next.removing);
+    assert_eq!(next.translation_y, 0.);
+    assert!(
+        h.display
+            .transition_context(next.id)
+            .unwrap()
+            .swipe
+            .is_none()
+    );
+}
+
+#[test]
+fn contextual_graphics_return_to_the_same_entry_after_touch_and_predictive_cancel() {
+    use egui::TouchPhase::{Cancel, Move, Start};
+    // Keep the original public descriptor and policy literals usable.
+    static SLIDE: NavGraphicsTransition = NavGraphicsTransition {
+        transform: |s| NavTransform {
+            translation: (-s.relative_depth).clamp(0., 1.),
+            ..Default::default()
+        },
+        scrim: None,
+        motion: NavMotion::DEFAULT,
+        opaque_depth: 1,
+    };
+    let mut h = Host::new();
+    let slide = NavTransition::Custom(&SLIDE);
+    h.display.transition = Some(NavTransitionSpec {
+        push: slide,
+        pop: slide,
+        predictive_pop: slide,
+        swipe_dismiss: Some(NavSwipeDirection::LeftToRight),
+    });
+    h.display.transform_with_context = Some(|style, page| {
+        let drag = page.swipe?;
+        assert!(page.predictive.is_none());
+        let offset = (drag.touch_y - drag.initial_touch_y) / page.scope.bounds.height();
+        Some(NavTransform {
+            translation_y: (-page.scope.relative_depth).max(0.) * offset,
+            ..(style.transform)(page.scope)
+        })
+    });
+    h.display.scrim_with_context = Some(|_, covered| {
+        let touch = covered.predictive?;
+        assert!(covered.swipe.is_none());
+        let d = covered.scope.relative_depth.clamp(0., 1.);
+        Some(d * (1. - touch.progress * (1. - d)))
+    });
+    let touch = |phase, pos| Event::Touch {
+        device_id: egui::TouchDeviceId(1),
+        id: egui::TouchId(1),
+        phase,
+        pos,
+        force: None,
+    };
+    let down = pos2(10., 200.);
+    let moved = pos2(218., 260.);
+    h.frame(0., vec![touch(Start, down), button_at(down, true)]);
+    let id = h.display.current_id().unwrap();
+    h.frame(0.1, vec![touch(Move, moved), Event::PointerMoved(moved)]);
+    h.frame(
+        0.2,
+        vec![
+            touch(Cancel, moved),
+            button_at(moved, false),
+            Event::PointerGone,
+        ],
+    );
+    assert_eq!(h.display.driver().phase(), NavPhase::Cancel);
+    assert_eq!(h.display.layers().last().unwrap().translation_y, 0.05);
+    h.frame(0.25, vec![]);
+    let offset = h.display.layers().last().unwrap().translation_y;
+    assert!(offset > 0. && offset < 0.05);
+    h.frame(1.2, vec![]);
+    assert_eq!(h.display.layers().last().unwrap().translation_y, 0.);
+    assert_eq!(h.display.current_id(), Some(id));
+
+    let mut stream = h
+        .display
+        .begin_predictive_back_stream(&h.ctx, &h.nav)
+        .unwrap();
+    let sample = NavBackEvent {
+        progress: 0.5,
+        touch_y: 260.,
+        ..Default::default()
+    };
+    assert!(stream.progress(&mut h.display, &h.ctx, sample));
+    assert!(!stream.finish(&mut h.display, &h.ctx, &mut h.nav, false));
+    assert_eq!(h.display.layers().last().unwrap().scrim, 0.1875);
+    h.frame(1.25, vec![]);
+    let scrim = h.display.layers().last().unwrap().scrim;
+    assert!(scrim > 0.1875 && scrim < 0.5);
+    h.frame(2.2, vec![]);
+    let page = h.display.transition_context(id).unwrap();
+    assert!(page.swipe.is_none() && page.predictive.is_none());
+    assert_eq!(page.scope.phase, NavPhase::Idle);
+    assert_eq!(h.display.current_id(), Some(id));
+    assert_eq!(h.nav.back_stack, [1, 2]);
+    assert!(!h.display.blocks_input());
+}
+
+#[test]
 fn a_second_finger_that_lifts_in_the_same_packet_cancels_the_swipe() {
     use egui::TouchPhase::{End, Move, Start};
     for engaged in [false, true] {

@@ -87,6 +87,50 @@ fn shadow_uniforms_scale_lengths_once_and_keep_color_straight() {
 }
 
 #[test]
+fn shadow_uniforms_keep_faint_color_until_the_shader_premultiplies() {
+    let shadow = GlassShadow {
+        color: Color32::from_rgba_unmultiplied(255, 0, 255, 1),
+        ..GlassShadow::REGULAR
+    };
+    // Sub-byte opacity must not be rounded into a Color32 a second time.
+    let rgba = shadow.shader_uniforms(1.5, 0.25).unwrap()[1];
+    assert_eq!(rgba, [1., 0., 1., 0.25 / 255.]);
+    let off = shadow.shader_uniforms(1.5, -1.).unwrap()[1];
+    assert_eq!(off, [1., 0., 1., 0.]);
+    let clear = GlassShadow {
+        color: Color32::TRANSPARENT,
+        ..shadow
+    };
+    assert_eq!(clear.shader_uniforms(1.5, 1.).unwrap()[1], [0.; 4]);
+}
+
+#[test]
+fn shadow_uniforms_clamp_only_reach_at_the_one_pixel_threshold() {
+    let shadow = GlassShadow::REGULAR;
+    for (density, reach) in [(3. / 128., 1.), (3. / 64., 1.), (3. / 32., 2.)] {
+        let [params, color] = shadow.shader_uniforms(density, 1.).unwrap();
+        assert_eq!(params, [0., 2. * density / 3., reach, 0.5]);
+        assert_eq!(color, [0., 0., 0., 13. / 255.]);
+    }
+    for invalid in [
+        GlassShadow {
+            offset: vec2(f32::MAX, 0.),
+            ..shadow
+        },
+        GlassShadow {
+            radius: f32::NEG_INFINITY,
+            ..shadow
+        },
+        GlassShadow {
+            dispersion: f32::NAN,
+            ..shadow
+        },
+    ] {
+        assert!(invalid.shader_uniforms(6., 1.).is_none());
+    }
+}
+
+#[test]
 fn changing_a_light_moves_the_highlight_without_moving_the_geometry() {
     let rect = bounds();
     let points = GlassShape::new(16.0).contour(rect, false);

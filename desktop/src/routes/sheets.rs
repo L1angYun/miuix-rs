@@ -5,7 +5,7 @@
 use crate::{examples::group, gpu::OVERLAY_GLASS};
 use egui::{Frame, Margin, Rect, TextureId, Ui, UiBuilder, Vec2, vec2};
 use miuix::{
-    ArrowPreference, BottomSheet, Card, Colors, DropdownMenu, EdgeStroke, GlassBottomSheet,
+    ArrowPreference, BottomSheet, Card, Colors, DropdownPreference, EdgeStroke, GlassBottomSheet,
     GlassBottomSheetDefaults, GlassCard, GlassDialogButton, GlassIconButton, GlassTabRow,
     GlassTextField, IconButton, PagerGesture, PagerState, Preference, SmallTitle, Surface,
     SwitchPreference, Symbol, TextField,
@@ -166,7 +166,7 @@ impl Classic {
             ui.add_space(12.);
             settings_card(ui, |ui| {
                 ui.add(
-                    DropdownMenu::new(
+                    DropdownPreference::new(
                         "DropdownPref",
                         &mut settings.choice,
                         &["Option 1", "Option 2"],

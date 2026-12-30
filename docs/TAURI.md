@@ -9,9 +9,12 @@
 ```sh
 cargo run --locked -p miuix-desktop --example native
 cargo run --locked -p miuix-desktop --example glass
+cargo run --locked -p miuix-desktop --example runtime_shader
 ```
 
 [设置窗口](../desktop/examples/native.rs)包括昵称输入框、通知开关和系统明暗主题。[玻璃面板](../desktop/examples/glass.rs)在彩色图形上叠加背景模糊，关闭开关即可观察差异。
+
+[双色壁纸](../desktop/examples/runtime_shader.rs)用滑块调整右半张图片的着色强度。示例依赖默认的 `demo` 功能，关闭默认功能后仍可在自己的应用中使用 [WGSL 画刷](SHADERS.md)。在绘制回调中查询 `RuntimeShader::is_supported(ctx)`，`configure` 执行时渲染器尚未就绪。
 
 ## 在已有项目中使用
 
@@ -58,6 +61,7 @@ fn add_settings(app: &mut tauri::App) -> miuix_tauri::Result<()> {
 - 一次应用运行只可安装一个宿主。预留 `miuix` 和 `miuix-popup` 两个窗口名。前者是返回的带系统窗框的主窗口，后者只在原生弹层需要呈现时显示。两者共享一个 egui 上下文。安装前会拒绝非法尺寸和重名窗口。关闭后不能再次挂载，频繁打开的设置窗口可改为隐藏和显示。
 - 绘制回调在事件线程上运行。锁定的模型应先复制出当前视图需要的数据。文件处理、网络访问等耗时工作放在后台。不要在绘制中创建其他窗口、运行第二个事件循环或替换 egui 的重绘回调。
 - 在第一帧前用 `configure` 设置 egui。`system_fonts(true)` 默认开启，优先查找 `MIUIX_FONT`。要安装自己的字体，可设置 `system_fonts(false)` 并在 `configure` 中调用 `ctx.set_fonts(...)`。详见[字体选择与实测](FONTS.md)。
+- 要让首帧使用自定义缩放，在 `.attach(...)` 前加 `.configure(move |ctx| ctx.options_mut(|o| o.zoom_factor = zoom))`。`zoom` 取有限正数，类型为 `f32`。`inner_size` 仍用 Tauri 逻辑像素，绘制和指针坐标由宿主统一换算。参见[缩放与弹层检查](../tools/native-window-wake.rs)。
 - 文字复制、粘贴、鼠标光标、键盘和 Windows 输入法由原生宿主处理。打开外链需要应用自己处理。画面内容使用的是 egui 控件。调用 Tauri 的 HTML 或 CSS 样式接口不会改变它们。
 - `attach` 将初始化错误返回给调用者。运行期间发生渲染错误时，宿主清理附加窗口并调用 `on_error`。如果该窗是应用最后一个窗口，Tauri 自身的退出策略仍然生效。
 
@@ -80,7 +84,9 @@ python -B -X utf8 tools/test-native-window.py --check-only
 python -B -X utf8 tools/test-native-window.py --repeat 3
 ```
 
-[`--check-only`](../tools/test-native-window.py) 在新的 Tauri 项目中单独编译本页示例、两个应用和四个测试，不需要桌面会话。去掉该参数后，脚本还会运行四个隐藏窗口测试，需要图形适配器和桌面会话。它们分别检查[非法参数与重名窗口](../tools/native-window-reject.rs)、[宿主状态与退出策略](../tools/native-window-consumer.rs)、[后台唤醒及隐藏弹层](../tools/native-window-wake.rs)和[附加窗口销毁后的主窗口关闭策略](../tools/native-window-retire.rs)。测试不会启动浏览器。
+[`--check-only`](../tools/test-native-window.py) 在新的 Tauri 项目中编译检查本页 Rust 片段、`native`、`glass` 和四个测试，不需要桌面会话。[SDK 接入示例](../tools/native-window-consumer.rs)展示如何保留已有的 `main` 窗口并挂载 Miuix。文件中的画刷片段只做编译检查，脚本不会运行双色壁纸示例。
+
+去掉该参数后，脚本还会运行四个隐藏窗口测试，需要图形适配器和桌面会话。它们分别检查[非法参数与重名窗口](../tools/native-window-reject.rs)、[宿主状态与退出策略](../tools/native-window-consumer.rs)、[后台唤醒及隐藏弹层](../tools/native-window-wake.rs)和[附加窗口销毁后的主窗口关闭策略](../tools/native-window-retire.rs)。测试不会启动浏览器。
 
 B24 在 Windows 上用独立应用复跑两次，四项隐藏测试每次都通过。两次后台线程的立即请求均在同一毫秒内观测到，900 毫秒的延时请求分别在 886 和 885 毫秒观测到。提前量包含既有帧调度的补偿。该接口适合唤醒界面，精确定时应由应用的时钟控制。脚本对文档和两个示例只做编译检查，重复运行时只链接四个需要启动的程序。
 

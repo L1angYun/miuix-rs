@@ -87,6 +87,61 @@ fn measured_overlay_orders_the_capture_body_band_actions_and_foreground() {
 }
 
 #[test]
+fn body_can_place_the_measured_padding_inside_its_page() {
+    for glass in [false, true] {
+        let ctx = context();
+        let mut open = true;
+        let mut frame = |overlay, extra, place_inset| {
+            let mut sample = None;
+            let _ = ctx.run(input(vec![]), |ctx| {
+                let header = |ui: &mut Ui| ui.add_space(extra);
+                let body = |ui: &mut Ui, top: f32| {
+                    let viewport = BottomSheet::body_viewport(ui).unwrap();
+                    let origin = ui.cursor().min.y;
+                    if place_inset {
+                        ui.add_space(top);
+                    }
+                    let (_, item) = ui.allocate_space(vec2(20., 100.));
+                    (top, origin, item.top(), viewport.top())
+                };
+                let output = if glass {
+                    crate::GlassBottomSheet::new("padding")
+                        .progressive_blur(overlay)
+                        .inside_margin(egui::Vec2::ZERO)
+                        .body_scroll_id(0)
+                        .header_bottom_content(header)
+                        .show_with_padding(ctx, &mut open, body)
+                } else {
+                    BottomSheet::new("padding")
+                        .overlay_header(overlay)
+                        .inside_margin(egui::Vec2::ZERO)
+                        .body_scroll_id(0)
+                        .header_bottom_content(header)
+                        .show_with_padding(ctx, &mut open, body)
+                };
+                sample = Some((output.rect.unwrap(), output.inner.unwrap()));
+            });
+            sample.unwrap()
+        };
+        for (overlay, extra, place_inset) in [
+            (true, 10., true),
+            (true, 28., true),
+            (true, 28., false),
+            (false, 28., true),
+        ] {
+            frame(overlay, extra, place_inset);
+            let (panel, (top, origin, item, scroll)) = frame(overlay, extra, place_inset);
+            let height = 24. + extra;
+            assert_eq!(top, if overlay { height } else { 0. });
+            assert_eq!(origin, panel.top() + if overlay { 0. } else { height });
+            assert_eq!(item, origin + if place_inset { top } else { 0. });
+            assert_eq!(panel.bottom(), item + 100.);
+            assert_eq!(scroll, 0.);
+        }
+    }
+}
+
+#[test]
 fn overlay_scroll_reading_tracks_wheel_and_supports_external_values_without_moving_the_body() {
     let ctx = context();
     let mut open = true;

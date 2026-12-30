@@ -274,22 +274,30 @@ impl Pages {
         let Some(response) = result else {
             return false;
         };
-        // TextEdit and ScrollArea resolve the live offset after the header.
-        // Repaint this pass only when one of the header's two targets changes.
+        // Suggestion and Clear clicks arrive after TextEdit laid out the old
+        // value. Rebuild the editor, IME bounds and results together on release.
+        // Scroll alone only needs another pass when a header target changes.
         let material = |offset: f32| {
             (
                 offset * ctx.pixels_per_point() > 0.5,
                 self.blur_icons && offset > MATERIAL_THRESHOLD,
             )
         };
-        if open && material(previous_offset) != material(self.search_offset) {
-            ctx.request_discard("Apply the current icon result offset to the search header");
+        if open
+            && (response.inner.is_some()
+                || response.clear.as_ref().is_some_and(egui::Response::clicked)
+                || material(previous_offset) != material(self.search_offset))
+        {
+            ctx.request_discard("Synchronize icon search results and editor");
             if !ctx.will_discard() {
                 ctx.request_repaint();
             }
         }
         if open && let Some(word) = response.inner {
             word.clone_into(&mut self.query);
+            // The replacement list starts at zero. Let the retry draw its
+            // header at that offset without requesting a third layout pass.
+            self.search_offset = 0.;
             let id = response.field.id;
             let mut state = TextEdit::load_state(ctx, id).unwrap_or_default();
             state
@@ -299,9 +307,6 @@ impl Pages {
                 )));
             TextEdit::store_state(ctx, id, state);
             response.field.request_focus();
-            if !ctx.will_discard() {
-                ctx.request_repaint();
-            }
         }
         true
     }
@@ -387,10 +392,13 @@ impl Pages {
                     let symbol = self.matches[i];
                     (symbol.name(), Some(symbol))
                 };
-                // Keep widget storage bounded by the row slots, not by the
-                // number of distinct queries typed over the page lifetime.
+                // Text-only suggestions have no leading slot. Reusing their
+                // measured height for an icon would require another layout
+                // pass on selection. Keep two bounded sets of row IDs.
                 if ui
-                    .push_id(i, |ui| row(ui, title, icon, self.weight, fallback, active))
+                    .push_id((suggestions, i), |ui| {
+                        row(ui, title, icon, self.weight, fallback, active)
+                    })
                     .inner
                 {
                     hit = Some(i);

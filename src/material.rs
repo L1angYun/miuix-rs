@@ -24,7 +24,7 @@ mod overlay;
 mod regression;
 mod shader_cache;
 
-pub use shader_cache::RuntimeShaderCache;
+pub use shader_cache::{LocalRuntimeShaderCache, RuntimeShaderCache};
 
 use crate::{
     Colors, EdgeStroke, GlassColorLayer, GlassShadow, GlassShape, Palette, PressFeedbackType,
@@ -541,7 +541,11 @@ impl GlassSurface {
                 shapes.push(flat(color.gamma_multiply(self.alpha)));
             }
             match kind {
-                Kind::Floating => shapes.push(flat(p.primary.gamma_multiply(0.92 * self.alpha))),
+                // GlassFloatingActionButton replaces the third thin-glass layer.
+                // Its 92% tint replaces the primary alpha, unlike the fallback fill.
+                Kind::Floating => shapes.push(flat(
+                    p.primary.to_opaque().gamma_multiply(0.92 * self.alpha),
+                )),
                 Kind::Card => shapes.push(flat(fill.gamma_multiply(self.alpha))),
                 _ => {}
             }
