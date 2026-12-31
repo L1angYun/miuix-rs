@@ -4,6 +4,7 @@
 
 use super::{Sample, Shader};
 use egui::{ColorImage, Vec2, vec2};
+use std::ops::Range;
 
 // The source shader's fixed Vogel disc, in units of the wide radius.
 const DISC: [(f32, f32); 25] = [
@@ -128,5 +129,73 @@ impl Shader {
             }
         }
         self.tint_from(self.backdrop(image, local))
+    }
+
+    /// Whether `glass_tint` averages the wide disc instead of falling back to
+    /// the local backdrop.
+    pub(super) fn uses_wide_disc(&self) -> bool {
+        self.collapse < 1.0 && self.wide_radius.min_elem() > 0.5
+    }
+
+    /// Sample the wide tint on a regular grid covering the patch `x`/`y` texel
+    /// ranges. Node `(0, 0)` is the center of the first texel.
+    pub(super) fn tint_map(
+        &self,
+        image: &ColorImage,
+        x: Range<usize>,
+        y: Range<usize>,
+        step: f32,
+    ) -> TintMap {
+        let step = step.max(1.0);
+        let cols = ((x.end - x.start - 1) as f32 / step).ceil() as usize + 1;
+        let rows = ((y.end - y.start - 1) as f32 / step).ceil() as usize + 1;
+        let origin = vec2(x.start as f32 + 0.5, y.start as f32 + 0.5);
+        let mut values = Vec::with_capacity(cols * rows);
+        for row in 0..rows {
+            for col in 0..cols {
+                let node = origin + vec2(col as f32 * step, row as f32 * step);
+                values.push(self.glass_tint(image, node - self.origin));
+            }
+        }
+        TintMap {
+            origin,
+            step,
+            cols,
+            rows,
+            values,
+        }
+    }
+}
+
+/// A coarse grid of the wide-radius tint over the shaded patch.
+///
+/// `glass_tint` averages a 25-tap disc with a radius of roughly a hundred
+/// texels, so the result changes slowly across a panel. Building that average
+/// once per grid node and interpolating between nodes looks the same while
+/// avoiding the disc resampling that dominates the shader's cost on wide
+/// surfaces such as a dock.
+pub(super) struct TintMap {
+    origin: Vec2,
+    step: f32,
+    cols: usize,
+    rows: usize,
+    values: Vec<Sample>,
+}
+
+impl TintMap {
+    /// Bilinearly interpolate the tint at a layer texel coordinate.
+    pub(super) fn sample(&self, coord: Vec2) -> Sample {
+        let fx = ((coord.x - self.origin.x) / self.step).clamp(0.0, (self.cols - 1) as f32);
+        let fy = ((coord.y - self.origin.y) / self.step).clamp(0.0, (self.rows - 1) as f32);
+        let x0 = fx.floor() as usize;
+        let y0 = fy.floor() as usize;
+        let x1 = (x0 + 1).min(self.cols - 1);
+        let y1 = (y0 + 1).min(self.rows - 1);
+        let tx = fx - x0 as f32;
+        let ty = fy - y0 as f32;
+        let at = |x: usize, y: usize| self.values[y * self.cols + x];
+        let top = at(x0, y0).mix(at(x1, y0), tx);
+        let bottom = at(x0, y1).mix(at(x1, y1), tx);
+        top.mix(bottom, ty)
     }
 }

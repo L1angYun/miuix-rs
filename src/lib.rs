@@ -61,6 +61,8 @@ pub mod pager;
 pub mod pickers;
 pub mod preferences;
 mod presented;
+mod generated_textures;
+pub use generated_textures::generated_texture_images;
 pub mod press_feedback;
 pub mod ranges;
 mod recorded_text;

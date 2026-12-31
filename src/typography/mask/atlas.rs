@@ -102,6 +102,7 @@ struct Page {
     shelf: Shelf,
     pending: Vec<Upload>,
     fresh: bool,
+    cpu: Arc<ColorImage>,
     // Hold a weak face reference so its address cannot be reused while a
     // stale key still refers to the allocation.
     entries: HashMap<Key, (Weak<FontData>, Tile)>,
@@ -298,34 +299,39 @@ impl Page {
             for upload in self.pending.drain(..) {
                 upload.copy_into(&mut full, [0; 2]);
             }
+            self.cpu = Arc::new(full.clone());
             self.image.set(full, TextureOptions::LINEAR);
             self.fresh = false;
-            return;
-        }
-        // Each shelf is filled from left to right. No other live glyph
-        // can occupy the padding between adjacent newly appended masks.
-        let mut uploads = self.pending.drain(..).peekable();
-        while let Some(start) = uploads.next() {
-            let [x, y] = start.pos;
-            if uploads.peek().is_none_or(|a| a.pos[1] != y) {
+        } else {
+            crate::generated_textures::take(self.image.id());
+            // Each shelf is filled from left to right. No other live glyph
+            // can occupy the padding between adjacent newly appended masks.
+            let mut uploads = self.pending.drain(..).peekable();
+            while let Some(start) = uploads.next() {
+                let [x, y] = start.pos;
+                if uploads.peek().is_none_or(|a| a.pos[1] != y) {
+                    start.copy_into(Arc::make_mut(&mut self.cpu), [0; 2]);
+                    self.image
+                        .set_partial(start.pos, start.bitmap, TextureOptions::LINEAR);
+                    continue;
+                }
+                let mut row = vec![start];
+                while uploads.peek().is_some_and(|a| a.pos[1] == y) {
+                    row.push(uploads.next().unwrap());
+                }
+                let last = row.last().unwrap();
+                let width = last.pos[0] - x + last.bitmap.width();
+                let height = row.iter().map(|a| a.bitmap.height()).max().unwrap();
+                let mut strip = ColorImage::filled([width, height], Color32::TRANSPARENT);
+                for upload in row {
+                    upload.copy_into(&mut strip, [x, y]);
+                    upload.copy_into(Arc::make_mut(&mut self.cpu), [0; 2]);
+                }
                 self.image
-                    .set_partial(start.pos, start.bitmap, TextureOptions::LINEAR);
-                continue;
+                    .set_partial([x, y], strip, TextureOptions::LINEAR);
             }
-            let mut row = vec![start];
-            while uploads.peek().is_some_and(|a| a.pos[1] == y) {
-                row.push(uploads.next().unwrap());
-            }
-            let last = row.last().unwrap();
-            let width = last.pos[0] - x + last.bitmap.width();
-            let height = row.iter().map(|a| a.bitmap.height()).max().unwrap();
-            let mut strip = ColorImage::filled([width, height], Color32::TRANSPARENT);
-            for upload in row {
-                upload.copy_into(&mut strip, [x, y]);
-            }
-            self.image
-                .set_partial([x, y], strip, TextureOptions::LINEAR);
         }
+        crate::generated_textures::remember_arc(self.image.id(), self.cpu.clone());
     }
 }
 
@@ -455,6 +461,7 @@ impl Atlas {
             image: TextureHandle::new(r.manager.clone(), id),
             pending: Vec::new(),
             fresh: true,
+            cpu: Arc::new(ColorImage::filled([1; 2], Color32::TRANSPARENT)),
             shelf,
             entries: HashMap::new(),
             last_use: self.pass,

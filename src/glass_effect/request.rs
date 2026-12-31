@@ -265,11 +265,53 @@ impl StyledGlassMaterialRequest {
         source: &LayerBackdrop,
         output: &mut Option<TextureHandle>,
     ) -> Option<TextureId> {
+        self.texture_with(ui, source, output, |_| None)
+    }
+
+    /// Like [Self::texture], resolving recorded image textures from the host's
+    /// CPU images. Use this when the recorded layer contains album art or other
+    /// non-atlas textures that the software renderer must sample. A missing
+    /// texture returns `None` so the caller can fall back.
+    pub fn texture_with<'t>(
+        &self,
+        ui: &Ui,
+        source: &LayerBackdrop,
+        output: &mut Option<TextureHandle>,
+        texture: impl FnMut(TextureId) -> Option<&'t ColorImage>,
+    ) -> Option<TextureId> {
+        self.texture_with_at_density(ui, source, output, texture, 1.0)
+    }
+
+    /// Like [Self::texture_with], but renders the software backdrop at a
+    /// fraction of the display density and lets bilinear sampling stretch it
+    /// back over the same screen rectangle. The blur, edge widths and
+    /// refraction are all expressed in the reduced density, so the silhouette
+    /// and optical proportions stay the same while the CPU cost falls with the
+    /// square of `scale`. `scale` outside `(0, 1]` is treated as `1`.
+    pub fn texture_with_at_density<'t>(
+        &self,
+        ui: &Ui,
+        source: &LayerBackdrop,
+        output: &mut Option<TextureHandle>,
+        texture: impl FnMut(TextureId) -> Option<&'t ColorImage>,
+        scale: f32,
+    ) -> Option<TextureId> {
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale.min(1.0)
+        } else {
+            1.0
+        };
+        let mut panel = *self;
+        panel.request.pixels_per_point *= scale;
         // A hit still requires a visible recording in this pass. Defer even
         // constructing the blur pass list until after the comparison.
         source.sample(ui, self.request.rect, &BackdropEffects::new(), |sample| {
+            let sample = BackdropSample {
+                pixels_per_point: sample.pixels_per_point * scale,
+                ..sample
+            };
             let ctx = sample.ctx;
-            let inputs = Inputs::new(*self, &sample);
+            let inputs = Inputs::new(panel, &sample);
             let atlas = ctx.fonts(|fonts| fonts.texture_atlas());
             let key = Id::new("miuix.glass.software");
             let old = output.as_ref().map(TextureHandle::id);
@@ -287,10 +329,37 @@ impl StyledGlassMaterialRequest {
                         return false;
                     };
                     let entry = &cache[index];
-                    if entry.inputs != inputs
-                        || entry.atlas.as_ptr() != Arc::as_ptr(&atlas)
-                        || entry.commands.as_ref() != sample.shapes
-                    {
+                    if entry.inputs.panel != inputs.panel {
+                        return false;
+                    }
+                    if entry.inputs.viewport != inputs.viewport {
+                        return false;
+                    }
+                    if entry.inputs.source != inputs.source {
+                        return false;
+                    }
+                    if entry.inputs.to_consumer != inputs.to_consumer {
+                        return false;
+                    }
+                    if entry.inputs.source_rect != inputs.source_rect {
+                        return false;
+                    }
+                    if entry.inputs.screen != inputs.screen {
+                        return false;
+                    }
+                    if entry.inputs.density != inputs.density {
+                        return false;
+                    }
+                    if entry.inputs.texture_limit != inputs.texture_limit {
+                        return false;
+                    }
+                    if entry.inputs.tessellation != inputs.tessellation {
+                        return false;
+                    }
+                    if entry.atlas.as_ptr() != Arc::as_ptr(&atlas) {
+                        return false;
+                    }
+                    if entry.commands.as_ref() != sample.shapes {
                         return false;
                     }
                     cache[index..].rotate_left(1);
@@ -300,13 +369,20 @@ impl StyledGlassMaterialRequest {
                 return Some(id);
             }
             let shapes = sample.shapes;
-            let image = self.render_sample(sample, |_| None)?;
+            let image = panel.render_sample(sample, texture)?;
             // A retained copy of the old handle (e.g. an exiting menu) must
             // keep its own pixels when the source or optics have changed.
-            let id = output
-                .insert(ctx.load_texture("miuix.glass", image, TextureOptions::LINEAR))
-                .id();
-            if cacheable(shapes) {
+            // Keep the CPU copy too: a glass surface painted behind another
+            // software-sampled surface (e.g. panels above the dock) must be
+            // readable by the backdrop rasterizer, which only sees host images.
+            let handle = ctx.load_texture("miuix.glass", image.clone(), TextureOptions::LINEAR);
+            crate::generated_textures::remember(handle.id(), image);
+            let id = output.insert(handle).id();
+            // `texture_with` resolves host-provided images (album art, symbol
+            // masks). Those textures keep their ids and pixels. Text and symbol
+            // atlases append new glyphs without moving the pixels referenced
+            // here, and changed glyph references alter the recorded commands.
+            if cacheable(shapes, true) {
                 let entry = Rendering {
                     id,
                     inputs,
@@ -409,31 +485,46 @@ impl Inputs {
     }
 }
 
-fn cacheable(shapes: &[ClippedShape]) -> bool {
-    fn admit(shape: &Shape, budget: &mut usize) -> bool {
+fn cacheable(shapes: &[ClippedShape], resolved_textures: bool) -> bool {
+    fn admit(shape: &Shape, budget: &mut usize, resolved_textures: bool) -> bool {
         // Dynamic path colors and texture UVs can change their output with
-        // identical geometry. Ordinary glyphs have immutable atlas texels
-        // until egui replaces the atlas, which is checked separately.
+        // identical geometry. Host-provided images stay immutable while they
+        // keep their id, and atlas pages only append glyphs; a changed glyph
+        // reference is already part of the recorded commands.
         let bytes = match shape {
             Shape::Vec(parts) => {
                 *budget = budget.saturating_sub(size_of_val(parts.as_slice()));
-                return *budget > 0 && parts.iter().all(|part| admit(part, budget));
+                return *budget > 0
+                    && parts.iter().all(|part| admit(part, budget, resolved_textures));
             }
             Shape::Callback(_) => return false,
-            Shape::Rect(rect) => return rect.brush.is_none(),
+            Shape::Rect(rect) => {
+                if rect.brush.is_some() && !resolved_textures {
+                    return false;
+                }
+                return true;
+            }
             Shape::Path(path) if matches!(path.stroke.color, ColorMode::Solid(_)) => {
                 size_of_val(path.points.as_slice())
             }
             Shape::Path(_) => return false,
             Shape::QuadraticBezier(path) => {
-                return matches!(path.stroke.color, ColorMode::Solid(_));
+                if !matches!(path.stroke.color, ColorMode::Solid(_)) {
+                    return false;
+                }
+                return true;
             }
-            Shape::CubicBezier(path) => return matches!(path.stroke.color, ColorMode::Solid(_)),
+            Shape::CubicBezier(path) => {
+                if !matches!(path.stroke.color, ColorMode::Solid(_)) {
+                    return false;
+                }
+                return true;
+            }
             Shape::Text(text) => AllocInfo::from_galley(&text.galley).num_bytes(),
             Shape::Mesh(mesh) => {
-                if mesh.texture_id != TextureId::default()
+                if (!resolved_textures && mesh.texture_id != TextureId::default())
                     || mesh.bytes_used() > *budget
-                    || mesh.vertices.iter().any(|v| v.uv != WHITE_UV)
+                    || (!resolved_textures && mesh.vertices.iter().any(|v| v.uv != WHITE_UV))
                 {
                     return false;
                 }
@@ -445,7 +536,12 @@ fn cacheable(shapes: &[ClippedShape]) -> bool {
         *budget > 0
     }
     let mut budget = COMMAND_BUDGET.saturating_sub(size_of_val(shapes));
-    budget > 0 && shapes.iter().all(|entry| admit(&entry.shape, &mut budget))
+    if budget == 0 {
+        return false;
+    }
+    shapes
+        .iter()
+        .all(|entry| admit(&entry.shape, &mut budget, resolved_textures))
 }
 
 /// Shared final noise pass for host captures without a glass material.

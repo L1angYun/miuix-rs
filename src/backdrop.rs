@@ -246,12 +246,30 @@ impl LayerBackdrop {
                         return None;
                     }
                     let clip_rect = entry.clip_rect.intersect(bounds);
-                    (clip_rect.is_positive() && !matches!(entry.shape, Shape::Noop)).then(|| {
-                        ClippedShape {
+                    // A clipped shape paints nothing when its visible bounds
+                    // miss the captured area, yet a layer's clip rect usually
+                    // spans the whole page. Keeping such shapes (notably a
+                    // paint callback above the backdrop) would block software
+                    // backdrop caching even though sampling never draws it.
+                    let intersects = entry
+                        .shape
+                        .visual_bounding_rect()
+                        .expand(1.0)
+                        .intersect(bounds)
+                        .is_positive();
+                    // Paint callbacks are GPU-only: the software rasterizer
+                    // cannot draw them and would fail the whole sample. Leave
+                    // them out of the recording so glass that overlaps an
+                    // animated GPU visual can still blur the rest of the page.
+                    let callback = matches!(entry.shape, Shape::Callback(_));
+                    (clip_rect.is_positive()
+                        && intersects
+                        && !callback
+                        && !matches!(entry.shape, Shape::Noop))
+                        .then(|| ClippedShape {
                             clip_rect,
                             shape: entry.shape.clone(),
-                        }
-                    })
+                        })
                 }));
             }
         });

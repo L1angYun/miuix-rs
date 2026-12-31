@@ -18,6 +18,9 @@ pub use contour::GlassSilhouette;
 use contour::{edge_curve, edge_slope};
 use egui::{Color32, ColorImage, Rect, Vec2, pos2, vec2};
 
+/// Grid step, in layer texels, for the wide tint field.
+const TINT_GRID_STEP: f32 = 8.0;
+
 struct Shader {
     shape: GlassSilhouette,
     origin: Vec2,
@@ -123,6 +126,17 @@ impl Shader {
             return Color32::TRANSPARENT;
         }
         let tint = constant_tint.unwrap_or_else(|| self.glass_tint(image, local));
+        self.lit(image, coord, local, distance, tint)
+    }
+
+    fn lit(
+        &self,
+        image: &ColorImage,
+        coord: Vec2,
+        local: Vec2,
+        distance: f32,
+        tint: Sample,
+    ) -> Color32 {
         let mut material = if -distance >= self.style.edge.width {
             // The flat interior needs no normal, depth profile or rays.
             self.grade(self.backdrop(image, local), tint, local.y)
@@ -213,13 +227,62 @@ pub(super) fn shade(
     // Rays may cross the entire source. Leave it untouched while computing
     // only the visible output patch, with no full-screen copy or retained cache.
     let constant_tint = shader.constant_tint(image);
-    let mut patch = Vec::with_capacity(x.len() * y.len());
-    for row in y.clone() {
-        for col in x.clone() {
-            patch.push(shader.pixel(image, coord(col, row), constant_tint));
+    // `glass_tint` averages a 25-tap disc with a radius of about a hundred
+    // texels, so it varies slowly across a panel. Build it once per grid node
+    // and interpolate between nodes instead of resampling the disc for every
+    // texel; this keeps the wide tint and removes the bulk of the cost on
+    // wide surfaces such as a dock.
+    let tint_map = (constant_tint.is_none() && shader.uses_wide_disc())
+        .then(|| shader.tint_map(image, x.clone(), y.clone(), TINT_GRID_STEP));
+    let cols = x.len();
+    let rows = y.len();
+    let y_start = y.start;
+    let mut patch = vec![Color32::TRANSPARENT; cols * rows];
+    // Every row only reads the blurred source, so the visible patch can be
+    // shaded in parallel. A wide dock spans tens of thousands of pixels and
+    // would otherwise block the UI thread for tens of milliseconds per frame.
+    let workers = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1)
+        .min((cols * rows / 2048).max(1))
+        .min(rows)
+        .min(16);
+    let lit = |at: Vec2| {
+        if let Some(tint) = constant_tint {
+            return shader.pixel(image, at, Some(tint));
         }
+        if let Some(map) = &tint_map {
+            let local = at - shader.origin;
+            let distance = shader.shape.distance(local);
+            if distance >= shader.overspill {
+                return Color32::TRANSPARENT;
+            }
+            return shader.lit(image, at, local, distance, map.sample(at));
+        }
+        shader.pixel(image, at, None)
+    };
+    let compute = |first_row: usize, out: &mut [Color32]| {
+        for (offset, line) in out.chunks_exact_mut(cols).enumerate() {
+            let row = y_start + first_row + offset;
+            for (col, pixel) in x.clone().zip(line) {
+                *pixel = lit(coord(col, row));
+            }
+        }
+    };
+    if workers <= 1 {
+        compute(0, &mut patch);
+    } else {
+        let per_job = rows.div_ceil(workers);
+        std::thread::scope(|scope| {
+            let mut first_row = 0;
+            for chunk in patch.chunks_mut(per_job * cols) {
+                let start_row = first_row;
+                first_row += chunk.len() / cols;
+                scope.spawn(move || compute(start_row, chunk));
+            }
+        });
     }
-    for (row, pixels) in y.zip(patch.chunks_exact(x.len())) {
+    for (row, pixels) in y.zip(patch.chunks_exact(cols)) {
         image.pixels[row * width + x.start..row * width + x.end].copy_from_slice(pixels);
     }
     Some(area)

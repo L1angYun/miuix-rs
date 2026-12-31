@@ -219,11 +219,10 @@ impl SymbolRef<'_> {
         // Rasterization and load_texture must run outside the context lock.
         let (texture, footprint) = pending.get_or_init(|| {
             let (image, footprint) = self.rasterize_bounds(dims, extent, weight, max, coverage);
-            let texture = ctx.load_texture(
-                format!("miuix::{}@{dims:?}/{weight}", self.name()),
-                image,
-                TextureOptions::LINEAR,
-            );
+            let name = format!("miuix::{}@{dims:?}/{weight}", self.name());
+            let texture =
+                ctx.load_texture(name, image.clone(), TextureOptions::LINEAR);
+            crate::generated_textures::remember(texture.id(), image);
             (texture, footprint)
         });
         // The first draw does not need a second lock to store its quad.
