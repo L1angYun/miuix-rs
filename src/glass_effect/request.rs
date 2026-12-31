@@ -236,6 +236,18 @@ impl StyledGlassMaterialRequest {
         sample: BackdropSample<'_>,
         texture: impl FnMut(TextureId) -> Option<&'t ColorImage>,
     ) -> Option<ColorImage> {
+        let panel = *self;
+        Some(
+            self.capture_sample(sample, texture)?
+                .finish(|region, origin| panel.render_region(region, origin.to_vec2())),
+        )
+    }
+
+    fn capture_sample<'t>(
+        &self,
+        sample: BackdropSample<'_>,
+        texture: impl FnMut(TextureId) -> Option<&'t ColorImage>,
+    ) -> Option<crate::backdrop::PendingBackdrop> {
         let panel = &self.request;
         let effects = BackdropEffects::new().blur(Vec2::splat(panel.material.blur_radius_px(1.0)));
         // Test visibility against the panel first. Only shading needs the
@@ -250,9 +262,7 @@ impl StyledGlassMaterialRequest {
             rect,
             ..sample
         }
-        .image_with_filter(texture, |region, origin| {
-            self.render_region(region, origin.to_vec2());
-        })
+        .pending_image_with(texture)
     }
 
     /// Render into a dedicated, caller-retained texture slot. Pass the same
@@ -417,6 +427,51 @@ impl StyledGlassMaterialRequest {
         } else {
             panel.apply_colors(image, panel.noise_coefficient);
         }
+    }
+
+    /// Capture the software backdrop at a reduced density without running the
+    /// blur or optics. Finish it with [PendingGlass::render] on any thread, then
+    /// upload the returned image on the UI thread. This lets a surface refine
+    /// to full quality without stalling its frame.
+    pub fn pending_at_density<'t>(
+        &self,
+        ui: &Ui,
+        source: &LayerBackdrop,
+        texture: impl FnMut(TextureId) -> Option<&'t ColorImage>,
+        scale: f32,
+    ) -> Option<PendingGlass> {
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale.min(1.0)
+        } else {
+            1.0
+        };
+        let mut panel = *self;
+        panel.request.pixels_per_point *= scale;
+        source.sample(ui, self.request.rect, &BackdropEffects::new(), |sample| {
+            let sample = BackdropSample {
+                pixels_per_point: sample.pixels_per_point * scale,
+                ..sample
+            };
+            let pending = panel.capture_sample(sample, texture)?;
+            Some(PendingGlass { panel, pending })
+        })
+    }
+}
+
+/// A captured glass surface whose blur and optics have not run yet.
+/// See [StyledGlassMaterialRequest::pending_at_density].
+pub struct PendingGlass {
+    panel: StyledGlassMaterialRequest,
+    pending: crate::backdrop::PendingBackdrop,
+}
+
+impl PendingGlass {
+    /// Run blur, colour blending, refraction and dithering on any thread. The
+    /// result is a screen-sized image suitable for `Context::load_texture`.
+    pub fn render(self) -> ColorImage {
+        let panel = self.panel;
+        self.pending
+            .finish(|region, origin| panel.render_region(region, origin.to_vec2()))
     }
 }
 

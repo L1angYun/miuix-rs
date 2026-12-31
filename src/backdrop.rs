@@ -43,6 +43,7 @@ mod software;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use software::PendingBackdrop;
 pub use affine::{BackdropQuad, BackdropTransform};
 pub use capabilities::{
     RenderAdapter, RenderCapabilities, RenderDevice, RenderTarget, is_render_effect_supported,

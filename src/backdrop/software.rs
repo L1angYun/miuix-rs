@@ -10,6 +10,39 @@ use egui::{
     pos2, vec2,
 };
 
+/// A captured backdrop region whose filter has not run yet. It owns plain
+/// image data, so the blur and glass optics can run on another thread before
+/// the result is padded into a screen-sized image.
+pub(crate) struct PendingBackdrop {
+    region: ColorImage,
+    bounds: Rect,
+    full: bool,
+    screen_size: [usize; 2],
+}
+
+impl PendingBackdrop {
+    /// Run the filter on any thread, then pad the result into a screen-sized
+    /// image suitable for `Context::load_texture`.
+    pub(crate) fn finish(mut self, filter: impl FnOnce(&mut ColorImage, Pos2)) -> ColorImage {
+        filter(&mut self.region, self.bounds.min);
+        if self.full {
+            return self.region;
+        }
+        let mut image = ColorImage::filled(self.screen_size, Color32::TRANSPARENT);
+        for (y, row) in self
+            .region
+            .pixels
+            .chunks_exact(self.region.width())
+            .enumerate()
+        {
+            let offset = (self.bounds.min.y as usize + y) * image.width()
+                + self.bounds.min.x as usize;
+            image.pixels[offset..offset + row.len()].copy_from_slice(row);
+        }
+        image
+    }
+}
+
 impl BackdropSample<'_> {
     /// Render and upload a screen-space texture suitable for glass widgets.
     /// Keep the handle until all consumers have submitted their shapes.
@@ -74,6 +107,32 @@ impl BackdropSample<'_> {
             image.pixels[offset..offset + row.len()].copy_from_slice(row);
         }
         Some(image)
+    }
+
+    /// Capture the same padded region as [Self::image_with_filter] without
+    /// running its filter. The caller finishes the capture later, possibly on
+    /// another thread, so expensive optics never stall the UI frame.
+    pub(crate) fn pending_image_with<'a>(
+        &self,
+        mut texture: impl FnMut(TextureId) -> Option<&'a ColorImage>,
+    ) -> Option<PendingBackdrop> {
+        let density = self.pixels_per_point;
+        let view = self.screen_rect;
+        let screen = Rect::from_min_size(Pos2::ZERO, (view.size() * density).round());
+        let pixels = TSTransform::new(-view.min.to_vec2() * density, density);
+        let grid = PixelGrid::on_grid(self, 1., pixels, screen)?;
+        let size = grid.screen.size();
+        if size.max_elem() > grid.limit {
+            return None;
+        }
+        let (bounds, offset) = self.filter_bounds(&grid, grid.surface, self.effects.plan())?;
+        let region = self.capture_region(&grid, bounds, offset, &mut texture)?;
+        Some(PendingBackdrop {
+            region,
+            bounds,
+            full: bounds == grid.screen,
+            screen_size: [size.x as usize, size.y as usize],
+        })
     }
 
     pub(super) fn filter_bounds(
