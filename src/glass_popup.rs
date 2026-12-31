@@ -364,7 +364,7 @@ impl Reveal {
         if self.dropdown {
             // GlassDropdownPopup's lifetime is tied to raw arc bounds,
             // independent of the position, opacity and predictive back.
-            self.progress <= 0.0001
+            self.progress <= 0.001
         } else {
             self.transform
                 .as_ref()

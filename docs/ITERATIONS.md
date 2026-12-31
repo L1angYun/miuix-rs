@@ -490,6 +490,14 @@ Windows 工作区常规测试 2,777 项通过，GPU 测试单独运行 66 项通
 
 本轮只收尾高刷滚轮的浮点边界，未合入 69 批次的并行试验补丁。
 
+## B30 弹层焦点、下拉重开与标签裁剪
+
+同步 [ad63f88](https://github.com/compose-miuix-ui/miuix/commit/ad63f881c6547314f27bc21d560d100b6c9439ee)、[14a5fe7](https://github.com/compose-miuix-ui/miuix/commit/14a5fe7c8f897f65f3041bc3348b19a1b7fc89cd) 与 [beb6888](https://github.com/compose-miuix-ui/miuix/commit/beb68883977921d86466cf82f892ff82ee682257)；上游 [f68fd9f](https://github.com/compose-miuix-ui/miuix/commit/f68fd9fbecbdcad401f540a546d32298a73b6cc1) 仅更新圆角指南，已在 B28 记录。
+
+| 序号 | 核对项 | 结果 |
+| --- | --- | --- |
+| 310 | [标签页、弹层与输入法](OVERLAYS.md) | TabRow 仅轮廓样式按用户圆角裁切滚动内容；关闭不持有焦点的叠加对话框不再隐藏外层输入法和焦点；玻璃下拉以原始圆角 0.001 阈值结束并保留已打开锁存。补充快速连点、双击重开、条件重挂、退场动画与 IME 焦点回归 |
+
 ## 如何复测
 
 按[发布版命令](PORTING.md#复现)执行静态回归，再用[桌面原版](DESKTOP.md)生成同帧截图，并[回放手势](GESTURES.md)。原生窗口冒烟测试单独运行，输入法候选框、实体触摸惯性和设备上的滚动体验仍需实机复核。像素和手势的结论只适用于文中列出的场景。

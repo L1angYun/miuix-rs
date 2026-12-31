@@ -677,6 +677,7 @@ impl Widget for TabRow<'_> {
             ui.painter()
                 .rect_filled(surface, 0., colors.background_color);
         }
+        let clip_first = ui.painter().add(egui::Shape::Noop);
         let draw_indicator = |list: &Ui, area: Rect, strip: Rect, position: f32| {
             let left = layout.indicator_left(area, view, position);
             let indicator = Rect::from_min_size(
@@ -707,6 +708,12 @@ impl Widget for TabRow<'_> {
                     surface_bounds(view, density, platform),
                     *self.selected as f32,
                 );
+            }
+            let clip = (self.contour && layout.radius > 0. && view.is_positive())
+                .then(|| corners.points(view, layout.radius));
+            if let Some(clip) = clip {
+                crate::material::clip::PreparedClip::new(&clip)
+                    .children_preserving_contained(ui, clip_first, view);
             }
             return response;
         }
@@ -965,6 +972,12 @@ impl Widget for TabRow<'_> {
             }
         } else {
             draw(&mut row);
+        }
+        let clip = (self.contour && layout.radius > 0. && view.is_positive())
+            .then(|| corners.points(view, layout.radius));
+        if let Some(clip) = clip {
+            crate::material::clip::PreparedClip::new(&clip)
+                .children_preserving_contained(ui, clip_first, view);
         }
         if let Some(list) = self.list_state {
             list.record(&state);

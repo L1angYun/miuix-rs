@@ -884,7 +884,6 @@ impl<'a> Dialog<'a> {
                 id,
                 dialog: BackLayer::live(ctx, response.layer_id).then_some(response.layer_id),
             });
-            ctx.memory_mut(|m| m.surrender_focus(id));
         }
         let b = Bounds::new(&self, ctx.screen_rect().size());
         let distance = state.picture.as_ref().map_or(b.height, |p| p.rect.height()) + b.bottom;

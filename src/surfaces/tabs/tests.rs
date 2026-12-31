@@ -15,6 +15,8 @@ struct Scene {
     contour: bool,
     indication: Option<bool>,
     style: Option<crate::MiuixIndication>,
+    colors: Option<TabRowColors>,
+    radius: Option<f32>,
     rtl: bool,
 }
 
@@ -33,6 +35,8 @@ impl Default for Scene {
             contour: true,
             indication: None,
             style: None,
+            colors: None,
+            radius: None,
             rtl: false,
         }
     }
@@ -57,6 +61,12 @@ impl Scene {
                         let mut row = TabRow::new(&mut self.selected, &LABELS)
                             .width(self.width)
                             .indication_style(self.style);
+                        if let Some(colors) = self.colors {
+                            row = row.colors(colors);
+                        }
+                        if let Some(radius) = self.radius {
+                            row = row.corner_radius(radius);
+                        }
                         if let Some(visible) = self.indication {
                             row = row.indication(visible);
                         }
@@ -700,6 +710,9 @@ fn active_and_resting_labels_use_scoped_sizes_colors_and_logical_alignment() {
                             let row = TabRow::new(&mut selected, &["A", "B"])
                                 .width(280.)
                                 .colors(colors)
+                                // Inspect the un-clipped vector text; clipping
+                                // itself is covered by the squircle regression.
+                                .corner_radius(0.)
                                 .content_alignment(Align2::LEFT_TOP);
                             id = ui.add(if contour { row } else { row.plain() }).id;
                         });
@@ -1073,4 +1086,94 @@ fn fractional_rtl_item_jumps_report_the_requested_index_at_the_boundary() {
             assert_eq!(view.first_visible_item(), Some((index, 0.)));
         }
     });
+}
+
+fn covers(shape: &Shape, color: Color32, point: egui::Pos2) -> bool {
+    match shape {
+        Shape::Mesh(mesh) => mesh.triangles().any(|tri| {
+            let vertices = tri.map(|index| mesh.vertices[index as usize]);
+            vertices.iter().all(|v| v.color == color)
+                && in_triangle(point, vertices[0].pos, vertices[1].pos, vertices[2].pos)
+        }),
+        Shape::Vec(shapes) => shapes.iter().any(|shape| covers(shape, color, point)),
+        Shape::Path(path) => path.fill == color && in_polygon(&path.points, point),
+        Shape::Rect(rect) => rect.fill == color && rect.rect.contains(point),
+        _ => false,
+    }
+}
+
+fn in_triangle(point: egui::Pos2, a: egui::Pos2, b: egui::Pos2, c: egui::Pos2) -> bool {
+    let side = |a: egui::Pos2, b: egui::Pos2, p: egui::Pos2| {
+        f64::from(b.x - a.x) * f64::from(p.y - a.y) - f64::from(b.y - a.y) * f64::from(p.x - a.x)
+    };
+    let d1 = side(a, b, point);
+    let d2 = side(b, c, point);
+    let d3 = side(c, a, point);
+    let negative = d1 < 0. || d2 < 0. || d3 < 0.;
+    let positive = d1 > 0. || d2 > 0. || d3 > 0.;
+    !(negative && positive)
+}
+
+fn in_polygon(points: &[egui::Pos2], point: egui::Pos2) -> bool {
+    let mut inside = false;
+    for (index, &a) in points.iter().enumerate() {
+        let b = points[(index + points.len() - 1) % points.len()];
+        if (a.y > point.y) != (b.y > point.y)
+            && point.x < (b.x - a.x) * (point.y - a.y) / (b.y - a.y) + a.x
+        {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
+#[test]
+fn squircle_clip_keeps_a_scrolled_indicator_inside_the_rounded_viewport() {
+    let colors = TabRowColors {
+        background_color: Color32::BLUE,
+        content_color: Color32::TRANSPARENT,
+        selected_background_color: Color32::RED,
+        selected_content_color: Color32::TRANSPARENT,
+    };
+    for contour in [true, false] {
+        for radius in [None, Some(0.)] {
+            let mut view = TabRowState::default();
+            view.scroll_to(30.);
+            let mut scene = Scene {
+                contour,
+                colors: Some(colors),
+                radius,
+                view: Some(view),
+                ..Default::default()
+            };
+            let (hit, state) = scene.frame(0., vec![]);
+            assert!((state.offset - 30.).abs() < 0.01);
+            let view = hit.rect.shrink(state.layout.inset);
+            let layout_radius = state.layout.radius;
+            let painted = |point| {
+                scene.output.shapes.iter().any(|shape| {
+                    shape.clip_rect.contains(point) && covers(&shape.shape, Color32::RED, point)
+                })
+            };
+            let corner = view.left_top() + vec2(0.5, 0.5);
+            if contour && radius.is_none() {
+                assert!(
+                    !painted(corner),
+                    "the scrolled indicator escaped the rounded corner (radius={layout_radius})"
+                );
+            } else {
+                // Upstream applies squircleClip only to TabRowWithContour,
+                // and a zero user radius opts out of the contour clip.
+                assert!(painted(corner));
+            }
+            assert!(painted(egui::pos2(
+                view.left() + layout_radius + 1.,
+                view.center().y
+            )));
+            assert!(painted(egui::pos2(
+                view.left() + 1.,
+                view.top() + layout_radius + 1.
+            )));
+        }
+    }
 }

@@ -1983,3 +1983,142 @@ fn child_viewport_row_close_releases_the_shifted_hit_map_after_one_pass() {
     let _ = ctx.run(input(), |_| {});
     assert!(ctx.layer_transform_to_global(layer).is_none());
 }
+
+#[test]
+fn dropdown_stays_alive_until_the_raw_arc_radius_reaches_one_thousandth() {
+    let mut state = Reveal {
+        dropdown: true,
+        ..Default::default()
+    };
+    state.progress = 0.001;
+    assert!(state.collapsed());
+    state.progress = 0.0005;
+    assert!(state.collapsed());
+    state.progress = 0.0001;
+    assert!(state.collapsed());
+    state.progress = 0.0015;
+    assert!(!state.collapsed());
+}
+
+#[test]
+fn rapid_clicking_across_open_and_exit_transitions_never_sticks_open() {
+    for step_ms in [16u64, 32, 48, 64, 96, 128, 160, 192, 224] {
+        let ctx = Context::default();
+        ctx.style_mut(|style| style.animation_time = 1.0);
+        let row = Cell::new(Rect::NOTHING);
+        let popup = Cell::new(Id::NULL);
+        let shown = Cell::new(false);
+        let finishes = Cell::new(0);
+        let frame = |time: f64, events: Vec<Event>| {
+            run(&ctx, time, events, |ui| {
+                let result =
+                    GlassDropdownPreference::new("Log level", &mut 0, &["Debug", "Warn", "Error"])
+                        .on_dismiss_finished(|| finishes.set(finishes.get() + 1))
+                        .show(ui);
+                row.set(result.response.rect);
+                popup.set(Popup::default_response_id(&result.response));
+                shown.set(result.expanded);
+            });
+            let id = popup.get();
+            let state = ctx.data(|d| d.get_temp::<Reveal>(super::reveal_key(&ctx, id)));
+            let live = state.as_ref().is_some_and(|state| state.open);
+            assert_eq!(
+                shown.get(),
+                live,
+                "expanded state diverged from the popup at {step_ms}ms cadence"
+            );
+            state
+        };
+        frame(0., vec![]);
+        let center = row.get().center();
+        let step = step_ms as f64 / 1000.;
+        let mut time = 0.1;
+        for _ in 0..6 {
+            frame(time, mouse(center, true));
+            frame(time + 0.001, mouse(center, false));
+            time += step;
+        }
+        assert!(!shown.get(), "six clicks must leave the row collapsed");
+        let mut settle = time;
+        for _ in 0..25 {
+            settle += 0.05;
+            frame(settle, vec![]);
+        }
+        assert!(!Popup::is_id_open(&ctx, popup.get()));
+        assert!(
+            ctx.data(|d| d.get_temp::<Reveal>(super::reveal_key(&ctx, popup.get())))
+                .is_none(),
+            "the popup must finish dismissing after the {step_ms}ms burst"
+        );
+
+        // A fresh click must reliably reopen and close it again.
+        frame(settle + 0.05, mouse(center, true));
+        frame(settle + 0.06, mouse(center, false));
+        assert!(shown.get());
+        settle += 0.06;
+        for _ in 0..25 {
+            settle += 0.05;
+            let state = frame(settle, vec![]);
+            if settle > 1.4 {
+                assert!(state.as_ref().is_some_and(|state| state.picture.is_some()));
+            }
+        }
+        let before_close = finishes.get();
+        frame(settle + 0.05, mouse(center, true));
+        frame(settle + 0.06, mouse(center, false));
+        assert!(!shown.get());
+        settle += 0.06;
+        for _ in 0..25 {
+            settle += 0.05;
+            frame(settle, vec![]);
+        }
+        assert!(
+            ctx.data(|d| d.get_temp::<Reveal>(super::reveal_key(&ctx, popup.get())))
+                .is_none(),
+            "the reopened popup must dismiss cleanly after {step_ms}ms cadence"
+        );
+        assert_eq!(finishes.get(), before_close + 1);
+    }
+}
+
+#[test]
+fn immediate_double_tap_before_the_popup_settles_can_still_reopen() {
+    let ctx = Context::default();
+    ctx.style_mut(|style| style.animation_time = 1.0);
+    let row = Cell::new(Rect::NOTHING);
+    let popup = Cell::new(Id::NULL);
+    let shown = Cell::new(false);
+    let frame = |time: f64, events: Vec<Event>| {
+        run(&ctx, time, events, |ui| {
+            let result =
+                GlassDropdownPreference::new("Log level", &mut 0, &["Debug", "Warn"]).show(ui);
+            row.set(result.response.rect);
+            popup.set(Popup::default_response_id(&result.response));
+            shown.set(result.expanded);
+        });
+    };
+    frame(0., vec![]);
+    let center = row.get().center();
+    frame(0.1, mouse(center, true));
+    frame(0.11, mouse(center, false));
+    assert!(shown.get());
+    frame(0.126, mouse(center, true));
+    frame(0.136, mouse(center, false));
+    assert!(!shown.get());
+    let mut time = 0.136;
+    for _ in 0..30 {
+        time += 0.05;
+        frame(time, vec![]);
+    }
+    assert!(
+        ctx.data(|d| d.get_temp::<Reveal>(super::reveal_key(&ctx, popup.get())))
+            .is_none()
+    );
+    frame(time + 0.05, mouse(center, true));
+    frame(time + 0.06, mouse(center, false));
+    assert!(shown.get());
+    assert!(
+        ctx.data(|d| d.get_temp::<Reveal>(super::reveal_key(&ctx, popup.get())))
+            .is_some()
+    );
+}

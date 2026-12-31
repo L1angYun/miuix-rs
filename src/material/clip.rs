@@ -58,12 +58,19 @@ fn clip_callback(mut callback: egui::PaintCallback, edges: &[Edge]) -> Option<Sh
     Some(Shape::Callback(callback))
 }
 
-pub(super) fn convex_path(mut path: Vec<Pos2>, rect: Rect) -> Option<Vec<Pos2>> {
+pub(super) fn convex_path(path: Vec<Pos2>, rect: Rect) -> Option<Vec<Pos2>> {
+    if path.iter().any(|p| !rect.contains(*p)) {
+        return None;
+    }
+    convex_outline(path)
+}
+
+fn convex_outline(mut path: Vec<Pos2>) -> Option<Vec<Pos2>> {
     path.dedup();
     if path.first() == path.last() {
         path.pop();
     }
-    if path.len() < 3 || path.iter().any(|p| !rect.contains(*p)) {
+    if path.len() < 3 {
         return None;
     }
     let origin = path[0];
@@ -134,13 +141,29 @@ fn edges(path: &[Pos2]) -> Vec<Edge> {
 }
 
 pub(crate) fn children(ui: &Ui, bg: ShapeIdx, rect: Rect, path: &[Pos2], hidden: bool) {
-    clip_range(ui, ShapeIdx(bg.0 + 1), rect, &edges(path), hidden, false);
+    clip_range(
+        ui,
+        ShapeIdx(bg.0 + 1),
+        rect,
+        &edges(path),
+        hidden,
+        false,
+        false,
+    );
 }
 
 /// A plain surface can move during a press. Preserve the stationary viewport
 /// of interior commands so the press transform can reuse it directly.
 pub(crate) fn surface(ui: &Ui, bg: ShapeIdx, rect: Rect, path: &[Pos2]) {
-    clip_range(ui, ShapeIdx(bg.0 + 1), rect, &edges(path), false, true);
+    clip_range(
+        ui,
+        ShapeIdx(bg.0 + 1),
+        rect,
+        &edges(path),
+        false,
+        true,
+        false,
+    );
 }
 
 /// Reusable half planes for a stationary convex surface.
@@ -159,7 +182,13 @@ impl PreparedClip {
 
     /// Clip commands starting with `first`, leaving earlier shadow and face draws intact.
     pub(crate) fn children(&self, ui: &Ui, first: ShapeIdx, rect: Rect) {
-        clip_range(ui, first, rect, &self.edges, false, false);
+        clip_range(ui, first, rect, &self.edges, false, false, false);
+    }
+
+    /// Like [`Self::children`], but keeps closed convex fills as vector paths:
+    /// contained paths are untouched and partially clipped ones are re-outlined.
+    pub(crate) fn children_preserving_contained(&self, ui: &Ui, first: ShapeIdx, rect: Rect) {
+        clip_range(ui, first, rect, &self.edges, false, false, true);
     }
 }
 
@@ -170,6 +199,7 @@ fn clip_range(
     edges: &[Edge],
     hidden: bool,
     keep_interior: bool,
+    preserve_contained: bool,
 ) {
     let layer = ui.layer_id();
     let mut overflow = Vec::new();
@@ -187,6 +217,41 @@ fn clip_range(
                 if hidden || edges.len() < 3 || !entry.clip_rect.is_positive() {
                     entry.shape = Shape::Noop;
                     return;
+                }
+                if preserve_contained
+                    && let Shape::Path(path) = &entry.shape
+                    && path.closed
+                    && path.fill != egui::Color32::TRANSPARENT
+                    && path.stroke.width == 0.0
+                {
+                    if path
+                        .points
+                        .iter()
+                        .all(|&p| edges.iter().all(|edge| edge.inside(p)))
+                    {
+                        return;
+                    }
+                    if let Some(outline) = convex_outline(path.points.clone()) {
+                        let fill = path.fill;
+                        let mut polygon = outline
+                            .into_iter()
+                            .map(|pos| Vertex {
+                                pos,
+                                ..Default::default()
+                            })
+                            .collect::<Vec<_>>();
+                        clip_polygon(&mut polygon, &mut Vec::new(), edges);
+                        entry.shape = if polygon.len() >= 3 {
+                            Shape::convex_polygon(
+                                polygon.into_iter().map(|vertex| vertex.pos).collect(),
+                                fill,
+                                egui::Stroke::NONE,
+                            )
+                        } else {
+                            Shape::Noop
+                        };
+                        return;
+                    }
                 }
                 // Empty frame backgrounds have the full bounds of the
                 // surface but need no extra tessellation or clipping.

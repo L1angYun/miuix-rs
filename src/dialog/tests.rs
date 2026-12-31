@@ -1875,6 +1875,130 @@ fn back_releases_only_the_focused_child_and_returns_focus_to_the_opener() {
 }
 
 #[test]
+fn closing_a_stacked_dialog_without_focus_keeps_the_outer_ime_open() {
+    let ctx = Context::default();
+    ctx.style_mut(|style| style.animation_time = 0.);
+    let outer_editor = Id::new("outer dialog editor");
+    let inner_editor = Id::new("inner dialog editor");
+    let mut outer_text = String::new();
+    let mut inner_text = String::new();
+    let mut frame = |time: f64,
+                     mut open_outer: bool,
+                     mut open_inner: bool,
+                     focus_outer: bool,
+                     focus_inner: bool| {
+        ctx.run(
+            RawInput {
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, DESKTOP)),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = Dialog::new("Outer")
+                    .id(Id::new("outer"))
+                    .window(true)
+                    .show_open(ctx, &mut open_outer, |ui| {
+                        let response = ui.add(
+                            crate::TextField::new(&mut outer_text)
+                                .id(outer_editor)
+                                .single_line(true),
+                        );
+                        if focus_outer {
+                            response.request_focus();
+                        }
+                        let _ = Dialog::new("Inner")
+                            .id(Id::new("inner"))
+                            .window(true)
+                            .show_open(ctx, &mut open_inner, |ui| {
+                                let response = ui.add(
+                                    crate::TextField::new(&mut inner_text)
+                                        .id(inner_editor)
+                                        .single_line(true),
+                                );
+                                if focus_inner {
+                                    response.request_focus();
+                                }
+                            });
+                    });
+            },
+        )
+        .platform_output
+        .ime
+        .is_some()
+    };
+
+    let _ = frame(0., true, false, true, false);
+    assert!(frame(0.5, true, false, false, false));
+    assert_eq!(ctx.memory(|m| m.focused()), Some(outer_editor));
+
+    // The nested dialog opens over a focused field in the outer dialog.
+    assert!(frame(1., true, true, false, false));
+    assert_eq!(ctx.memory(|m| m.focused()), Some(outer_editor));
+
+    // Closing it must not surrender the outer field's focus or hide the IME.
+    assert!(frame(2., true, false, false, false));
+    assert_eq!(ctx.memory(|m| m.focused()), Some(outer_editor));
+
+    // Closing the dialog that owns focus hides the IME.
+    assert!(!frame(3., false, false, false, false));
+    assert_eq!(ctx.memory(|m| m.focused()), None);
+}
+
+#[test]
+fn closing_a_stacked_dialog_that_owns_focus_hides_the_ime() {
+    let ctx = Context::default();
+    ctx.style_mut(|style| style.animation_time = 0.);
+    let outer_editor = Id::new("outer dialog editor");
+    let inner_editor = Id::new("inner dialog editor");
+    let mut outer_text = String::new();
+    let mut inner_text = String::new();
+    let mut frame = |time: f64, mut open_outer: bool, mut open_inner: bool, focus_inner: bool| {
+        ctx.run(
+            RawInput {
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, DESKTOP)),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = Dialog::new("Outer")
+                    .id(Id::new("outer"))
+                    .window(true)
+                    .show_open(ctx, &mut open_outer, |ui| {
+                        let _ = ui.add(
+                            crate::TextField::new(&mut outer_text)
+                                .id(outer_editor)
+                                .single_line(true),
+                        );
+                        let _ = Dialog::new("Inner")
+                            .id(Id::new("inner"))
+                            .window(true)
+                            .show_open(ctx, &mut open_inner, |ui| {
+                                let response = ui.add(
+                                    crate::TextField::new(&mut inner_text)
+                                        .id(inner_editor)
+                                        .single_line(true),
+                                );
+                                if focus_inner {
+                                    response.request_focus();
+                                }
+                            });
+                    });
+            },
+        )
+        .platform_output
+        .ime
+        .is_some()
+    };
+
+    let _ = frame(0., true, true, true);
+    assert!(frame(0.5, true, true, false));
+    assert_eq!(ctx.memory(|m| m.focused()), Some(inner_editor));
+
+    assert!(!frame(1., true, false, false));
+    assert_eq!(ctx.memory(|m| m.focused()), None);
+}
+
+#[test]
 fn themed_glass_and_solid_panels_share_insets_and_text_measurement() {
     use crate::typography::TextStyle;
     let render = |glass| {
