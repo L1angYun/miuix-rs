@@ -5,8 +5,8 @@
 
 use super::{Coverage, Symbol, SymbolRef};
 use egui::{
-    Color32, Context, Id, IdMap, Mesh, Rect, Shape, TextureHandle, TextureId, TextureOptions, Vec2,
-    cache::CacheTrait,
+    Color32, ColorImage, Context, Id, IdMap, Mesh, Rect, Shape, TextureHandle, TextureId,
+    TextureOptions, Vec2, cache::CacheTrait,
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -20,7 +20,14 @@ enum Geometry {
     Custom(Id),
 }
 type Key = (Geometry, Style);
-type Mask = (TextureHandle, Rect);
+struct Mask {
+    texture: TextureHandle,
+    footprint: Rect,
+    // The CPU copy is needed by software backdrops that sample this mask
+    // texture. The generated image cache is bounded, so keep it with the mask
+    // and re-register it before drawing (see `with_mask`).
+    image: Arc<ColorImage>,
+}
 
 // Bound offscreen storage across all sizes and weights in this context.
 // One 512² RGBA page in texels, plus a handle limit for tiny symbols.
@@ -61,9 +68,9 @@ impl Recent {
         }
 
         let mut budget = PIXELS;
-        self.hidden.retain(|((_, style), (_, footprint))| {
+        self.hidden.retain(|((_, style), mask)| {
             // The integer footprint includes overhang beyond the layout box.
-            let area = footprint.area() as usize;
+            let area = mask.footprint.area() as usize;
             if area > budget {
                 return false;
             }
@@ -205,8 +212,16 @@ impl SymbolRef<'_> {
                 });
                 slot.frame = slots.frame;
                 match slot.mask.get() {
-                    Some((texture, footprint)) => {
-                        Ok(render(texture.id(), *footprint, &mut slot.quad))
+                    Some(mask) => {
+                        // A hidden mask can outlive its CPU image in the
+                        // bounded generated cache. Re-register the image every
+                        // time the texture is drawn so backdrops sampled later
+                        // in this pass can resolve it again.
+                        crate::generated_textures::remember_arc(
+                            mask.texture.id(),
+                            mask.image.clone(),
+                        );
+                        Ok(render(mask.texture.id(), mask.footprint, &mut slot.quad))
                     }
                     None => Err(slot.mask.clone()),
                 }
@@ -217,15 +232,20 @@ impl SymbolRef<'_> {
             Err(pending) => pending,
         };
         // Rasterization and load_texture must run outside the context lock.
-        let (texture, footprint) = pending.get_or_init(|| {
+        let mask = pending.get_or_init(|| {
             let (image, footprint) = self.rasterize_bounds(dims, extent, weight, max, coverage);
             let name = format!("miuix::{}@{dims:?}/{weight}", self.name());
-            let texture = ctx.load_texture(name, image.clone(), TextureOptions::LINEAR);
-            crate::generated_textures::remember(texture.id(), image);
-            (texture, footprint)
+            let image = Arc::new(image);
+            let texture = ctx.load_texture(name, image.as_ref().clone(), TextureOptions::LINEAR);
+            crate::generated_textures::remember_arc(texture.id(), image.clone());
+            Mask {
+                texture,
+                footprint,
+                image,
+            }
         });
         // The first draw does not need a second lock to store its quad.
-        render(texture.id(), *footprint, &mut Quad::default())
+        render(mask.texture.id(), mask.footprint, &mut Quad::default())
     }
 }
 #[cfg(test)]
@@ -496,5 +516,50 @@ mod tests {
                 .count();
             assert!(live <= 3);
         }
+    }
+
+    #[test]
+    fn reusing_a_hidden_mask_registers_its_cpu_image_again_after_cache_eviction() {
+        let ctx = Context::default();
+        // Reserve a high Managed texture id range. Every Context starts its
+        // TextureManager ids at zero, while the generated image cache is keyed
+        // by TextureId for the whole test process, so other tests running in
+        // parallel must not share this mask's id.
+        let _reserved = (0..2048)
+            .map(|_| {
+                ctx.load_texture(
+                    "reserved",
+                    ColorImage::filled([1, 1], Color32::TRANSPARENT),
+                    TextureOptions::LINEAR,
+                )
+            })
+            .collect::<Vec<_>>();
+        let (_, first) = draw(&ctx, &[Symbol::Back, Symbol::Add], 29, REGULAR);
+        let (back, add) = (first[0], first[1]);
+        assert!(
+            crate::generated_textures::generated_texture_images().contains_key(&back)
+                && crate::generated_textures::generated_texture_images().contains_key(&add)
+        );
+
+        // Hide Add while Back keeps its style visible, so the recent cache
+        // retains Add's texture handle and CPU copy.
+        let (_, visible) = draw(&ctx, &[Symbol::Back], 29, REGULAR);
+        assert_eq!(visible, vec![back]);
+        for i in 0..=crate::generated_textures::CAPACITY as u64 {
+            crate::generated_textures::remember(
+                TextureId::User(1_000_000 + i),
+                ColorImage::filled([2, 2], Color32::TRANSPARENT),
+            );
+        }
+        let images = crate::generated_textures::generated_texture_images();
+        assert!(!images.contains_key(&back) && !images.contains_key(&add));
+
+        // Reusing the hidden mask must keep its texture id and re-register its
+        // CPU copy for backdrops sampled later in the same pass.
+        let (_, again) = draw(&ctx, &[Symbol::Back, Symbol::Add], 29, REGULAR);
+        assert_eq!(again, vec![back, add]);
+        let images = crate::generated_textures::generated_texture_images();
+        assert!(images.contains_key(&back) && images.contains_key(&add));
+        assert_eq!(images[&add].size, [29, 29]);
     }
 }

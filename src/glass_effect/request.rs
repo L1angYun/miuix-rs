@@ -372,7 +372,13 @@ impl StyledGlassMaterialRequest {
                     if entry.commands.as_ref() != sample.shapes {
                         return false;
                     }
+                    // The generated image cache is bounded. Re-register this
+                    // surface's CPU copy on every cache hit for the same reason
+                    // as retained symbol masks: another software-sampled
+                    // surface painted above it must be able to resolve it.
+                    let image = entry.image.clone();
                     cache[index..].rotate_left(1);
+                    crate::generated_textures::remember_arc(id, image);
                     true
                 })
             {
@@ -385,8 +391,13 @@ impl StyledGlassMaterialRequest {
             // Keep the CPU copy too: a glass surface painted behind another
             // software-sampled surface (e.g. panels above the dock) must be
             // readable by the backdrop rasterizer, which only sees host images.
-            let handle = ctx.load_texture("miuix.glass", image.clone(), TextureOptions::LINEAR);
-            crate::generated_textures::remember(handle.id(), image);
+            let image = Arc::new(image);
+            let handle = ctx.load_texture(
+                "miuix.glass",
+                image.as_ref().clone(),
+                TextureOptions::LINEAR,
+            );
+            crate::generated_textures::remember_arc(handle.id(), image.clone());
             let id = output.insert(handle).id();
             // `texture_with` resolves host-provided images (album art, symbol
             // masks). Those textures keep their ids and pixels. Text and symbol
@@ -395,6 +406,7 @@ impl StyledGlassMaterialRequest {
             if cacheable(shapes, true) {
                 let entry = Rendering {
                     id,
+                    image,
                     inputs,
                     atlas: Arc::downgrade(&atlas),
                     commands: Arc::from(shapes),
@@ -483,6 +495,7 @@ const COMMAND_BUDGET: usize = 128 * 1024;
 #[derive(Clone)]
 struct Rendering {
     id: TextureId,
+    image: Arc<ColorImage>,
     inputs: Inputs,
     atlas: Weak<Mutex<TextureAtlas>>,
     commands: Arc<[ClippedShape]>,
@@ -678,6 +691,60 @@ mod tests {
                             .texture(ui, &source, &mut slots[MAX_RENDERINGS])
                             .unwrap(),
                         recent
+                    );
+                });
+            },
+        );
+    }
+
+    #[test]
+    fn cached_glass_texture_registers_its_cpu_copy_again_after_cache_eviction() {
+        let screen = Rect::from_min_size(pos2(0., 0.), vec2(32., 16.));
+        let mut panel = request(screen);
+        panel.material.blur_radius = 0.;
+        let panel = panel.with_style(GlassDefaults::STYLE);
+        let _ = Context::default().run(
+            RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                // Reserve a high Managed id range so other test contexts,
+                // which start at Managed(0), cannot collide with this test's
+                // texture id in the process-global generated image cache.
+                let _reserved = (0..8192)
+                    .map(|_| {
+                        ctx.load_texture(
+                            "reserved",
+                            ColorImage::filled([1, 1], Color32::TRANSPARENT),
+                            TextureOptions::LINEAR,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    let source = LayerBackdrop::new(ui.id());
+                    source.record(ui, screen, |ui| {
+                        ui.painter().rect_filled(screen, 0, Color32::RED);
+                    });
+                    let mut slot = None;
+                    let id = panel.texture(ui, &source, &mut slot).unwrap();
+                    assert!(
+                        crate::generated_textures::generated_texture_images().contains_key(&id)
+                    );
+                    for i in 0..=crate::generated_textures::CAPACITY as u64 {
+                        crate::generated_textures::remember(
+                            TextureId::User(2_000_000 + i),
+                            ColorImage::filled([2, 2], Color32::TRANSPARENT),
+                        );
+                    }
+                    assert!(
+                        !crate::generated_textures::generated_texture_images().contains_key(&id)
+                    );
+                    // A cache hit reuses the existing texture and must put its
+                    // CPU copy back for surfaces sampled above it.
+                    assert_eq!(panel.texture(ui, &source, &mut slot), Some(id));
+                    assert!(
+                        crate::generated_textures::generated_texture_images().contains_key(&id)
                     );
                 });
             },
