@@ -35,8 +35,8 @@ impl PendingBackdrop {
             .chunks_exact(self.region.width())
             .enumerate()
         {
-            let offset = (self.bounds.min.y as usize + y) * image.width()
-                + self.bounds.min.x as usize;
+            let offset =
+                (self.bounds.min.y as usize + y) * image.width() + self.bounds.min.x as usize;
             image.pixels[offset..offset + row.len()].copy_from_slice(row);
         }
         image

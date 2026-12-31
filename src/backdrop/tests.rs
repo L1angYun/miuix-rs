@@ -1398,7 +1398,7 @@ fn large_radii_preserve_the_inactive_axis_and_blur_more_than_small_radii() {
 }
 
 #[test]
-fn font_atlas_is_rendered_and_only_overlapping_callbacks_need_a_host() {
+fn font_atlas_is_rendered_and_recordings_omit_gpu_callbacks() {
     let source = LayerBackdrop::new(Id::new("glyphs"));
     frame(&Context::default(), 2., |ui, rect| {
         let left = Rect::from_min_size(rect.min, vec2(20., 48.));
@@ -1420,7 +1420,13 @@ fn font_atlas_is_rendered_and_only_overlapping_callbacks_need_a_host() {
         let letters = source.sample(ui, left, &effects, |s| s.image()).unwrap();
         assert!(letters.pixels.iter().any(|c| c.r() > 200 && c.g() == 0));
         assert!(letters.pixels.iter().any(|c| c.a() > 0 && c.a() < 255));
-        assert!(source.sample(ui, right, &effects, |s| s.image()).is_none());
+        let right_image = source.sample(ui, right, &effects, |s| s.image()).unwrap();
+        assert!(
+            right_image
+                .pixels
+                .iter()
+                .all(|pixel| *pixel == Color32::TRANSPARENT)
+        );
         let adjacent = Rect::from_min_max(rect.min, right.left_bottom());
         let tint = BackdropEffects::new()
             .progressive_blur(Vec2::ZERO, ProgressiveBlur::LEFT)
@@ -1430,14 +1436,18 @@ fn font_atlas_is_rendered_and_only_overlapping_callbacks_need_a_host() {
         assert!(
             source
                 .sample(ui, adjacent, &spatial, |s| s.image())
-                .is_none()
+                .is_some()
         );
         let host = source
             .sample(ui, right, &effects, |s| Some(s.primitives()))
             .unwrap();
         assert!(
             host.iter()
-                .any(|p| matches!(p.primitive, egui::epaint::Primitive::Callback(_)))
+                .all(|p| !matches!(p.primitive, egui::epaint::Primitive::Callback(_)))
+        );
+        assert!(
+            host.iter()
+                .any(|p| matches!(p.primitive, egui::epaint::Primitive::Mesh(_)))
         );
     });
 }

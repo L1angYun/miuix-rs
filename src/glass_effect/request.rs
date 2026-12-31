@@ -550,7 +550,9 @@ fn cacheable(shapes: &[ClippedShape], resolved_textures: bool) -> bool {
             Shape::Vec(parts) => {
                 *budget = budget.saturating_sub(size_of_val(parts.as_slice()));
                 return *budget > 0
-                    && parts.iter().all(|part| admit(part, budget, resolved_textures));
+                    && parts
+                        .iter()
+                        .all(|part| admit(part, budget, resolved_textures));
             }
             Shape::Callback(_) => return false,
             Shape::Rect(rect) => {

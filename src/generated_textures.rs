@@ -12,8 +12,9 @@ use std::{
 };
 
 const CAPACITY: usize = 256;
-static IMAGES: LazyLock<Mutex<VecDeque<(TextureId, Arc<ColorImage>)>>> =
-    LazyLock::new(|| Mutex::new(VecDeque::new()));
+type StoredImage = (TextureId, Arc<ColorImage>);
+type ImageQueue = Mutex<VecDeque<StoredImage>>;
+static IMAGES: LazyLock<ImageQueue> = LazyLock::new(|| Mutex::new(VecDeque::new()));
 pub(crate) fn remember(id: TextureId, image: ColorImage) {
     store(id, Arc::new(image));
 }

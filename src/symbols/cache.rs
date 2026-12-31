@@ -220,8 +220,7 @@ impl SymbolRef<'_> {
         let (texture, footprint) = pending.get_or_init(|| {
             let (image, footprint) = self.rasterize_bounds(dims, extent, weight, max, coverage);
             let name = format!("miuix::{}@{dims:?}/{weight}", self.name());
-            let texture =
-                ctx.load_texture(name, image.clone(), TextureOptions::LINEAR);
+            let texture = ctx.load_texture(name, image.clone(), TextureOptions::LINEAR);
             crate::generated_textures::remember(texture.id(), image);
             (texture, footprint)
         });

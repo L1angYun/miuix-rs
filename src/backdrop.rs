@@ -43,7 +43,6 @@ mod software;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use software::PendingBackdrop;
 pub use affine::{BackdropQuad, BackdropTransform};
 pub use capabilities::{
     RenderAdapter, RenderCapabilities, RenderDevice, RenderTarget, is_render_effect_supported,
@@ -54,6 +53,7 @@ pub use colors::{BlendColorEntry, BlurBlendMode, BlurColors, BlurDefaults};
 pub use effects::{BackdropEffect, BackdropEffects, ProgressiveBlur, blur_image};
 pub(crate) use effects::{blur_image_with, map_runs};
 pub use pipeline::{BackdropPipeline, BackdropRegion};
+pub(crate) use software::PendingBackdrop;
 
 use egui::{
     Color32, Context, Id, LayerId, Rect, Shape, Ui, ViewportId, emath::TSTransform,
@@ -267,10 +267,10 @@ impl LayerBackdrop {
                         && intersects
                         && !callback
                         && !matches!(entry.shape, Shape::Noop))
-                        .then(|| ClippedShape {
-                            clip_rect,
-                            shape: entry.shape.clone(),
-                        })
+                    .then(|| ClippedShape {
+                        clip_rect,
+                        shape: entry.shape.clone(),
+                    })
                 }));
             }
         });
