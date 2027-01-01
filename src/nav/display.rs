@@ -32,6 +32,8 @@ pub use window::{
 };
 
 #[cfg(test)]
+mod input_tests;
+#[cfg(test)]
 mod presentation_tests;
 #[cfg(test)]
 #[path = "reentry_tests.rs"]
@@ -1218,7 +1220,7 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         &mut self,
         ctx: &Context,
         nav: &mut NavController<K>,
-        hit_bounds: Rect,
+        target: InputTarget,
         now: f64,
         direction: NavSwipeDirection,
     ) {
@@ -1230,7 +1232,7 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
             driver: &mut self.driver,
             gesture: None,
         };
-        let commit = capture.poll(ctx, hit_bounds, now, direction);
+        let commit = capture.poll(ctx, target, now, direction);
         if let Some(gesture) = capture.gesture {
             self.edge = gesture.edge;
             // The legacy scope pairs window-space displacement with window bounds.
@@ -1266,6 +1268,55 @@ fn refresh_swipe(ctx: &Context, active: &mut Option<Swipe>, driver: &mut NavDriv
     }
 }
 
+#[derive(Clone, Copy)]
+struct InputTarget {
+    layer: egui::LayerId,
+    clip: Rect,
+}
+
+impl InputTarget {
+    fn contains(self, ctx: &Context, pos: Pos2) -> bool {
+        self.clip.is_positive()
+            && self.clip.contains(pos)
+            && ctx.memory(|m| {
+                m.allows_interaction(self.layer)
+                    && m.layer_id_at(pos).is_none_or(|top| {
+                        // A raw Ui or a transformed sublayer can sit above
+                        // its host without an Area of its own.
+                        top == self.layer
+                            || (m.area_rect(self.layer.id).is_none()
+                                && (top.order < self.layer.order
+                                    || m.areas().parent_layer(self.layer) == Some(top)))
+                    })
+            })
+    }
+
+    fn starts(self, ctx: &Context) -> Vec<Pos2> {
+        // A batched UP clears pointer.press_origin(). Test the actual DOWN
+        // positions, never the last move. Release the input lock before
+        // consulting area order and modal ownership.
+        let mut starts = ctx.input(|i| {
+            if !i.pointer.button_pressed(PointerButton::Primary) {
+                return Vec::new();
+            }
+            i.events
+                .iter()
+                .filter_map(|event| match event {
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        ..
+                    } => Some(*pos),
+                    _ => None,
+                })
+                .collect()
+        });
+        starts.retain(|&pos| self.contains(ctx, pos));
+        starts
+    }
+}
+
 /// Borrow the caller's live driver so an interrupted settle retains its anchor.
 struct SwipeCapture<'a> {
     id: Id,
@@ -1286,13 +1337,13 @@ impl SwipeCapture<'_> {
     fn poll(
         &mut self,
         ctx: &Context,
-        hit_bounds: Rect,
+        target: InputTarget,
         now: f64,
         direction: NavSwipeDirection,
     ) -> Option<f32> {
         const SLOP: f32 = 8.0;
-        if self.swipe.is_none() && !ctx.input(|i| i.pointer.button_pressed(PointerButton::Primary))
-        {
+        let starts = target.starts(ctx);
+        if self.swipe.is_none() && starts.is_empty() {
             return None;
         }
         let Some(local) = super::transition::window_to_host(self.bounds, self.scale)
@@ -1367,7 +1418,7 @@ impl SwipeCapture<'_> {
                         button: PointerButton::Primary,
                         pressed: true,
                         ..
-                    } if hit_bounds.contains(pos) && self.swipe.is_none() && !child_drag => {
+                    } if self.swipe.is_none() && !child_drag && starts.contains(&pos) => {
                         let mut history = GestureVelocity::default();
                         history.add(now, 0.);
                         *self.swipe = Some(Swipe {
@@ -1459,12 +1510,16 @@ impl SwipeCapture<'_> {
 impl<K: Clone + PartialEq> NavDisplay<K> {
     /// Reconcile logical destinations and sample input before painting.
     /// Set input to false for a covered display or if a nested stack owns back.
-    /// Bounds are in window points with LTR reading order and no layer
-    /// transform. Use [Self::update_in] for a transformed or RTL host.
+    /// Bounds are in window points on the background layer with LTR reading
+    /// order. Use [Self::update_in] for floating, transformed or RTL hosts.
     pub fn update(&mut self, ctx: &Context, nav: &mut NavController<K>, bounds: Rect, input: bool) {
         self.host_scale = 1.;
         self.layout_direction = egui::Direction::LeftToRight;
-        let _ = self.update_impl(ctx, nav, bounds, bounds, input, false);
+        let target = InputTarget {
+            layer: egui::LayerId::background(),
+            clip: bounds,
+        };
+        let _ = self.update_impl(ctx, nav, bounds, target, input, false);
         self.driver.parent_lifecycle = NavEntryLifecycle::Resumed;
     }
 
@@ -1498,8 +1553,11 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
             ui.ctx(),
             nav,
             global * bounds,
-            global * bounds.intersect(ui.clip_rect()),
-            input,
+            InputTarget {
+                layer: ui.layer_id(),
+                clip: global * bounds.intersect(ui.clip_rect()),
+            },
+            input && ui.is_visible(),
             defer_back,
         );
         self.driver.parent_lifecycle = parent_lifecycle(ui);
@@ -1511,20 +1569,30 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         ctx: &Context,
         nav: &mut NavController<K>,
         bounds: Rect,
-        hit_bounds: Rect,
+        target: InputTarget,
         input: bool,
         defer_back: bool,
     ) -> Option<f64> {
         self.parent_enabled = input;
         self.bounds = bounds;
-        let (now, back) = ctx.input(|i| {
+        let (now, back, wheel) = ctx.input(|i| {
             self.pixels_per_point = i.pixels_per_point();
             let back = if self.accepts_system_back() && window::accepts_back(i) {
                 pending_discrete_back(i)
             } else {
                 None
             };
-            (i.time, back)
+            let wheel = if i.raw_scroll_delta != Vec2::ZERO
+                || i.smooth_scroll_delta != Vec2::ZERO
+                || i.events
+                    .iter()
+                    .any(|e| matches!(e, Event::MouseWheel { .. }))
+            {
+                i.pointer.interact_pos()
+            } else {
+                None
+            };
+            (i.time, back, wheel)
         });
         let mut pending = None;
         self.driver.set_cross_activity(self.cross_activity);
@@ -1562,7 +1630,7 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
             } else if let Some(direction) = self.dismiss_direction()
                 && (self.swipe.is_some() || self.driver.phase() != NavPhase::Gesture)
             {
-                self.pointer(ctx, nav, hit_bounds, now, direction);
+                self.pointer(ctx, nav, target, now, direction);
             } else if self.swipe.is_some() {
                 self.release(nav, now, false, 0.0);
             }
@@ -1571,6 +1639,21 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
             self.driver = NavDriver::new(self.live.saturating_sub(1));
         }
         self.unload_finished_exits();
+        // The click/drag shield alone cannot stop a parent ScrollArea or
+        // a page reading wheel events directly. Block both representations
+        // before painting, leaving a covering overlay's wheel untouched.
+        if let Some(pos) = wheel
+            && input
+            && self.blocks_input()
+            && target.contains(ctx, pos)
+            && (enabled || window::unobstructed(ctx))
+        {
+            ctx.input_mut(|i| {
+                i.raw_scroll_delta = Vec2::ZERO;
+                i.smooth_scroll_delta = Vec2::ZERO;
+                i.events.retain(|e| !matches!(e, Event::MouseWheel { .. }));
+            });
+        }
         if !matches!(self.driver.phase(), NavPhase::Idle | NavPhase::Gesture) {
             ctx.request_repaint();
         }

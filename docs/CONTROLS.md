@@ -65,6 +65,27 @@ python -B tools/compose-reference/controls.py --reuse --picker-dense regrab both
 
 `metrics.json` 的 `frames` 给出采样帧号。`items` 中 `mae` 和 `regionMae` 分别是全图和区域的 RGB 通道平均绝对误差，范围 0 至 255。区域含左上边界，排除右下边界。任一通道不同即计一个差异像素。`regionFromIdle` 先分别减去各端自己的 `idle`，再比较区域内的变化量。统计取自原图，忽略透明度。
 
+## B34 密码显隐和颜色设置
+
+B34 使用 B33 的同一上游提交。新增的[密码框回放](../tools/compose-reference/secure_replay.py)用列表项名称定位首页及偏好页，对两种主题的真实显隐按钮依次按下和释放。每个场景取 9 帧，包括释放当帧。4 个场景均出现了正确的按钮动作，图标也按预期变化。36 对图片的密码行 MAE 为 0.18227。独立测试从空字段开始，不覆盖密码管理器和实体键盘输入。
+
+先运行下方 B33 的位置检查和独立回放，再执行以下命令。Windows 版探针单独读取 Java 输出的 54 个位置和 10 条校验记录。第一次单独准备密码框录制工程，以后可把 `--source ../miuix-upstream` 改为 `--reuse` 并选择新目录。无需重复构建位置探针。
+
+```powershell
+python -B tools/compose-reference/secure_replay.py --source ../miuix-upstream --anchors target/anchor-report/anchors.log --rust target/release/miuix-desktop.exe --output target/secure-report --html
+```
+
+[调色演示](../desktop/src/examples/colors.rs)的预览和透明度开关排在编辑器下方。点击后在释放帧重做一次布局，下一帧开始计时。透明度滑块用轨道的物理像素宽度处理指针，保留指针的亚像素位置。浅色页面上，点击中心后透明度读数区域的跨端 MAE 由 6.10482 降至 0.02243。
+
+浅色的两个调色页面各复测四次切换。隐藏预览时，Compose 和 Rust 在早期、中段、稳定时都向上移动 10、51、67 个像素。B33 前两个采样点只有 3、47 个像素。四次切换的 24 个内容纵向位置现已匹配。开关手柄自身仍有横向动画差异。两种主题下的 78 对截图还包括玻璃对话框，区域 MAE 从 2.40124 降到 0.21020。
+
+| 回放 | 图片对数 | 整页 MAE | 控件区域 MAE |
+| --- | ---: | ---: | ---: |
+| 交互关键帧 | 478 | 0.12062 | 0.14736 |
+| 边界场景 | 76 | 0.06752 | 0.14699 |
+| 数字选择器 | 770 | 0.04017 | 0.01670 |
+| 调色开关与玻璃对话框 | 78 | 0.16062 | 0.21020 |
+
 ## B33 关键帧与边界
 
 使用 [Miuix 132b6d3](https://github.com/compose-miuix-ui/miuix/tree/132b6d3571920e4207403f388d6c2a823ba7cc8f) 的 Compose Desktop 示例和[同版发布程序](DESKTOP.md#b33-静态结果)，逐帧等权计算 RGB 三通道的绝对误差。表内三组单独录制。

@@ -82,6 +82,8 @@ pub struct Input {
     // A captured release may still need the old position after the native
     // surface changes. A new press or wheel must query the current surface.
     cursor_stale: bool,
+    #[cfg(windows)]
+    dpi_hover_pending: bool,
     pressed: Vec<PointerButton>,
     primary_touch: Option<(TouchDeviceId, TouchId)>,
     // Unzoomed, like the event queue. Only valid for the active primary.
@@ -121,6 +123,45 @@ impl Input {
 
     pub(crate) fn needs_cursor(&self) -> bool {
         self.cursor_stale || self.cursor_px.is_none()
+    }
+
+    // Tao sends ScaleFactorChanged before placing the Windows frame. Recover
+    // an existing mouse hover once the final client origin is available.
+    #[cfg(windows)]
+    pub(crate) fn refresh_dpi_hover(
+        &mut self,
+        ctx: &egui::Context,
+        size: [u32; 2],
+        scale: f32,
+        read: impl FnOnce() -> Option<tauri::PhysicalPosition<f64>>,
+    ) {
+        if !std::mem::take(&mut self.dpi_hover_pending)
+            || !self.needs_cursor()
+            || !self.pressed.is_empty()
+            || self.primary_touch.is_some()
+            || !self.other_touches.is_empty()
+        {
+            return;
+        }
+        // A first move can still be waiting for its first egui pass. A
+        // leave, capture cancellation or touch release supersedes that move.
+        let hover = self.raw.events.iter().rev().find_map(|event| match event {
+            Event::PointerMoved(_) => Some(true),
+            Event::PointerGone | Event::Touch { .. } | Event::PointerButton { .. } => Some(false),
+            _ => None,
+        });
+        if !hover.unwrap_or_else(|| ctx.input(|i| i.pointer.has_pointer())) {
+            return;
+        }
+        if let Some(px) = read()
+            && (0.0..f64::from(size[0])).contains(&px.x)
+            && (0.0..f64::from(size[1])).contains(&px.y)
+        {
+            self.cursor_moved(pos2(px.x as f32, px.y as f32), valid_scale(scale));
+        } else {
+            self.cursor_px = None;
+            self.raw.events.push(Event::PointerGone);
+        }
     }
 
     pub(crate) fn dpi_changed(&mut self, scale: f32) {
@@ -210,6 +251,13 @@ impl Input {
                 }
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                #[cfg(windows)]
+                {
+                    // A DPI transition cancels capture below, so no release
+                    // needs the old client pixels. Drop them before a new
+                    // button press can fall back to a stale caption target.
+                    self.dpi_hover_pending |= self.cursor_px.take().is_some();
+                }
                 self.dpi_changed(*scale_factor as f32);
             }
             WindowEvent::Resized(_) | WindowEvent::Resumed => {}
@@ -1021,6 +1069,136 @@ mod tests {
                     assert!(frame(&mut input).is_pointer_button_down_on());
                 }
             }
+        }
+    }
+
+    #[cfg(windows)]
+    fn configure_dpi(input: &mut Input, native: f32) -> [u32; 2] {
+        let mut size = tauri::LogicalSize::new(400., 800.).to_physical::<u32>(native.into());
+        assert!(input.handle(
+            &WindowEvent::ScaleFactorChanged {
+                scale_factor: native.into(),
+                new_inner_size: &mut size,
+            },
+            native
+        ));
+        // The following WM_WINDOWPOSCHANGED reports the outer frame origin.
+        input.invalidate_cursor();
+        [size.width, size.height]
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stationary_dpi_hover_and_click_use_the_new_caption_target() {
+        let ctx = egui::Context::default();
+        let mut input = Input::default();
+        let draw = |raw| {
+            let mut action = None;
+            let output = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        action = miuix::MiuixCaptionBar::new()
+                            .show(ui, |_| {})
+                            .unwrap()
+                            .action;
+                    });
+            });
+            (action, output)
+        };
+        input.cursor_moved(pos2(250., 90.), 1.25);
+        assert_eq!(draw(input.take([500, 1000], 1.25, 0.)).0, None);
+        let size = configure_dpi(&mut input, 1.5);
+        assert!(input.needs_cursor() && input.cursor_px.is_none());
+        // Same screen point, but the new client origin puts it over Close.
+        input.refresh_dpi_hover(&ctx, size, 1.5, || Some(PhysicalPosition::new(570., 30.)));
+        assert!(!input.needs_cursor());
+        input.refresh_dpi_hover(&ctx, size, 1.5, || panic!("duplicate query"));
+        let (action, out) = draw(input.take_zoomed(&ctx, size, 1.5, 0.02, 1.));
+        assert_eq!(action, None);
+        let here = ctx.pointer_hover_pos().unwrap();
+        assert_eq!(here, pos2(380., 20.));
+        assert!(
+            out.shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+            if r.rect.contains(here) && r.fill == egui::Color32::from_rgb(229, 57, 53)))
+        );
+        assert!(!ctx.input(|i| i.pointer.any_down() || i.pointer.any_click()));
+        for (down, time, expected) in [
+            (true, 0.04, None),
+            (false, 0.06, Some(miuix::WindowAction::Close)),
+        ] {
+            assert!(input.button(input.cursor_px.unwrap() / 1.5, PointerButton::Primary, down));
+            assert_eq!(
+                draw(input.take_zoomed(&ctx, size, 1.5, time, 1.)).0,
+                expected
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn first_queued_hover_survives_coalesced_dpi_changes_and_zoom() {
+        let ctx = egui::Context::default();
+        let mut input = Input::default();
+        input.cursor_moved(pos2(250., 90.), 1.25);
+        configure_dpi(&mut input, 1.75);
+        let size = configure_dpi(&mut input, 1.5);
+        input.refresh_dpi_hover(&ctx, size, 1.5, || Some(PhysicalPosition::new(598., 3.)));
+        let raw = input.take_zoomed(&ctx, size, 1.5, 0., 0.8);
+        assert!(matches!(raw.events.as_slice(), [Event::PointerMoved(_)]));
+        let _ = ctx.run(raw, |ctx| {
+            let point = ctx.pointer_hover_pos().unwrap();
+            assert!((point * ctx.pixels_per_point()).distance(pos2(598., 3.)) < 0.001);
+            assert_eq!(
+                miuix::WindowResizeEdge::hit_test(ctx.screen_rect(), point, 5. / ctx.zoom_factor()),
+                miuix::WindowResizeEdge::TopRight,
+            );
+        });
+        let size = configure_dpi(&mut input, 1.25);
+        input.cursor_moved(pos2(140., 28.), 1.25);
+        input.refresh_dpi_hover(&ctx, size, 1.25, || panic!("real move wins"));
+        let _ = ctx.run(input.take_zoomed(&ctx, size, 1.25, 0.02, 0.8), |_| {});
+        assert!(ctx.pointer_hover_pos().unwrap().distance(pos2(140., 28.)) < 0.001);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dpi_refresh_drops_outside_hover_and_never_revives_cancelled_capture() {
+        for point in [
+            None,
+            Some(PhysicalPosition::new(600., 10.)),
+            Some(PhysicalPosition::new(10., -1.)),
+        ] {
+            let ctx = egui::Context::default();
+            let mut input = Input::default();
+            input.cursor_moved(pos2(200., 12.), 1.);
+            let _ = ctx.run(input.take([400, 800], 1., 0.), |_| {});
+            let size = configure_dpi(&mut input, 1.5);
+            input.refresh_dpi_hover(&ctx, size, 1.5, || point);
+            let _ = ctx.run(input.take(size, 1.5, 0.02), |_| {});
+            assert!(ctx.pointer_hover_pos().is_none() && input.needs_cursor());
+        }
+        for touch in [false, true] {
+            let ctx = egui::Context::default();
+            let mut input = Input::default();
+            let point = pos2(200., 12.);
+            input.cursor_moved(point, 1.);
+            if touch {
+                input.touch(TouchDeviceId(1), TouchId(2), TouchPhase::Start, point, None);
+            } else {
+                input.button(point, PointerButton::Primary, true);
+            }
+            let _ = ctx.run(input.take([400, 800], 1., 0.), |_| {});
+            let size = configure_dpi(&mut input, 1.5);
+            input.refresh_dpi_hover(&ctx, size, 1.5, || panic!("capture was cancelled"));
+            let _ = ctx.run(input.take(size, 1.5, 0.02), |_| {});
+            assert!(
+                ctx.input(|i| !i.pointer.has_pointer()
+                    && !i.pointer.any_click()
+                    && !i.any_touches())
+            );
         }
     }
 

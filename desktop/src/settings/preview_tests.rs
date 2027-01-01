@@ -63,7 +63,9 @@ fn separate_preview_margins_weights_and_aspect_ratios_use_pixel_constraints() {
                 assert_eq!(px(p.label_top.y - p.border.bottom()), px(8.));
                 assert_eq!(
                     px(card.bottom() - p.label_top.y),
-                    px(6.) + p.label.rows.len() as f32 * px(PREVIEW_TEXT.line_height_points())
+                    px(6.)
+                        + p.label.rows.len() as f32
+                            * px(TextStyles::default().body2.line_height_points())
                 );
             }
             assert_eq!(px(ui.cursor().top() - a.bottom().max(b.bottom())), px(12.));
@@ -74,6 +76,7 @@ fn separate_preview_margins_weights_and_aspect_ratios_use_pixel_constraints() {
 #[test]
 fn both_inner_margins_are_clickable_and_selection_updates_in_the_release_frame() {
     let ctx = Context::default();
+    ctx.tessellation_options_mut(|o| o.feathering = false);
     let (width, density) = (720., 1.75);
     let mut hits = [Rect::NOTHING; 2];
     frame(&ctx, width, density, vec![], |ui| {
@@ -82,10 +85,12 @@ fn both_inner_margins_are_clickable_and_selection_updates_in_the_release_frame()
     let mut settings = Settings::new(false);
     settings.sub = 1;
     let mut run = |events| {
+        let mut ink = C::TRANSPARENT;
         let out = frame(&ctx, width, density, events, |ui| {
+            ink = Palette::of(ui).primary;
             settings.show(ui);
         });
-        (settings.dark, settings.follow_system, out)
+        (settings.dark, settings.follow_system, out, ink)
     };
     run(vec![]);
     for (idx, pos) in [
@@ -93,7 +98,7 @@ fn both_inner_margins_are_clickable_and_selection_updates_in_the_release_frame()
         (0, hits[0].center_bottom() - vec2(0., 1.)),
     ] {
         for pressed in [true, false] {
-            let (dark, system, out) = run(vec![
+            let (dark, system, out, ink) = run(vec![
                 Event::PointerMoved(pos),
                 Event::PointerButton {
                     pos,
@@ -109,16 +114,28 @@ fn both_inner_margins_are_clickable_and_selection_updates_in_the_release_frame()
                     .shapes
                     .iter()
                     .filter_map(|s| {
-                        let Shape::Path(path) = &s.shape else {
+                        let Shape::Mesh(mesh) = &s.shape else {
                             return None;
                         };
-                        (path.closed && path.stroke.width == 3.)
-                            .then(|| Rect::from_points(&path.points))
+                        (mesh.texture_id == egui::TextureId::default()
+                            && hits
+                                .iter()
+                                .any(|hit| (mesh.calc_bounds().width() - hit.width()).abs() < 0.01)
+                            && mesh.vertices.iter().all(|v| v.color == ink))
+                        .then_some(mesh)
                     })
                     .collect();
                 assert_eq!(selected.len(), 1);
-                assert!((selected[0].center().x - hits[idx].center().x).abs() < 0.01);
-                assert!((selected[0].width() + 3. - hits[idx].width()).abs() < 0.01);
+                let bounds = selected[0].calc_bounds();
+                assert!((bounds.center().x - hits[idx].center().x).abs() < 0.01);
+                assert!((bounds.width() - hits[idx].width()).abs() < 0.01);
+                // The 3dp stroke lies inside the original 26dp contour.
+                let tangent = bounds.left_top() + vec2(26. * DEFAULT_EXTENSION, 0.);
+                let vertices = &selected[0].vertices;
+                assert!(vertices.iter().any(|v| v.pos.distance(tangent) < 0.01));
+                let inner = &vertices[vertices.len() / 2..];
+                let inner_top = inner.iter().map(|v| v.pos.y).reduce(f32::min).unwrap();
+                assert!((inner_top - bounds.top() - 3.).abs() < 0.01);
             }
         }
     }
@@ -220,14 +237,70 @@ fn preview_edges_fade_over_one_pixel_without_doubling_translucent_fills() {
 }
 
 #[test]
+fn preview_gradient_maps_each_row_to_the_same_color_and_reuses_both_stops() {
+    let ctx = Context::default();
+    let stops = [rgb(0x406eff), rgb(0x55b9fa)];
+    let mut previous = None;
+    for (density, wide) in [(1.75, false), (1.25, true)] {
+        let mut images = [Rect::NOTHING; 2];
+        let out = frame(&ctx, 720., density, vec![], |ui| {
+            images = preview_row(ui, wide).map(|p| p.image);
+            for rect in images {
+                gradient(
+                    ui.painter(),
+                    rect,
+                    20.,
+                    DEFAULT_EXTENSION,
+                    stops[0],
+                    stops[1],
+                );
+            }
+        });
+        let meshes: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|entry| match &entry.shape {
+                Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default() => Some(mesh),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(meshes.len(), 2);
+        let id = meshes[0].texture_id;
+        for (mesh, rect) in meshes.into_iter().zip(images) {
+            assert!(mesh.is_valid());
+            assert_eq!(mesh.texture_id, id);
+            for v in &mesh.vertices {
+                let row = (v.pos.y - rect.top()) / rect.height();
+                assert_eq!(v.uv.x, 0.5);
+                assert!((2. * v.uv.y - 0.5 - row).abs() < 1e-6);
+                assert!(v.color == C::WHITE || v.color == C::TRANSPARENT);
+            }
+        }
+        let mut uploads = out.textures_delta.set.iter().filter(|(key, _)| *key == id);
+        if let Some(last) = previous {
+            assert_eq!(id, last);
+        } else {
+            let (_, delta) = uploads.next().expect("gradient texture");
+            assert_eq!(delta.options, egui::TextureOptions::LINEAR);
+            let egui::ImageData::Color(image) = &delta.image;
+            assert_eq!(image.size, [1, 2]);
+            assert_eq!(image.pixels, stops);
+        }
+        assert!(uploads.next().is_none());
+        previous = Some(id);
+    }
+}
+
+#[test]
 fn platform_previews_use_the_medium_face_and_measure_every_wrapped_line() {
     let ctx = platform_context();
     for (width, density, wide) in [(720., 1.75, false), (178., 1.5, false), (943., 1.25, true)] {
         let mut wrapped = false;
         frame(&ctx, width, density, vec![], |ui| {
             let previews = preview_row(ui, wide);
-            let height = PREVIEW_TEXT.line_height_for(ui);
-            let font = PREVIEW_TEXT.font_id(ui);
+            let style = TextStyles::default().body2.medium();
+            let height = style.line_height_for(ui);
+            let font = style.font_id(ui);
             let mut bottom = 0_f32;
             for preview in previews {
                 let rows = preview.label.rows.len();
@@ -248,6 +321,51 @@ fn platform_previews_use_the_medium_face_and_measure_every_wrapped_line() {
         if width < 200. {
             assert!(wrapped);
         }
+    }
+}
+
+#[test]
+fn scoped_theme_labels_override_only_the_attributes_used_by_settings() {
+    use miuix::typography::{FontWeight, MeshLabels, set_platform_metrics};
+
+    let styles = TextStyles {
+        body2: TextStyle::new(20.).bold().line_height(1.5),
+        main: TextStyle::new(17.).bold().line_height(1.25),
+        ..Default::default()
+    };
+    for platform in [false, true] {
+        let ctx = platform_context();
+        set_platform_metrics(&ctx, platform);
+        let mut settings = Settings::new(false);
+        let (out, labels) = MeshLabels::capture(|| {
+            frame(&ctx, 720., 1., vec![], |ui| {
+                styles.scope(ui, |ui| {
+                    for preview in preview_row(ui, true) {
+                        let format = &preview.label.job.sections[0].format;
+                        assert_eq!(format.font_id.size, 20.);
+                        if platform {
+                            assert_eq!(format.font_id.family, FontWeight::Medium.family());
+                        }
+                        assert_eq!(format.line_height, Some(30.));
+                        assert_eq!(preview.response.rect.bottom() - preview.label_top.y, 36.);
+                    }
+                    settings.scale_preference(ui);
+                });
+            })
+        });
+        let value = out
+            .shapes
+            .iter()
+            .filter_map(|entry| match &entry.shape {
+                Shape::Text(t) => Some(t.galley.as_ref()),
+                Shape::Mesh(mesh) => labels.get(mesh),
+                _ => None,
+            })
+            .find(|g| g.text() == "100%")
+            .expect("scale value");
+        let format = &value.job.sections[0].format;
+        assert_eq!(format.font_id, FontId::new(20., FontWeight::Bold.family()));
+        assert_eq!(format.line_height, Some(25.));
     }
 }
 

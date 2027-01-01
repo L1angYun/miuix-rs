@@ -1328,7 +1328,7 @@ impl Widget for GlassTextField<'_> {
             transform::remember_offset(ui, id, out.galley_pos.x - out.text_clip_rect.left());
         }
         if let Some(batch) = batch {
-            ui.input_mut(|input| input.events = batch.original);
+            batch.finish(ui, &mut out, self.text);
         }
         let filled = preview
             .as_ref()

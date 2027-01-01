@@ -68,14 +68,19 @@ pub(crate) const MAX_OFFSCREEN_PX: f32 = 4096.;
 pub(crate) const NOISE_GRAIN_THRESHOLD: f32 = 0.005;
 
 /// A viewport provided as pixels / density can land one float either side
-/// of the original integer. Recover it only if dividing the integer by the
-/// density produces exactly the same logical length. Keep true fractions.
+/// of the original integer. With a translated viewport, adding the origin
+/// can round the endpoint again. Require an exact round trip of the length
+/// or the stored endpoint to preserve genuine fractional extents.
 pub(crate) fn screen_extent_px(view: Rect, density: f32) -> egui::Vec2 {
     let points = view.size();
     let mut extent = points * density;
     for axis in 0..2 {
         let px = extent[axis].round();
-        if px > 0. && px / density == points[axis] {
+        if px <= 0. || px == extent[axis] {
+            continue;
+        }
+        let length = px / density;
+        if length == points[axis] || view.min[axis] + length == view.max[axis] {
             extent[axis] = px;
         }
     }

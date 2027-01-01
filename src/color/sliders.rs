@@ -472,22 +472,36 @@ fn interact(
         ui.interact(rect, id, Sense::hover())
     };
     let rtl = reading_rtl(ui);
-    let travel = (rect.width() - HEIGHT).max(0.);
     let gesture = slider_pointer(ui, &hit, false, || id.with((rtl, haptic_effect)));
     gesture.filter_click(&mut hit);
     let pointer = gesture.edit.as_ref();
     let dragging = pointer.is_some_and(|p| !p.tap && !p.released);
     if hit.enabled() && rect.is_positive() {
+        // ColorSlider.onSizeChanged supplies an integer pixel width, while
+        // pointer positions and the 26dp cap diameter retain subpixels.
+        // egui's 1/32-point layout grid can otherwise put a center tap
+        // just below halfway, turning alpha 128 into 127.
+        let (scale, left, width) = if (gesture.pressed || pointer.is_some())
+            && crate::typography::uses_platform_metrics(ui)
+        {
+            let scale = ui.pixels_per_point();
+            (
+                scale,
+                (rect.left() * scale).round(),
+                (rect.width() * scale).round(),
+            )
+        } else {
+            (1., rect.left(), rect.width())
+        };
+        let cap = CAP * scale;
+        let travel = (width - HEIGHT * scale).max(0.);
         let logical_x = |p: Pos2| {
-            if rtl {
-                rect.right() - p.x
-            } else {
-                p.x - rect.left()
-            }
+            let local = p.x * scale - left;
+            if rtl { width - local } else { local }
         };
         let position = |x: f32| {
             if travel > 0. {
-                ((x - CAP) / travel).clamp(0., 1.)
+                ((x - cap) / travel).clamp(0., 1.)
             } else {
                 0.
             }
@@ -504,8 +518,8 @@ fn interact(
                     .unwrap_or(*value)
                     .clamp(0., 1.);
                 let x = logical_x(origin);
-                let thumb_x = CAP + travel * progress;
-                ((x - thumb_x).abs() > 10.).then(|| position(x))
+                let thumb_x = cap + travel * progress;
+                ((x - thumb_x).abs() > 10. * scale).then(|| position(x))
             } else {
                 None
             };
@@ -687,7 +701,8 @@ fn paint(ui: &Ui, hit: &Response, stops: &[Color32], value: f32, state: TrackPai
     let (x, y) = if crate::typography::uses_platform_metrics(ui) {
         let scale = ui.pixels_per_point();
         let diameter = (20. * scale).round();
-        let left = ((CAP + travel * progress - 10.) * scale).round();
+        let travel_px = ((rect.width() * scale).round() - HEIGHT * scale).max(0.);
+        let left = ((CAP - 10.) * scale + travel_px * progress).round();
         let top = (((HEIGHT * scale).round() - diameter) * 0.5).round();
         (
             (left + diameter * 0.5) / scale,
@@ -953,6 +968,71 @@ mod tests {
                 let y = (ring.center.y - rect.top()) * density;
                 let top = i as f32 * (height + gap);
                 assert!((y - top - 0.5 * height).abs() < 0.6);
+            }
+        }
+    }
+
+    #[test]
+    fn fractional_density_alpha_uses_pixel_width_and_preserves_subpixel_taps() {
+        const SCALE: f32 = 1.75;
+        for palette in [false, true] {
+            for rtl in [false, true] {
+                for (x, alpha) in [(359.75, 127), (360., 128), (360.25, 128)] {
+                    let ctx = crate::typography::test_metrics_context(true);
+                    let mut color = Color32::from_rgb(187, 0, 0);
+                    let mut frame = |events| {
+                        let mut input = RawInput {
+                            screen_rect: Some(Rect::from_min_size(
+                                Pos2::ZERO,
+                                vec2(720. / SCALE, 440.),
+                            )),
+                            events,
+                            ..Default::default()
+                        };
+                        input
+                            .viewports
+                            .get_mut(&input.viewport_id)
+                            .unwrap()
+                            .native_pixels_per_point = Some(SCALE);
+                        let mut track_y = 0.;
+                        let _ = ctx.run(input, |ctx| {
+                            CentralPanel::default()
+                                .frame(Frame::NONE.inner_margin(egui::Margin::symmetric(28, 0)))
+                                .show(ctx, |ui| {
+                                    let align = if rtl {
+                                        egui::Align::Max
+                                    } else {
+                                        egui::Align::Min
+                                    };
+                                    ui.with_layout(egui::Layout::top_down(align), |ui| {
+                                        let response = if palette {
+                                            ui.add(
+                                                crate::ColorPalette::grid(&mut color)
+                                                    .show_preview(false),
+                                            )
+                                        } else {
+                                            ui.add(ColorPicker::new(&mut color).show_preview(false))
+                                        };
+                                        track_y = response.rect.bottom() - CAP;
+                                    });
+                                });
+                        });
+                        track_y
+                    };
+                    // The 49px insets leave exactly 622px. Do not round a
+                    // fractional input to the center before computing alpha.
+                    let px = if rtl { 720. - x } else { x };
+                    let pos = pos2(px / SCALE, frame(vec![]));
+                    let button = |pressed| Event::PointerButton {
+                        pos,
+                        pressed,
+                        button: PointerButton::Primary,
+                        modifiers: Modifiers::NONE,
+                    };
+                    frame(vec![Event::PointerMoved(pos), button(true)]);
+                    frame(vec![button(false)]);
+                    assert_eq!(color.a(), alpha, "palette={palette}, rtl={rtl}, x={x}");
+                }
             }
         }
     }

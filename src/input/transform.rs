@@ -302,6 +302,38 @@ pub(crate) struct Batch {
     pub original: Vec<Event>,
     pub submit: bool,
     pub clears_text: bool,
+    paste: Option<Box<PasteHistory>>,
+}
+
+type PasteHistory = egui::util::undoer::Undoer<(CCursorRange, String)>;
+
+// Compose uses NeverMerge for clipboard paste. Inspect the original events
+// before the filter translates IME commits and line breaks into Paste.
+fn standalone_paste(events: &[Event]) -> bool {
+    let mut edits = events.iter().filter(|e| editor_event(e) || editing_key(e));
+    matches!(edits.next(), Some(Event::Paste(s)) if !s.is_empty()) && edits.next().is_none()
+}
+
+fn before_paste(state: &TextEditState, text: &str) -> Box<PasteHistory> {
+    let mut history = state.undoer();
+    history.add_undo(&(selection(state, text), text.to_owned()));
+    Box::new(history)
+}
+
+impl Batch {
+    pub(crate) fn finish(self, ui: &Ui, out: &mut egui::text_edit::TextEditOutput, text: &str) {
+        if let Some(mut history) = self.paste
+            && out.response.changed()
+        {
+            // Commit the actual model and source selection, including limits
+            // and input transformations. add_undo by itself keeps stale redo.
+            let after = (selection(&out.state, text), text.to_owned());
+            history.feed_state(ui.input(|i| i.time), &after);
+            history.add_undo(&after);
+            out.state.set_undoer(*history);
+        }
+        ui.input_mut(|input| input.events = self.original);
+    }
 }
 
 fn selection(state: &TextEditState, text: &str) -> CCursorRange {
@@ -582,9 +614,14 @@ fn altgr_edit_key(event: &Event) -> bool {
 }
 
 // Let egui handle unfiltered typing, paste and native history directly.
-// No model snapshot, speculative galley, pasted string clone or undo stack
-// is needed. Only the unrelated events survive the editor's dispatch.
-fn native_batch(events: &[Event], rules: &Rules<'_>, empty: bool) -> Option<Batch> {
+// No speculative layout or pasted-string clone. Only a standalone ordinary
+// paste needs a snapshot of the history preceding the native edit.
+fn native_batch(
+    events: &[Event],
+    rules: &Rules<'_>,
+    state: &TextEditState,
+    text: &str,
+) -> Option<Batch> {
     let mut history = false;
     for event in events {
         match event {
@@ -605,7 +642,8 @@ fn native_batch(events: &[Event], rules: &Rules<'_>, empty: bool) -> Option<Batc
             .collect(),
         submit: false,
         // The caller removes the hint if the restored value is nonempty.
-        clears_text: history && !empty,
+        clears_text: history && !text.is_empty(),
+        paste: (!rules.password && standalone_paste(events)).then(|| before_paste(state, text)),
     })
 }
 
@@ -733,7 +771,7 @@ pub(crate) fn filter(
     if !rules.pending
         && !rules.read_only
         && !rules.checks_history()
-        && let Some(batch) = ui.input(|i| native_batch(&i.events, &rules, text.is_empty()))
+        && let Some(batch) = ui.input(|i| native_batch(&i.events, &rules, &state, text))
     {
         return Some(batch);
     }
@@ -744,6 +782,7 @@ pub(crate) fn filter(
     } else {
         ui.input(|i| i.events.clone())
     };
+    let clipboard = !rules.password && !rules.read_only && standalone_paste(&events);
     let mut shortcuts = events
         .iter()
         .filter(|e| history_action(e).is_some())
@@ -970,6 +1009,9 @@ pub(crate) fn filter(
             });
         }
     }
+    // A vetoed or empty transformed insertion leaves history untouched.
+    let paste = (clipboard && filtered.iter().any(|e| matches!(e, Event::Paste(_))))
+        .then(|| before_paste(&state, text));
     let mut original = ui.input_mut(|i| std::mem::replace(&mut i.events, filtered));
     let mut app_shortcuts = app_shortcuts.into_iter();
     original.retain(|event| {
@@ -991,6 +1033,7 @@ pub(crate) fn filter(
         original,
         submit,
         clears_text,
+        paste,
     })
 }
 

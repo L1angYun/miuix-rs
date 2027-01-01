@@ -65,6 +65,15 @@ pub struct RenderDevice {
     live: AtomicBool,
 }
 
+// Cloning egui Memory copies temporary data. The texture manager belongs to
+// the Context outside Memory, so its allocation identifies the original
+// owner. A snapshot must keep neither textures nor the renderer alive.
+#[derive(Clone)]
+struct Report {
+    owner: Weak<egui::mutex::RwLock<egui::epaint::TextureManager>>,
+    device: Weak<RenderDevice>,
+}
+
 impl RenderDevice {
     pub fn new(capabilities: RenderCapabilities) -> Arc<Self> {
         Arc::new(Self {
@@ -76,11 +85,15 @@ impl RenderDevice {
     /// Report this device before building the UI. Windows sharing the same
     /// context must agree on the reported capabilities. The context retains
     /// only a weak reference and replaces any previous report. Late
-    /// registrations from a retired device are ignored.
+    /// registrations from a retired device are ignored. After importing
+    /// another context's memory, install this context's own renderer.
     pub fn install(self: &Arc<Self>, ctx: &Context) {
+        // tex_manager() reads the context. Resolve it before taking the data lock.
+        let owner = Arc::downgrade(&ctx.tex_manager());
         ctx.data_mut(|data| {
             if self.capabilities().is_some() {
-                data.insert_temp(RenderCapabilities::key(), Arc::downgrade(self));
+                let device = Arc::downgrade(self);
+                data.insert_temp(RenderCapabilities::key(), Report { owner, device });
             }
         });
     }
@@ -88,8 +101,8 @@ impl RenderDevice {
     /// True only while this exact live device owns the context's current report.
     /// Separate devices may advertise identical capabilities.
     pub fn is_installed(self: &Arc<Self>, ctx: &Context) -> bool {
-        ctx.data(|data| data.get_temp::<Weak<Self>>(RenderCapabilities::key()))
-            .is_some_and(|current| current.ptr_eq(&Arc::downgrade(self)))
+        RenderCapabilities::device(ctx)
+            .is_some_and(|current| std::ptr::eq(current.as_ptr(), Arc::as_ptr(self)))
             && self.capabilities().is_some()
     }
 
@@ -111,16 +124,20 @@ impl RenderCapabilities {
         Id::new("miuix.render-capabilities")
     }
 
+    fn device(ctx: &Context) -> Option<Weak<RenderDevice>> {
+        let report = ctx.data(|data| data.get_temp::<Report>(Self::key()))?;
+        std::ptr::eq(report.owner.as_ptr(), Arc::as_ptr(&ctx.tex_manager()))
+            .then_some(report.device)
+    }
+
     /// Forget the report in just this context.
     pub fn clear(ctx: &Context) {
-        ctx.data_mut(|data| data.remove::<Weak<RenderDevice>>(Self::key()));
+        ctx.data_mut(|data| data.remove::<Report>(Self::key()));
     }
 
     /// None means no live renderer has been reported for this context.
     pub fn current(ctx: &Context) -> Option<Self> {
-        ctx.data(|data| data.get_temp::<Weak<RenderDevice>>(Self::key()))?
-            .upgrade()?
-            .capabilities()
+        Self::device(ctx)?.upgrade()?.capabilities()
     }
 
     pub fn texture_fits(self, [width, height]: [u32; 2]) -> bool {
@@ -178,6 +195,33 @@ mod tests {
         RenderCapabilities::clear(&a);
         assert_eq!(RenderCapabilities::current(&a), None);
         assert_eq!(gpu.capabilities(), Some(replacement));
+    }
+
+    #[test]
+    fn copying_memory_does_not_install_the_source_renderer() {
+        let source = Context::default();
+        let peer = Context::default();
+        let device = RenderDevice::new(CPU);
+        device.install(&source);
+        let owner = Arc::downgrade(&source.tex_manager());
+        let snapshot = source.memory(Clone::clone);
+        peer.memory_mut(|memory| *memory = snapshot.clone());
+        assert_eq!(RenderCapabilities::current(&peer), None);
+        assert!(!device.is_installed(&peer));
+        assert!(!is_render_effect_supported(&peer));
+
+        source.memory_mut(|memory| *memory = snapshot);
+        assert!(device.is_installed(&source.clone()));
+        assert_eq!(RenderCapabilities::current(&source), Some(CPU));
+        assert_eq!(Arc::strong_count(&device), 1);
+        drop(source);
+        assert!(owner.upgrade().is_none());
+
+        device.install(&peer);
+        assert!(device.is_installed(&peer));
+        assert!(is_render_effect_supported(&peer));
+        drop(device);
+        assert_eq!(RenderCapabilities::current(&peer), None);
     }
 
     #[test]

@@ -395,11 +395,7 @@ impl StyledGlassMaterialRequest {
             // software-sampled surface (e.g. panels above the dock) must be
             // readable by the backdrop rasterizer, which only sees host images.
             let image = Arc::new(image);
-            let handle = ctx.load_texture(
-                "miuix.glass",
-                image.as_ref().clone(),
-                TextureOptions::LINEAR,
-            );
+            let handle = ctx.load_texture("miuix.glass", image.clone(), TextureOptions::LINEAR);
             crate::generated_textures::remember_arc(handle.id(), image.clone());
             let id = output.insert(handle).id();
             // `texture_with` resolves host-provided images (album art, symbol
@@ -495,7 +491,7 @@ impl PendingGlass {
 }
 
 // Bound the retained command data per context. The caller owns the only
-// texture handle. No screen image, paint callback or strong atlas is retained.
+// texture handle. The cache shares the uploaded pixels and holds a weak atlas.
 const MAX_RENDERINGS: usize = 8;
 const COMMAND_BUDGET: usize = 128 * 1024;
 
@@ -695,6 +691,42 @@ mod tests {
                 });
             });
         }
+    }
+
+    #[test]
+    fn glass_upload_and_retained_software_rendering_share_one_pixel_buffer() {
+        let ctx = Context::default();
+        let screen = Rect::from_min_size(pos2(0., 0.), vec2(64., 32.));
+        let mut panel = request(screen);
+        panel.material.blur_radius = 0.;
+        let panel = panel.with_style(GlassDefaults::STYLE);
+        let mut slot = None;
+        let output = ctx.run(
+            RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    let source = LayerBackdrop::new(ui.id()).background(Color32::BLUE);
+                    source.record(ui, screen, |_| {});
+                    panel.texture(ui, &source, &mut slot).unwrap();
+                });
+            },
+        );
+        let id = slot.as_ref().unwrap().id();
+        let cache = ctx
+            .data(|d| d.get_temp::<Vec<Rendering>>(Id::new("miuix.glass.software")))
+            .unwrap();
+        let retained = cache.iter().find(|entry| entry.id == id).unwrap();
+        let (_, delta) = output
+            .textures_delta
+            .set
+            .iter()
+            .find(|(key, _)| *key == id)
+            .unwrap();
+        let egui::ImageData::Color(uploaded) = &delta.image;
+        assert!(Arc::ptr_eq(uploaded, &retained.image));
     }
 
     #[test]

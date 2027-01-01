@@ -1,6 +1,6 @@
 # 迁移范围与实测记录
 
-B33 的源码基准是 [Miuix 132b6d3](https://github.com/compose-miuix-ui/miuix/tree/132b6d3571920e4207403f388d6c2a823ba7cc8f)。组件库用 Rust 和 egui 实现交互与布局，桌面示例用 Tauri 2 创建原生窗口，wgpu 和 WGSL 负责绘制。运行时不创建 WebView，无需 JVM 或 Node.js。Rust 移植采用 [GPL-3.0-only](../LICENSE)，上游版权与改写说明见 [NOTICE](../NOTICE) 和 [Apache-2.0 原文](../licenses/Apache-2.0.txt)。
+B34 的源码基准是 [Miuix 132b6d3](https://github.com/compose-miuix-ui/miuix/tree/132b6d3571920e4207403f388d6c2a823ba7cc8f)。组件库用 Rust 和 egui 实现交互与布局，桌面示例用 Tauri 2 创建原生窗口，wgpu 和 WGSL 负责绘制。运行时不创建 WebView，无需 JVM 或 Node.js。Rust 移植采用 [GPL-3.0-only](../LICENSE)，上游版权与改写说明见 [NOTICE](../NOTICE) 和 [Apache-2.0 原文](../licenses/Apache-2.0.txt)。
 
 从 B32 或更早版本升级时，先看[输入、导航与材质变更](#从-b32-升级)。[组件对照表](COVERAGE.md)列出 Kotlin 组件与 Rust 入口，[基础接口与平台差异](FOUNDATIONS.md)和[补充清单](ADDITIONAL.md)说明需要宿主接入的功能。[文本输入偏好行](#文本输入偏好行)提供表单焦点与键盘操作示例。
 

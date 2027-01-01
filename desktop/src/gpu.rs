@@ -17,6 +17,7 @@ pub(crate) mod benchmark;
 #[path = "blur.rs"]
 mod blur;
 mod capabilities;
+mod font_atlas;
 mod squircle;
 pub use squircle::paint_squircle_src_over;
 #[cfg(all(test, feature = "demo"))]
@@ -351,6 +352,7 @@ pub(crate) fn prune_retired_uploads(
 ) {
     use egui::{TextureId, epaint::Primitive};
 
+    font_atlas::prune(delta);
     if delta.set.is_empty() || delta.free.is_empty() {
         return;
     }
@@ -728,7 +730,8 @@ impl Gpu {
         recorder.mark(SubmitStep::Encode);
         let mut textures = output.textures_delta;
         prune_retired_uploads(&mut textures, &jobs);
-        for (id, image) in textures.set {
+        for (id, mut image) in textures.set {
+            font_atlas::reuse(&self.renderer, id, &mut image);
             self.renderer
                 .update_texture(&self.device, &self.queue, id, &image);
         }

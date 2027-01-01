@@ -59,7 +59,7 @@ def center(rect):
 
 
 def parse(text):
-    """Require the complete successful diagnostic, including non-replayable keyed lists."""
+    """Require the complete successful diagnostic, including anchors for the separate keyed-list replay."""
     rows = iter(line.split("\t") for line in text.splitlines()
                 if line.startswith(("ANCHOR\t", "CHECKED\t")))
     result = {}

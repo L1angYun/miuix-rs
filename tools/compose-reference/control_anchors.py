@@ -11,6 +11,7 @@ import hashlib
 import os
 from pathlib import Path
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
 import capture
@@ -28,6 +29,16 @@ def traces():
     extra, _, _ = controls.batch([case("glass-dialog"), case("color-hue")])
     extra.pop("scenes.tsv")
     return files | extra
+
+
+def run_diagnostic(*command, cwd):
+    # Windows GUI parents can leave the nested JVM with invalid inherited handles.
+    # Give it real pipes and preserve the diagnostic bytes for anchor_replay.
+    result = subprocess.run(list(map(str, command)), cwd=cwd, capture_output=True,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    sys.stdout.buffer.write(result.stdout)
+    sys.stderr.buffer.write(result.stderr)
+    result.check_returncode()
 
 
 def main(argv=None):
@@ -65,7 +76,7 @@ def main(argv=None):
         runtime.write_text("\n".join([*lines[:-1], probe.stem]) + "\n", encoding="utf8")
         for name, trace in traces().items():
             (folder / name).write_bytes(trace.encode("utf8"))
-        capture.run(java, "@" + str(runtime), folder, cwd=app)
+        run_diagnostic(java, "@" + str(runtime), folder, cwd=app)
 
 
 if __name__ == "__main__":

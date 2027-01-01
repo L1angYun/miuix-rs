@@ -229,8 +229,13 @@ impl Colors {
                     .backdrop_texture(crate::gpu::OVERLAY_GLASS),
                 );
             }
-            ui.add(SwitchPreference::new("Color Preview", &mut self.preview));
-            ui.add(SwitchPreference::new("Alpha Slider", &mut self.show_alpha));
+            let preview = ui.add(SwitchPreference::new("Color Preview", &mut self.preview));
+            let alpha = ui.add(SwitchPreference::new("Alpha Slider", &mut self.show_alpha));
+            if preview.changed() || alpha.changed() {
+                // The section above was already measured with the old flags. Recompose
+                // on release so its first spring tick is the next display frame.
+                ui.ctx().request_discard("Color picker section toggled");
+            }
             if palette {
                 Frame::NONE
                     .inner_margin(Margin::symmetric(16, 0))
@@ -349,6 +354,65 @@ mod tests {
                 _ => None,
             })
             .unwrap_or_else(|| panic!("missing label {text}"))
+    }
+
+    #[test]
+    fn section_animation_starts_with_the_switch_release() {
+        for palette in [false, true] {
+            for toggle in ["Alpha Slider", "Color Preview"] {
+                let ctx = Context::default();
+                let mut state = Colors::default();
+                let mut run = |frame: usize, events| {
+                    let input = RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(386., 940.))),
+                        time: Some(frame as f64 / 60.),
+                        events,
+                        ..Default::default()
+                    };
+                    ctx.run(input, |ctx| {
+                        egui::CentralPanel::default()
+                            .frame(Frame::NONE)
+                            .show(ctx, |ui| {
+                                ui.spacing_mut().item_spacing = vec2(12., 0.);
+                                state.show(ui, palette);
+                            });
+                    })
+                };
+                let start = run(0, vec![]);
+                let pos = label_center(&start, toggle);
+                let code = label_center(&start, "Color Code").y;
+                let button = |pressed| Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                };
+                run(1, vec![Event::PointerMoved(pos), button(true)]);
+                run(2, vec![]);
+                let direction = if toggle == "Alpha Slider" { -1. } else { 1. };
+                for frame in 3..=12 {
+                    let events = if frame == 3 {
+                        vec![button(false)]
+                    } else {
+                        vec![]
+                    };
+                    let out = run(frame, events);
+                    // At density 1, 33 and 133 ms of the 38 dp spring are
+                    // 6 and 29 pixels. The first clock is the post-click frame.
+                    let shift = match frame {
+                        3 | 4 => 0.,
+                        6 => 6.,
+                        12 => 29.,
+                        _ => continue,
+                    };
+                    let dy = label_center(&out, "Color Code").y - code;
+                    assert!(
+                        (dy - direction * shift).abs() < 0.01,
+                        "palette={palette} {toggle} frame={frame}, dy={dy}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

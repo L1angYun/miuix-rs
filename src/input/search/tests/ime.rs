@@ -235,6 +235,48 @@ fn clearing_and_returning_through_the_lens_accepts_the_release_batch() {
 }
 
 #[test]
+fn a_narrow_query_scrolls_and_reports_ime_bounds_between_the_two_icons() {
+    for rtl in [false, true] {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut query = String::new();
+        let value = "Search ".repeat(20);
+        let mut draw = |time, width, events| {
+            frame(&ctx, time, events, |ui| {
+                let align = if rtl { Align::Max } else { Align::Min };
+                ui.with_layout(Layout::top_down(align), |ui| {
+                    SearchBar::new(&mut query)
+                        .inside_margin(Vec2::ZERO)
+                        .width(width)
+                        .expanded(true)
+                        .show(ui)
+                })
+                .inner
+            })
+        };
+        draw(0., 100., vec![]);
+        let (bar, out) = draw(0.1, 100., vec![Event::Ime(ImeEvent::Commit(value.clone()))]);
+        let ime = out.platform_output.ime.unwrap();
+        // Each 20 dp icon consumes another 16 + 8 dp of padding.
+        assert!(bar.response.has_focus() && bar.response.changed());
+        assert_eq!(ime.rect.left(), bar.field_rect.left() + 44.);
+        assert_eq!(ime.rect.width(), 12.);
+        assert!(ime.rect.contains(ime.cursor_rect.center()));
+        assert!(!ime.rect.intersects(bar.clear.unwrap().rect));
+        let (compressed, _) = draw(0.2, 88., vec![]);
+        assert!(compressed.response.has_focus() && compressed.clear.is_some());
+        let registered = ctx.viewport(|v| v.prev_pass.widgets.get(bar.response.id).unwrap().rect);
+        assert_eq!(registered.width(), 0.);
+        let (_, out) = draw(0.3, 100., vec![]);
+        assert_eq!(
+            out.platform_output.ime.unwrap().cursor_rect,
+            ime.cursor_rect
+        );
+        assert_eq!(query, value);
+    }
+}
+
+#[test]
 fn window_focus_hides_and_restores_the_search_cursor() {
     let ctx = Context::default();
     let mut query = String::from("keep");

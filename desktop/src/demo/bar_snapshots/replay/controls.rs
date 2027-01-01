@@ -4,8 +4,15 @@
 //! theme and optional component route come from the scene manifest.
 
 use super::{Frame, Gpu, MeshLabels, Path, Result, Scene, SnapshotViewport, parse};
+use crate::demo::bar_snapshots::section::HomeSection;
 use crate::{demo::Demo, routes::Routes};
 use std::{collections::HashSet, fmt::Write, fs};
+
+#[derive(Clone, Copy, PartialEq)]
+enum SecureList {
+    Home,
+    Preferences,
+}
 
 struct Recording<'a> {
     name: &'a str,
@@ -13,6 +20,7 @@ struct Recording<'a> {
     page: usize,
     route: &'a str,
     preference: Option<&'static str>,
+    secure: Option<SecureList>,
     frames: Vec<Frame>,
 }
 
@@ -57,11 +65,41 @@ fn recordings(
         if preference.is_some() && (page != "0" || route != "Preferences") {
             return Err(format!("{name}: expected the Preferences route").into());
         }
+        let secure = match (slug, page, route) {
+            ("home-eye", "0", "-") => Some(SecureList::Home),
+            ("preference-eye", "0", "Preferences") => Some(SecureList::Preferences),
+            ("home-eye" | "preference-eye", _, _) => {
+                return Err(format!("{name}: unexpected secure field route").into());
+            }
+            _ => None,
+        };
         if route != "-" {
             Routes::default().open(route)?;
         }
         let trace = read(name).map_err(|e| format!("{name}.tsv: {e}"))?;
         let frames = parse(&trace).map_err(|e| format!("{name}.tsv: {e}"))?;
+        if secure.is_some() {
+            // Empty editors only. These scenes never inject or inspect text.
+            let mut step = 0;
+            for (index, frame) in frames.iter().enumerate() {
+                for event in &frame.events {
+                    if index <= 5
+                        || !matches!(
+                            (step, event),
+                            (0 | 3, egui::Event::PointerMoved(_))
+                                | (1 | 4, egui::Event::PointerButton { pressed: true, .. })
+                                | (2 | 5, egui::Event::PointerButton { pressed: false, .. })
+                        )
+                    {
+                        return Err(format!("{name}: expected two visibility taps").into());
+                    }
+                    step += 1;
+                }
+            }
+            if step != 6 {
+                return Err(format!("{name}: missing visibility taps").into());
+            }
+        }
         let mut stages = HashSet::new();
         for stage in frames.iter().filter_map(|f| f.capture.as_deref()) {
             if !stages.insert(stage.to_ascii_lowercase()) {
@@ -74,6 +112,7 @@ fn recordings(
             page: page.parse()?,
             route,
             preference,
+            secure,
             frames,
         });
     }
@@ -136,7 +175,17 @@ impl Recording<'_> {
                 }
             });
         let mut preference_id = None;
+        let home = (self.secure == Some(SecureList::Home))
+            .then(|| HomeSection::measure("SecureTextField"));
+        let mut actions = ["Show password", "Hide password"].into_iter();
         for frame in self.frames {
+            if scene.frame == 5 {
+                if let Some(jump) = &home {
+                    jump.scroll()?;
+                } else if self.secure == Some(SecureList::Preferences) {
+                    preferences(&mut scene)?.preferences_fields = true;
+                }
+            }
             if let Some(title) = self.preference {
                 // ScrollToIndex("textFieldPreference") in ControlProbe.kt.
                 // ScrollArea consumes the request after layout and applies
@@ -157,12 +206,35 @@ impl Recording<'_> {
             // Events accumulate until the capture, but the IME rectangle is
             // a snapshot. PlatformOutput::append retains a previous Some.
             scene.output.platform_output.ime = None;
+            let release = self.secure.is_some()
+                && frame.events.iter().any(|event| {
+                    matches!(event, egui::Event::PointerButton { pressed: false, .. })
+                });
+            let before = scene.output.platform_output.events.len();
             let labels = if self.route == "NumberPicker" && frame.capture.is_some() {
                 Some(MeshLabels::capture(|| scene.advance(frame.events)).1)
             } else {
                 scene.advance(frame.events);
                 None
             };
+            if release {
+                let expected = actions.next().ok_or("Extra visibility tap")?;
+                let events = &scene.output.platform_output.events[before..];
+                if !events.iter().any(|event| {
+                    matches!(event,
+                        egui::output::OutputEvent::Clicked(info)
+                            if info.typ == egui::WidgetType::Button && info.enabled
+                                && info.label.as_deref() == Some(expected)
+                    )
+                }) {
+                    return Err(format!(
+                        "{}: missed {expected} on frame {}",
+                        self.name,
+                        scene.frame - 1
+                    )
+                    .into());
+                }
+            }
             if let Some(stage) = frame.capture {
                 if let Some(labels) = labels {
                     let value = picker_readout(&scene.output, &labels)
@@ -223,6 +295,9 @@ impl Recording<'_> {
                 }
                 capture(&format!("{}-{stage}.png", self.name), &mut scene)?;
             }
+        }
+        if self.secure.is_some() && actions.next().is_some() {
+            return Err(format!("{}: incomplete visibility cycle", self.name).into());
         }
         Ok(())
     }
@@ -333,6 +408,66 @@ mod tests {
     use super::*;
 
     const IDLE: &str = "capture\t3\t50000000\tidle\n";
+
+    #[test]
+    fn keyed_password_replay_hits_both_live_actions_and_rejects_neighbor_rows() -> Result<()> {
+        // ControlAnchors.kt on 132b6d35, at README density. The production
+        // replay receives all pointer positions from the trace, never this test.
+        for (slug, route, target, miss) in [
+            ("home-eye", "-", 410, 294),
+            ("preference-eye", "Preferences", 941, 1039),
+        ] {
+            let manifest = format!("scene\tpage\troute\nlight-{slug}\t0\t{route}\n");
+            for y in [target, miss] {
+                let trace = format!(
+                    "capture\t53\t883333333\tidle\n\
+                     event\t54\t900\tMove\t650\t{y}\t0\t0\n\
+                     event\t55\t916\tPress\t650\t{y}\t0\t0\n\
+                     event\t57\t950\tRelease\t650\t{y}\t0\t0\n\
+                     capture\t105\t1750000000\tshown\n\
+                     event\t106\t1766\tMove\t650\t{y}\t0\t0\n\
+                     event\t107\t1783\tPress\t650\t{y}\t0\t0\n\
+                     event\t109\t1816\tRelease\t650\t{y}\t0\t0\n\
+                     capture\t157\t2616666667\trestored\n"
+                );
+                let batch = recordings(&manifest, |_| Ok(trace.clone()))?;
+                let mut at = vec![];
+                let result = play_batch(batch, None, |_, scene| {
+                    at.push(scene.frame - 1);
+                    scene.output = Default::default();
+                    Ok(())
+                });
+                if y == target {
+                    result?;
+                    assert_eq!(at, [53, 105, 157]);
+                } else {
+                    assert!(
+                        result
+                            .unwrap_err()
+                            .to_string()
+                            .contains("missed Show password")
+                    );
+                }
+                assert!(crate::demo::bar_snapshots::section::offset().is_none());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn secure_list_routes_and_input_are_validated_before_replay() {
+        for (slug, route, message) in [
+            ("home-eye", "Preferences", "unexpected secure field route"),
+            ("preference-eye", "-", "unexpected secure field route"),
+            ("home-eye", "-", "expected two visibility taps"),
+        ] {
+            let manifest = format!("scene\tpage\troute\ndark-{slug}\t0\t{route}\n");
+            let result = recordings(&manifest, |_| {
+                Ok(format!("{IDLE}event\t6\t100\tCommit\tx\t0\t0\t0\n"))
+            });
+            assert!(result.err().unwrap().to_string().contains(message));
+        }
+    }
 
     #[test]
     fn drag_off_cancel_keeps_the_query_but_not_a_stale_ime_rectangle() -> Result<()> {

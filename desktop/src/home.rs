@@ -308,6 +308,7 @@ struct Sections<'a> {
 impl Sections<'_> {
     fn add(&mut self, name: &'static str, show: impl FnOnce(&mut Ui)) {
         if self.section.is_none_or(|filter| filter == name) {
+            crate::demo::bar_snapshots::section::observe(name, self.ui, GAP);
             self.ui.push_id(name, |ui| {
                 ui.add_space(GAP);
                 self.items.next(ui);

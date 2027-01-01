@@ -94,6 +94,7 @@ pub fn edit_query(
         || ui.input(|i| {
             i.events.iter().any(|event| match event {
                 Event::Ime(_) => true,
+                Event::Paste(_) => super::standalone_paste(&i.events),
                 // Let the shared filter pair AltGr fallback keys with the
                 // following printable text before egui processes shortcuts.
                 event if super::altgr_edit_key(event) => true,
@@ -144,7 +145,7 @@ pub fn edit_query(
     } else {
         None
     };
-    let mut buffer = Buffer(preview.as_mut().map_or(query, |p| &mut p.text));
+    let mut buffer = Buffer(preview.as_mut().map_or(&mut *query, |p| &mut p.text));
     let editor = TextEdit::singleline(&mut buffer)
         .id(id)
         .frame(false)
@@ -153,11 +154,11 @@ pub fn edit_query(
         .margin(margin)
         .desired_width(f32::INFINITY)
         .return_key(None);
-    let out = super::show_editor(ui, id, configure(editor));
+    let mut out = super::show_editor(ui, id, configure(editor));
     let mut submitted = false;
     if let Some(batch) = batch {
         submitted = batch.submit;
-        ui.input_mut(|input| input.events = batch.original);
+        batch.finish(ui, &mut out, query);
     } else if enabled && out.response.changed() {
         // Leave navigation-only keys available to suggestion lists. A
         // committed edit can itself open and focus another search this pass.

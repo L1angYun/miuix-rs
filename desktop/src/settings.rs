@@ -12,7 +12,7 @@ use miuix::{
     Palette, Preference, Slider, SmallTitle, Switch, SwitchPreference, ThemeColorSpec,
     ThemeController,
     geometry::{DEFAULT_EXTENSION, fill_squircle, squircle_points_with_extension},
-    typography::{TextStyle, uses_platform_metrics},
+    typography::{TextStyle, TextStyles, uses_platform_metrics},
 };
 
 pub(crate) mod about;
@@ -419,7 +419,7 @@ impl Settings {
                     .end_actions(|ui| {
                         ui.add(
                             miuix::Text::new(&value)
-                                .style(TextStyle::new(14.))
+                                .style(action_value_style(ui))
                                 .color(miuix::Colors::of(ui).on_surface_variant_actions),
                         );
                     })
@@ -479,11 +479,8 @@ impl Settings {
         }
         // The non-squircle variant keeps each corner radius.
         let extension = if self.squircle { DEFAULT_EXTENSION } else { 1. };
-        if selected && rect.size().min_elem() > 3. {
-            painter.add(Shape::closed_line(
-                squircle_points_with_extension(rect.shrink(1.5), 26. - 1.5, extension),
-                Stroke::new(3_f32, p.primary),
-            ));
+        if selected {
+            miuix::squircle_border_with_extension(painter, rect, 26., extension, (3., p.primary));
         }
         let area = preview.image;
         let monet = self.monet.then(|| self.controller(dark).resolve(ui.ctx()));
@@ -541,7 +538,7 @@ impl Settings {
         };
         let mut position = preview.label_top;
         if uses_platform_metrics(ui) {
-            position += PREVIEW_TEXT.galley_offset(ui, &preview.label);
+            position += preview.label_style.galley_offset(ui, &preview.label);
         }
         // ThemeModePreview fills the card width. Keep its physical center,
         // including the half pixel of an odd-width card, when selection changes.
@@ -630,8 +627,6 @@ pub(crate) fn navigation_item(
     ui.data_mut(|d| d.insert_temp(id, item));
 }
 
-const PREVIEW_TEXT: TextStyle = TextStyle::new(14.).medium();
-
 struct Preview {
     response: Response,
     dark: bool,
@@ -639,6 +634,7 @@ struct Preview {
     border: Rect,
     image: Rect,
     label_top: egui::Pos2,
+    label_style: TextStyle,
     label: std::sync::Arc<egui::Galley>,
 }
 
@@ -654,6 +650,8 @@ fn preview_row(ui: &mut Ui, wide: bool) -> [Preview; 2] {
     let top = px(8.);
     let inner = px(6.);
     let label_gap = px(8.);
+    let label_style = TextStyles::of(ui).body2.medium();
+    let line_height = px(label_style.line_height_for(ui));
     let mut height = 0_f32;
     let rtl = ui.layout().prefer_right_to_left();
     let children = [(false, "Light Mode"), (true, "Dark Mode")].map(|(dark, name)| {
@@ -667,13 +665,12 @@ fn preview_row(ui: &mut Ui, wide: bool) -> [Preview; 2] {
         let image_h = ((w - 2. * pad) / if wide { 2. } else { 1. }).round();
         let border_h = image_h + inner * 2.;
         let mut job = if uses_platform_metrics(ui) {
-            PREVIEW_TEXT.layout_job(ui, name, C::PLACEHOLDER, w / density)
+            label_style.layout_job(ui, name, C::PLACEHOLDER, w / density)
         } else {
-            settings_job(ui, name, PREVIEW_TEXT.font_size, C::PLACEHOLDER)
+            settings_job(ui, name, label_style.font_size, C::PLACEHOLDER)
         };
         job.halign = egui::Align::Center;
         job.wrap.max_width = (w / density).max(1.);
-        let line_height = px(PREVIEW_TEXT.line_height_for(ui));
         for section in &mut job.sections {
             section.format.line_height = Some(line_height / density);
         }
@@ -704,6 +701,7 @@ fn preview_row(ui: &mut Ui, wide: bool) -> [Preview; 2] {
             border,
             image,
             label_top,
+            label_style,
             label,
         }
     })
@@ -855,13 +853,23 @@ fn arrow(ui: &mut Ui, title: &str, value: &str, summary: Option<&str>) -> Respon
     }
 }
 
+// GlobalScalePreference overrides only the size of the default main text.
+fn action_value_style(ui: &Ui) -> TextStyle {
+    let roles = TextStyles::of(ui);
+    TextStyle {
+        font_size: roles.body2.font_size,
+        ..roles.main
+    }
+}
+
 fn trailing(ui: &mut Ui, value: &str, dropdown: bool) {
     let color = if ui.visuals().dark_mode {
         C::from_white_alpha(102)
     } else {
         C::from_black_alpha(102)
     };
-    let mut job = TextStyle::new(14.).layout_job(ui, value, color, f32::INFINITY);
+    let style = action_value_style(ui);
+    let mut job = style.layout_job(ui, value, color, f32::INFINITY);
     job.wrap = egui::text::TextWrapping::truncate_at_width((ui.available_width() - 18.).max(1.));
     let text = ui.painter().layout_job(job);
     let (r, _) = ui.allocate_exact_size(
@@ -871,7 +879,7 @@ fn trailing(ui: &mut Ui, value: &str, dropdown: bool) {
         ),
         Sense::hover(),
     );
-    let shift = TextStyle::new(14.).top_offset(ui);
+    let shift = style.top_offset(ui);
     ui.painter().galley(
         r.left_center() - vec2(0., text.size().y * 0.5 - shift),
         text,
@@ -922,8 +930,28 @@ fn choice(ui: &mut Ui, title: &str, labels: [&str; 2], selected: &mut bool) {
     }
 }
 
+fn preview_ramp(ctx: &Context, top: C, bottom: C) -> egui::TextureId {
+    let key = egui::Id::new("settings.theme.illustration");
+    if let Some((a, b, texture)) = ctx.data(|d| d.get_temp::<(C, C, egui::TextureHandle)>(key))
+        && (a, b) == (top, bottom)
+    {
+        return texture.id();
+    }
+    let texture = ctx.load_texture(
+        "settings.theme.illustration",
+        egui::ColorImage::new([1, 2], vec![top, bottom]),
+        egui::TextureOptions::LINEAR,
+    );
+    let id = texture.id();
+    ctx.data_mut(|d| d.insert_temp(key, (top, bottom, texture)));
+    id
+}
+
 fn gradient(painter: &Painter, rect: Rect, radius: f32, extension: f32, top: C, bottom: C) {
-    if !painter.is_visible() || !painter.clip_rect().intersects(rect) {
+    if !painter.is_visible()
+        || painter.opacity() <= 0.
+        || !painter.clip_rect().intersect(rect).is_positive()
+    {
         return;
     }
     let points = squircle_points_with_extension(rect, radius, extension);
@@ -937,7 +965,8 @@ fn gradient(painter: &Painter, rect: Rect, radius: f32, extension: f32, top: C, 
     let mut mesh = Mesh::default();
     mesh.reserve_vertices(2 * count + 1);
     mesh.reserve_triangles(3 * count);
-    mesh.colored_vertex(rect.center(), top.lerp_to_gamma(bottom, 0.5));
+    let tint = if top == bottom { top } else { C::WHITE };
+    mesh.colored_vertex(rect.center(), tint);
     let half_pixel = (0.5 / painter.pixels_per_point()).min(rect.size().min_elem() * 0.5);
     for (i, &point) in points.iter().enumerate() {
         let previous = points[(i + count - 1) % count];
@@ -946,15 +975,23 @@ fn gradient(painter: &Painter, rect: Rect, radius: f32, extension: f32, top: C, 
             .rot90()
             .normalized();
         let edge = normal * half_pixel;
-        let inner = point - edge;
-        let t = ((inner.y - rect.top()) / rect.height()).clamp(0., 1.);
-        mesh.colored_vertex(inner, top.lerp_to_gamma(bottom, t));
+        mesh.colored_vertex(point - edge, tint);
         mesh.colored_vertex(point + edge, C::TRANSPARENT);
         let a = 1 + 2 * i as u32;
         let b = 1 + 2 * ((i + 1) % count) as u32;
         mesh.add_triangle(0, a, b);
         mesh.add_triangle(a, a + 1, b + 1);
         mesh.add_triangle(a, b + 1, b);
+    }
+    if top != bottom {
+        // Brush.verticalGradient varies only with y. Rounding the colors of
+        // individual fan vertices first introduces horizontal color shifts.
+        // Map the entire image between the two texel centers, including AA.
+        mesh.texture_id = preview_ramp(painter.ctx(), top, bottom);
+        for vertex in &mut mesh.vertices {
+            let t = (vertex.pos.y - rect.top()) / rect.height();
+            vertex.uv = egui::pos2(0.5, 0.25 + 0.5 * t);
+        }
     }
     painter.add(mesh);
 }

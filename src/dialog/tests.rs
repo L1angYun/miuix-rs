@@ -2533,6 +2533,73 @@ fn recorded_exit_reads_current_scrim_for_both_the_window_and_glass_capture() {
 }
 
 #[test]
+fn the_host_mask_applies_the_solid_dialog_corner_coverage_only_once() {
+    for size in [PHONE, DESKTOP] {
+        let ctx = Context::default();
+        let fill = Color32::from_rgba_unmultiplied(24, 101, 235, 187);
+        let frame = |time, mut open| {
+            let mut panel = None;
+            let mut input = RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(8., 17.), size)),
+                time: Some(time),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .entry(input.viewport_id)
+                .or_default()
+                .native_pixels_per_point = Some(1.75);
+            let out = ctx.run(input, |ctx| {
+                panel = Dialog::new("Confirm")
+                    .background_color(fill)
+                    .corner_radius(31.5)
+                    .show_open(ctx, &mut open, |ui| {
+                        let (_, rect) = ui.allocate_space(vec2(240., 96.));
+                        ui.painter().add(squircle_shape(rect, 8., Color32::GREEN));
+                    })
+                    .rect;
+            });
+            (panel.unwrap(), out.shapes)
+        };
+        frame(0., true);
+        let (_, standalone) = frame(1., true);
+        assert!(standalone.iter().any(|entry| matches!(&entry.shape,
+            Shape::Path(p) if p.fill == fill && p.points.len() > 4)));
+        crate::menus::set_popup_filter(&ctx, |painter, _, path, alpha| {
+            assert!(path.len() > 4);
+            painter.ctx().data_mut(|data| {
+                data.insert_temp(Id::new("dialog clip"), (Rect::from_points(path), alpha));
+            });
+        });
+        for (time, open) in [(1.05, true), (1.1, false), (1.14, false)] {
+            let (panel, shapes) = frame(time, open);
+            let (clip, alpha) = ctx.data_mut(|data| {
+                let key = Id::new("dialog clip");
+                let value = data.get_temp::<(Rect, f32)>(key).unwrap();
+                data.remove::<(Rect, f32)>(key);
+                value
+            });
+            assert!(clip.min.distance(panel.min) < 0.001 && clip.max.distance(panel.max) < 0.001);
+            assert_eq!(alpha < 1., size == DESKTOP && time == 1.14);
+            assert!(
+                shapes.iter().any(|entry| matches!(&entry.shape,
+                Shape::Rect(r) if r.fill == fill && r.rect.contains_rect(clip.expand(0.5 / 1.75))))
+            );
+            assert!(
+                !shapes
+                    .iter()
+                    .any(|entry| matches!(&entry.shape, Shape::Path(p) if p.fill == fill))
+            );
+            assert!(
+                shapes.iter().any(
+                    |entry| matches!(&entry.shape, Shape::Path(p) if p.fill == Color32::GREEN)
+                )
+            );
+        }
+    }
+}
+
+#[test]
 fn surface_observes_the_drawn_scale_and_scrim_even_during_recorded_exit() {
     let ctx = Context::default();
     let screen = Rect::from_min_size(Pos2::ZERO, DESKTOP);

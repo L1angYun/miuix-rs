@@ -112,10 +112,7 @@ impl BackdropSample<'_> {
             .intersect(grid.surface)
             .intersect(grid.screen);
         let bounds = Rect::from_min_max(visible.min.round(), visible.max.round());
-        if !bounds.is_positive() || bounds.size().max_elem() > grid.limit {
-            return None;
-        }
-        let size = [bounds.width() as usize, bounds.height() as usize];
+        let size = grid.image_size(bounds.size())?;
         let transform = grid.local(bounds);
         let clear = || ColorImage::filled(size, Color32::TRANSPARENT);
         let region = |image| {

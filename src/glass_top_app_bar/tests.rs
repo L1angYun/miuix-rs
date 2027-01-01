@@ -235,12 +235,49 @@ fn pinned_measurement_effect_and_frame_clock_follow_the_center_spring() {
         assert_eq!(first.left(), centered);
         assert_eq!(sample(1).left(), start);
         assert_eq!(sample(2).left(), start);
-        for frame in [3, 5, 60] {
-            let elapsed = (frame as f32 - 2.) / 60.;
+        for (frame, millis) in [(3, 16.), (4, 33.), (5, 50.), (10, 133.), (60, 966.)] {
+            let elapsed = millis / 1e3;
             let t = std::f32::consts::TAU * elapsed / 0.35;
             let progress = 1. - (1. + t) * (-t).exp();
             let left = egui::lerp(start..=centered, progress).round();
             assert_eq!(sample(frame).left(), left);
+        }
+    }
+}
+
+#[test]
+fn title_alignment_carries_fractional_milliseconds_across_layouts_and_skipped_frames() {
+    // Compose Home, 1.75 px/pt, 720 px viewport, 98 px compact title.
+    // The spring starts at frame 2, even while the title is transparent.
+    for (hz, checkpoints) in [
+        (60., [(4, 74.), (5, 103.), (10, 227.), (15, 284.)]),
+        (120., [(9, 117.), (10, 131.), (20, 244.), (30, 290.)]),
+        (144., [(11, 124.), (12, 137.), (24, 245.), (36, 291.)]),
+        (240., [(19, 138.), (20, 147.), (40, 250.), (60, 292.)]),
+    ] {
+        for skip in [false, true] {
+            let ctx = Context::default();
+            for frame in 0..=checkpoints[3].0 {
+                let expected = checkpoints.iter().find(|&&(f, _)| f == frame);
+                if skip && frame > 2 && expected.is_none() {
+                    continue;
+                }
+                let raw = RawInput {
+                    time: Some(f64::from(frame) / hz),
+                    ..Default::default()
+                };
+                let _ = ctx.run(raw, |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        let id = ui.id().with("center");
+                        let progress = alignment::position(ui, id, true, false);
+                        assert_eq!(alignment::position(ui, id, true, false), progress);
+                        if let Some(&(_, x)) = expected {
+                            let left = egui::lerp(42_f32..=311., progress).round();
+                            assert_eq!(left, x, "hz={hz}, frame={frame}, skip={skip}");
+                        }
+                    });
+                });
+            }
         }
     }
 }
@@ -303,8 +340,8 @@ fn pinned_obstruction_restores_the_first_elided_layout_after_a_rail_retry() {
             ((1. - opacity) * 18., alpha)
         };
         assert_eq!(sample(0), (0., 1.));
-        for tick in [1, 2, 3, 4, 5, 60] {
-            let elapsed = (tick as f32 - 3.).max(0.) / 60.;
+        for (tick, millis) in [(1, 0.), (2, 0.), (3, 0.), (4, 16.), (5, 33.), (60, 950.)] {
+            let elapsed = millis / 1e3;
             let time = std::f32::consts::TAU * elapsed / 0.35;
             let blur = if reduced || text != title {
                 0.

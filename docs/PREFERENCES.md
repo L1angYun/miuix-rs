@@ -291,7 +291,7 @@ fn sort_popup(ui: &mut egui::Ui, open: &mut bool, selected: &mut usize) {
 
 [Dialog::show_in_ui](../src/dialog/host.rs#L265) 和 [GlassDialog::show_in_ui](../src/glass_dialog.rs#L561) 配合 `.render_in_root_scaffold(false)` 可将遮罩限制在最近的 Scaffold，其他面板仍可交互。没有 Scaffold、只提供 `Context` 或启用独立窗口时使用整个视口。退场前保持调用方的界面标识稳定。
 
-默认 Overlay 由当前界面绘制。普通菜单、`ListPopup`、`BottomSheet` 和 `Dialog` 的 `.window(true)` 需要宿主配合。根视口在 `Context::run` 返回后立即读取一次 [`take_window_popup(&ctx)`](../src/menus.rs#L748)，其他视口各自调用 [`take_window_popup_for(&ctx, viewport_id)`](../src/menus.rs#L754)。请求按视口和绘制轮次隔离，读取会取走该帧标记。带动画的窗口对话框在退场过程中继续请求窗口。桌面示例由[原生窗口宿主](../desktop/src/host.rs#L679)管理与主窗口客户区等大的 [Tauri 从属窗口](../desktop/src/host/dialog.rs#L38)。其他宿主需要自行实现窗口呈现。
+默认 Overlay 由当前界面绘制。普通菜单、`ListPopup`、`BottomSheet` 和 `Dialog` 的 `.window(true)` 需要宿主配合。根视口在 `Context::run` 返回后立即读取一次 [`take_window_popup(&ctx)`](../src/menus.rs#L748)，其他视口各自调用 [`take_window_popup_for(&ctx, viewport_id)`](../src/menus.rs#L754)。请求按视口和绘制轮次隔离，读取会取走该帧标记。带动画的窗口对话框在退场过程中继续请求窗口。桌面示例由[原生窗口宿主](../desktop/src/host.rs#L687)管理与主窗口客户区等大的 [Tauri 从属窗口](../desktop/src/host/dialog.rs#L38)。其他宿主需要自行实现窗口呈现。
 
 ## 示例与验证范围
 
@@ -309,7 +309,7 @@ cargo run --locked -p miuix-desktop -- --dialog-snapshots target/dialogs
 
 [菜单截图流程](../desktop/src/routes/menu_snapshots.rs#L128)通过指针事件操作普通和级联图标菜单，并检查窗口请求。[离线浏览工具](../tools/menu-gallery.py#L171)可将结果汇总为 HTML。[对话框截图流程](../desktop/src/routes/dialog_snapshots.rs#L316)覆盖 Preferences 的分组选项和独立长列表。两者采集的都是 Rust 离屏画面，无法单独验证与上游的像素差异、原生窗口焦点、层级或跨屏定位。
 
-[输入行离屏用例](../tools/compose-reference/controls.py#L104)覆盖两种主题。`preference-field` 点击 **Router**，提交“米”再按退格键删除。`preference-disabled` 点击 **Disabled**，检查它没有取得焦点。[Rust 回放](../desktop/src/demo/bar_snapshots/replay/controls.rs#L95)核对目标行与焦点，[Compose 探针](../tools/compose-reference/ControlProbe.kt#L66)通过语义操作在光标处插入已提交的文字。它们不验证系统候选窗或软键盘布局。Windows 桌面端另有[输入法事件处理](../desktop/src/events.rs#L248)和[候选窗定位](../desktop/src/host/ime.rs#L97)。
+[输入行离屏用例](../tools/compose-reference/controls.py#L104)覆盖两种主题。`preference-field` 点击 **Router**，提交“米”再按退格键删除。`preference-disabled` 点击 **Disabled**，检查它没有取得焦点。[Rust 回放](../desktop/src/demo/bar_snapshots/replay/controls.rs#L134)核对目标行与焦点，[Compose 探针](../tools/compose-reference/ControlProbe.kt#L66)通过语义操作在光标处插入已提交的文字。它们不验证系统候选窗或软键盘布局。Windows 桌面端另有[输入法事件处理](../desktop/src/events.rs#L296)和[候选窗定位](../desktop/src/host/ime.rs#L97)。
 
 在 B22 的 30 对输入偏好截图中，每对等权的整页平均绝对误差为 0.082，控件区域为 0.014。跳转到行时保留展开的标题，避免列表随标题额外上移。占位文字和已输入文字的比较见[字体测量](FONTS.md#玻璃底栏与输入文字)，全部操作见[控件回放](CONTROLS.md)。
 

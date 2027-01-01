@@ -753,8 +753,10 @@ impl<'a> GlassSearchOverlay<'a> {
                 .max_rect(rect)
                 .layout(Layout::top_down(Align::Min)),
         );
-        // TextEdit keeps a 24-point minimum line even in tighter spaces.
-        // Clip it to the weighted slot so it cannot cover either control.
+        // With an unbounded desired width TextEdit reserves at least 24 pt.
+        // Clipping alone would leave the caret and IME anchor outside the
+        // weighted slot. Use the same rounded margins as the editor.
+        let line_width = (rect.width() - margin.sum().x).max(0.);
         edit.shrink_clip_rect(text.expand(1.).intersect(rect));
         let visuals = edit.visuals_mut();
         visuals.selection.bg_fill = p.primary.gamma_multiply(0.22);
@@ -796,6 +798,7 @@ impl<'a> GlassSearchOverlay<'a> {
         let (mut field, submitted, preediting) =
             edit_query(&mut edit, id, query, active, margin, font, |editor| {
                 editor
+                    .desired_width(line_width)
                     .hint_text(label)
                     .text_color(p.on_surface)
                     .min_size(vec2(0., rect.height()))

@@ -9,7 +9,7 @@
 use crate::{
     Colors, TextStyles,
     dialog::host::{Host, OverlayArea},
-    geometry::{DEFAULT_EXTENSION, fill_squircle, squircle_points_with_corners},
+    geometry::{DEFAULT_EXTENSION, squircle_points_with_corners},
     nav::GestureVelocity,
 };
 use egui::emath::GuiRounding as _;
@@ -1281,17 +1281,21 @@ impl<'a> BottomSheet<'a> {
         let held = handle.is_pointer_button_down_on();
         let t = motion.press(ui, held);
         let size = vec2(pixels(45. + 10. * t).min(strip.width()), pixels(4.));
-        // The press scale applies to the already placed handle.
-        let center = align(strip, size) + size * 0.5;
-        let size = vec2(size.x, size.y * (1. + 0.15 * t));
+        let mut origin = align(strip, size);
+        if native {
+            // egui layout rounds the strip to its point grid. Place the
+            // handle on the physical pixel grid before applying scaleY.
+            origin = origin.round_to_pixels(density);
+        }
         let color = self.handle.unwrap_or(p.on_surface_variant_summary);
-        fill_squircle(
-            ui.painter(),
-            Rect::from_center_size(center, size),
-            2.,
+        header::paint_handle(
+            ui,
+            Rect::from_min_size(origin, size),
+            t,
             color
                 .to_opaque()
                 .gamma_multiply(if held { 0.35 } else { 0.2 }),
+            native,
         );
         let Some(TitleRow {
             style,
@@ -1980,6 +1984,9 @@ impl State {
                 // phase stays Settling. A stationary press keeps it running.
                 if drag.pending {
                     self.begin_interaction(Phase::Settling);
+                    if !drag.body {
+                        self.header.start_handle_drag();
+                    }
                 }
                 drag.pending = false;
                 self.velocity = 0.;

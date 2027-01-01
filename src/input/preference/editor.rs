@@ -186,7 +186,7 @@ impl TextFieldPreference<'_> {
             .password(session.is_some())
             .hint_text(hint::semantics(ui, accessible_hint))
             .layouter(&mut layouter);
-        let out = transform::show_editor(ui, id, editor);
+        let mut out = transform::show_editor(ui, id, editor);
         if let Some(first) = first {
             if desktop && let Some(range) = out.cursor_range {
                 let height = ui.fonts(|fonts| fonts.row_height(&font));
@@ -197,7 +197,7 @@ impl TextFieldPreference<'_> {
             }
         }
         if let Some(batch) = batch {
-            ui.input_mut(|input| input.events = batch.original);
+            batch.finish(ui, &mut out, self.text);
         }
         if !decoration.is_empty() && !self.text.is_empty() {
             hint::hide(ui, decoration);

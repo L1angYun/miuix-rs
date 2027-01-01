@@ -1187,9 +1187,24 @@ impl Picture {
         } else {
             screen.intersect(visible)
         };
-        let draws = panel.iter().filter_map(|entry| {
+        let draws = panel.iter().enumerate().filter_map(|(index, entry)| {
             if matches!(entry.shape, Shape::Noop) {
                 return None;
+            }
+            // The panel's first slot holds the default background. With a
+            // group clip, drawing an antialiased squircle here would multiply
+            // its coverage by the same mask again. SquircleSurface draws a
+            // solid rectangle under its clip. Bleed by one physical pixel so
+            // fractional edges of the host mask see a fully covered source.
+            if index == 0
+                && filter.is_some()
+                && self.surface.is_none()
+                && let Shape::Path(path) = &entry.shape
+            {
+                return Some((
+                    screen,
+                    Shape::rect_filled(visible.expand(ppp.recip()), 0., path.fill),
+                ));
             }
             let clip = clip_bounds.intersect(trans * entry.clip_rect);
             if !clip.is_positive() {

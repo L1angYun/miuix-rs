@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from NavSwipeDismiss.kt (Apache-2.0).
 
-use super::{Swipe, SwipeCapture, refresh_swipe};
+use super::{InputTarget, Swipe, SwipeCapture, refresh_swipe};
 use crate::nav::{CrossActivityEdge, NavDriver, NavMotion, NavPhase, NavSwipeDirection};
 use egui::{Id, Rect, Ui};
 use std::hash::Hash;
@@ -97,15 +97,10 @@ impl NavSwipeDismiss {
                 let global = ctx
                     .layer_transform_to_global(ui.layer_id())
                     .unwrap_or_default();
-                let mut hit = global * bounds.intersect(ui.clip_rect());
-                if self.swipe.is_none()
-                    && let Some(pos) = ui.input(|i| i.pointer.press_origin())
-                    && ctx
-                        .layer_id_at(pos)
-                        .is_some_and(|layer| layer != ui.layer_id())
-                {
-                    hit = Rect::NOTHING;
-                }
+                let hit = InputTarget {
+                    layer: ui.layer_id(),
+                    clip: global * bounds.intersect(ui.clip_rect()),
+                };
                 let mut capture = SwipeCapture {
                     id: self.id,
                     bounds: global * bounds,

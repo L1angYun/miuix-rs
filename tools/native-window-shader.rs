@@ -2,7 +2,10 @@
 
 //! Hidden Tauri consumer. Neither this app nor its SDK dependency enables demo.
 
-use miuix_tauri::{NativeWindow, RuntimeShader, ShaderError, egui, miuix::LocalRuntimeShaderCache};
+use miuix_tauri::{
+    NativeWindow, RuntimeShader, ShaderError, egui,
+    miuix::{LocalRuntimeShaderCache, RenderCapabilities, RenderTarget},
+};
 use std::sync::{Arc, Weak, mpsc};
 use tauri::Manager;
 
@@ -74,6 +77,26 @@ fn draw(ui: &mut egui::Ui, programs: &Programs) -> Result<Keys, ShaderError> {
         .inner
 }
 
+fn check_memory_copy(ctx: &egui::Context) {
+    let live = RenderCapabilities::current(ctx).expect("native renderer");
+    assert_eq!(live.target, RenderTarget::Window);
+    let snapshot = ctx.memory(Clone::clone);
+    let peer = egui::Context::default();
+    peer.memory_mut(|memory| *memory = snapshot);
+    assert_eq!(RenderCapabilities::current(&peer), None);
+    assert!(!RuntimeShader::is_supported(&peer));
+    let _ = peer.run(Default::default(), |peer| {
+        egui::CentralPanel::default().show(peer, |ui| {
+            assert!(matches!(
+                RuntimeShader::cached(ui, COLOR),
+                Err(ShaderError::Unavailable)
+            ));
+        });
+    });
+    assert_eq!(RenderCapabilities::current(ctx), Some(live));
+    assert!(RuntimeShader::is_supported(ctx));
+}
+
 fn main() {
     let (complete, result) = mpsc::channel();
     let (failed, errors) = mpsc::channel();
@@ -87,7 +110,10 @@ fn main() {
                 .render_when_hidden(true)
                 .system_fonts(false)
                 .inner_size(250., 240.)
-                .configure(|ctx| assert!(!RuntimeShader::is_supported(ctx)))
+                .configure(|ctx| {
+                    assert!(!RuntimeShader::is_supported(ctx));
+                    ctx.options_mut(|options| options.max_passes = 2.try_into().unwrap());
+                })
                 .on_error(move |reason| failed.send(reason.to_owned()).expect("error receiver"))
                 .attach(app, move |ctx, window| {
                     if finished {
@@ -104,12 +130,25 @@ fn main() {
                         .inner
                         .expect("shader draw");
                     let frame = ctx.cumulative_frame_nr();
-                    let (initial, keys) = first.get_or_insert((frame, keys));
+                    let pass = ctx.cumulative_pass_nr();
+                    if first.is_none() {
+                        check_memory_copy(ctx);
+                        ctx.request_discard("verify a retry shares the same shader cache");
+                    }
+                    let (initial, start, keys) = first.get_or_insert((frame, pass, keys));
                     if *initial == frame {
                         // Another layout pass in the same frame is not a redraw.
+                        assert_eq!(pass - *start, ctx.current_pass_index() as u64);
                         ctx.request_repaint();
                         return;
                     }
+                    assert_eq!(frame - *initial, 1);
+                    assert_eq!(pass - *start, 2);
+                    assert_eq!(ctx.current_pass_index(), 0);
+                    println!(
+                        "shader egui_frame={initial} passes={} next_frame={frame}",
+                        pass - *start
+                    );
                     assert!(keys.scoped.upgrade().is_some(), "lost the scoped program");
                     programs.try_lock().expect("provider still locked").clear();
                     assert!(keys.scoped.upgrade().is_none(), "scoped key retained");

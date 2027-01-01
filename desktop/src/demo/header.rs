@@ -184,11 +184,14 @@ impl PrimaryHeader {
             TitleMotion::wheel_pending(list)
         };
         let salt = ("content", self.page, self.sub);
+        // A keyed replay jump moves only the LazyColumn. Unlike a wheel
+        // gesture, it leaves the expanded title and its padding in place.
+        let section = home.then(super::bar_snapshots::section::offset).flatten();
         let mut out = if home {
             PrimaryList::Home(
                 OverscrollArea::vertical()
                     .id_salt(salt)
-                    .scroll_offset(offset)
+                    .scroll_offset(section.unwrap_or(offset))
                     .collapsing_header(layout.travel)
                     // Desktop touch slop is measured in physical pixels.
                     .touch_slop(18. / ui.pixels_per_point())
@@ -211,7 +214,8 @@ impl PrimaryHeader {
         let (list_offset, offset, stretch) = match &out {
             PrimaryList::Home(list) => {
                 let painted = (list.scroll.state.offset.y - list.wheel_delta).max(0.);
-                (painted, painted, list.overscroll_offset)
+                let title = if section.is_some() { 0. } else { painted };
+                (painted, title, list.overscroll_offset)
             }
             PrimaryList::Native(list) if icons => (
                 offset,

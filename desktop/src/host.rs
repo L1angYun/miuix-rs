@@ -653,6 +653,14 @@ impl View {
             ),
             Content::Native(_) => NativeWindow::zoom_for_input(&self.ctx),
         };
+        #[cfg(windows)]
+        if !self.smoke {
+            // The popup is aligned to this same client origin after layout.
+            self.input
+                .refresh_dpi_hover(&self.ctx, self.size, self.scale, || {
+                    dialog::client_cursor(&self.window)
+                });
+        }
         let mut raw = self.input.take_zoomed(
             &self.ctx,
             self.size,

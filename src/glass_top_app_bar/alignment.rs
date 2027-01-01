@@ -50,29 +50,21 @@ enum Clock {
 }
 
 impl Clock {
-    fn advance(&mut self, frame: u64, now: f64) -> f32 {
+    // FloatSpringSpec samples both displacement and velocity at whole
+    // milliseconds of play time. Carry the remainder into the next frame.
+    fn advance_millis(&mut self, frame: u64, now: f64) -> f32 {
         match *self {
             Self::Measured(first) if first != frame => *self = Self::Launched(frame),
             Self::Launched(start) if start != frame => *self = Self::Playing(now),
             Self::Playing(last) => {
-                *self = Self::Playing(now);
-                return (now - last).max(0.) as f32;
+                let start_ns = (last * 1e9).round();
+                let millis = ((now * 1e9).round() - start_ns).max(0.).div_euclid(1e6);
+                *self = Self::Playing((start_ns + millis * 1e6) / 1e9);
+                return millis as f32 / 1e3;
             }
             _ => {}
         }
         0.
-    }
-
-    // FloatSpringSpec truncates elapsed play time to whole milliseconds.
-    // Keep the fractional remainder for the next step, including layout retries.
-    fn advance_millis(&mut self, frame: u64, now: f64) -> f32 {
-        let Self::Playing(last) = *self else {
-            return self.advance(frame, now);
-        };
-        let start_ns = (last * 1e9).round();
-        let millis = ((now * 1e9).round() - start_ns).max(0.).div_euclid(1e6);
-        *self = Self::Playing((start_ns + millis * 1e6) / 1e9);
-        millis as f32 / 1e3
     }
 }
 
@@ -103,7 +95,7 @@ pub(crate) fn position(ui: &Ui, id: Id, centered: bool, pinned_small: bool) -> f
             state.centered = centered;
         }
         if animate {
-            let dt = state.clock.advance(frame, now);
+            let dt = state.clock.advance_millis(frame, now);
             state.motion.step(target, 0.35, dt);
         } else {
             state.motion = Spring::at(target);
@@ -249,7 +241,7 @@ impl Obstruction {
             return this;
         }
         let visible = f32::from(limit > 0.);
-        let dt = this.clock.advance(frame, now);
+        let dt = this.clock.advance_millis(frame, now);
         this.alpha.step(visible, this.response, dt);
         this.blur.step(1. - visible, this.response, dt);
         if this.alpha.active(visible) || this.blur.active(1. - visible) {

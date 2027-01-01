@@ -88,6 +88,103 @@ fn password_cut_keeps_the_selection_and_the_mark_but_display_mapping_allows_cut(
 }
 
 #[test]
+fn standalone_paste_separates_recent_ime_and_typing_in_both_line_modes() {
+    for single in [true, false] {
+        let ctx = Context::default();
+        let mut text = String::new();
+        let mut state = TextEditState::default();
+        let mut run = |events| {
+            let (response, _) = retried(&ctx, events, |ui| {
+                ui.add(
+                    TextField::new(&mut text)
+                        .single_line(single)
+                        .state(&mut state),
+                )
+            });
+            (response, text.clone(), state.cursor.char_range())
+        };
+        run(vec![]).0.request_focus();
+        assert_eq!(run(vec![Event::Ime(ImeEvent::Preedit("mi".into()))]).1, "");
+        assert_eq!(run(vec![Event::Ime(ImeEvent::Commit("米".into()))]).1, "米");
+        let pasted = if single { "米A\tB C" } else { "米A\tB\nC" };
+        assert_eq!(run(vec![Event::Paste("A\tB\nC".into())]).1, pasted);
+        assert_eq!(run(vec![Event::Text("!".into())]).1, format!("{pasted}!"));
+        assert_eq!(run(key(Key::Z, Modifiers::COMMAND)).1, pasted);
+        let (_, before, caret) = run(key(Key::Z, Modifiers::COMMAND));
+        assert_eq!(before, "米");
+        assert_eq!(caret.unwrap().as_sorted_char_range(), 1..1);
+        assert_eq!(run(key(Key::Z, Modifiers::COMMAND)).1, "");
+        assert_eq!(run(key(Key::Y, Modifiers::COMMAND)).1, "米");
+        assert_eq!(run(key(Key::Y, Modifiers::COMMAND)).1, pasted);
+        assert_eq!(run(key(Key::Y, Modifiers::COMMAND)).1, format!("{pasted}!"));
+    }
+}
+
+#[test]
+fn standalone_paste_clears_redo_only_after_an_accepted_replacement() {
+    let ctx = Context::default();
+    let mut text = String::new();
+    let mut run = |events| {
+        let (response, _) = frame(&ctx, events, |ui| {
+            ui.add(
+                GlassTextField::new(&mut text)
+                    .single_line(true)
+                    .input_transformation(|s| format!("{s}#"))
+                    .accept_insertion(|s| s != "!#"),
+            )
+        });
+        (response, text.clone())
+    };
+    run(vec![]).0.request_focus();
+    assert_eq!(run(vec![Event::Text("a".into())]).1, "a#");
+    assert_eq!(run(vec![Event::Paste("b".into())]).1, "a#b#");
+    assert_eq!(run(key(Key::Z, Modifiers::COMMAND)).1, "a#");
+    assert!(!run(vec![Event::Paste("!".into())]).0.changed());
+    assert_eq!(run(key(Key::Y, Modifiers::COMMAND)).1, "a#b#");
+    assert_eq!(run(key(Key::Z, Modifiers::COMMAND)).1, "a#");
+    assert_eq!(run(vec![Event::Paste("c".into())]).1, "a#c#");
+    let (response, actual) = run(key(Key::Y, Modifiers::COMMAND));
+    assert!(!response.changed());
+    assert_eq!(actual, "a#c#");
+}
+
+#[test]
+fn standalone_paste_also_has_its_own_undo_in_queries_and_preferences() {
+    for query in [false, true] {
+        let ctx = Context::default();
+        let mut text = String::new();
+        let id = Id::new("paste");
+        let mut run = |events| {
+            let (response, _) = frame(&ctx, events, |ui| {
+                if query {
+                    crate::input::query::edit_query(
+                        ui,
+                        id,
+                        &mut text,
+                        true,
+                        egui::Margin::ZERO,
+                        FontId::proportional(17.),
+                        |editor| editor,
+                    )
+                    .0
+                } else {
+                    ui.add(crate::TextFieldPreference::new("Name", &mut text).id(id))
+                }
+            });
+            (response, text.clone())
+        };
+        run(vec![]).0.request_focus();
+        assert_eq!(run(vec![Event::Text("A".into())]).1, "A");
+        assert_eq!(run(vec![Event::Paste("B".into())]).1, "AB");
+        assert_eq!(run(vec![Event::Text("C".into())]).1, "ABC");
+        assert_eq!(run(key(Key::Z, Modifiers::COMMAND)).1, "AB");
+        assert_eq!(run(key(Key::Z, Modifiers::COMMAND)).1, "A");
+        assert_eq!(run(key(Key::Y, Modifiers::COMMAND)).1, "AB");
+        assert_eq!(run(key(Key::Y, Modifiers::COMMAND)).1, "ABC");
+    }
+}
+
+#[test]
 fn native_undo_redo_applies_neither_the_shortcut_nor_the_transform_twice() {
     let ctx = Context::default();
     let mut value = String::new();

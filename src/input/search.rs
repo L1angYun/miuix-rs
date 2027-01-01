@@ -755,6 +755,9 @@ impl SearchBar<'_> {
             font,
             |editor| {
                 editor
+                    // TextEdit otherwise scrolls against a 24-point minimum
+                    // even when the decorator leaves a narrower text slot.
+                    .desired_width(edit_rect.width())
                     .hint_text(hint)
                     .text_color(foreground)
                     .min_size(vec2(0., height))

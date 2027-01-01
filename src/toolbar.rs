@@ -16,6 +16,7 @@
 //! ```
 
 use crate::{Palette, Squircle, press_feedback::PressFeedbackType};
+use egui::emath::GuiRounding;
 use egui::{
     Align2, Area, Color32, Context, CursorIcon, Frame, Id, InnerResponse, Margin, Order, Rect,
     Sense, Shape, Stroke, Ui, UiBuilder, Vec2, vec2,
@@ -233,7 +234,21 @@ impl Surface {
         if kind == SurfaceKind::Card {
             crate::controls::cancel_press(ui, &mut out.response);
         }
-        let rect = out.response.rect;
+        // Compose places a card at integer pixel bounds. egui rounds layout
+        // to 1/32 point instead, so translating a card by an integer number
+        // of pixels can still change the coverage of its antialiased rim.
+        // Align the painted contour and clip together, keeping layout and
+        // input bounds unchanged, including for fractional scroll offsets.
+        let mut rect = out.response.rect;
+        if kind == SurfaceKind::Card
+            && ui.is_rect_visible(rect)
+            && crate::typography::uses_platform_metrics(ui)
+        {
+            let aligned = rect.round_to_pixels(ui.pixels_per_point());
+            if aligned.is_positive() {
+                rect = aligned;
+            }
+        }
         let corners = self.corners.unwrap_or_else(|| Squircle::of(ui));
         let path = corners.points(rect, self.radius);
         crate::material::clip::surface(ui, base, rect, &path);
@@ -492,6 +507,69 @@ mod tests {
     use super::*;
     use TooltipAnchorPosition::*;
     use egui::pos2;
+
+    #[test]
+    fn platform_card_rim_translates_by_whole_pixels_after_reflow() {
+        let density = 1.75;
+        for platform in [false, true] {
+            let ctx = crate::typography::test_metrics_context(platform);
+            let render = |y: f32| {
+                let mut layout = Rect::NOTHING;
+                let mut input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(420., 800.))),
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&input.viewport_id)
+                    .unwrap()
+                    .native_pixels_per_point = Some(density);
+                let out = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(Frame::NONE)
+                        .show(ctx, |ui| {
+                            ui.add_space(y / density);
+                            layout = crate::Card::new()
+                                .color(Color32::RED)
+                                .show(ui, |ui| ui.set_min_height(168.))
+                                .response
+                                .rect;
+                        });
+                });
+                let points = out
+                    .shapes
+                    .into_iter()
+                    .find_map(|item| {
+                        let Shape::Vec(layers) = item.shape else {
+                            return None;
+                        };
+                        match layers.into_iter().next()? {
+                            Shape::Path(path) if path.fill == Color32::RED => Some(path.points),
+                            _ => None,
+                        }
+                    })
+                    .expect("card background");
+                let bounds = Rect::from_points(&points);
+                if platform {
+                    assert_eq!(bounds, layout.round_to_pixels(density));
+                } else {
+                    assert_eq!(bounds, layout);
+                }
+                points
+            };
+            let baseline = render(591.);
+            for dy in [-67., 67.] {
+                let shifted = render(591. + dy);
+                if platform {
+                    assert_eq!(shifted.len(), baseline.len());
+                    for (a, b) in baseline.iter().zip(shifted) {
+                        assert_eq!(a.x, b.x);
+                        assert!(((b.y - a.y) * density - dy).abs() < 0.0002);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn small_smooth_surface_keeps_its_outer_corners_with_a_wide_border() {

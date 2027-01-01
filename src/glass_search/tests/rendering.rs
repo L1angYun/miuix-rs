@@ -148,6 +148,52 @@ fn the_first_commit_reserves_the_clear_slot_for_text_and_native_ime() {
 }
 
 #[test]
+fn narrow_search_keeps_the_ime_inside_the_text_slot_and_resets_on_cancel() {
+    for rtl in [false, true] {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut open = true;
+        let mut query = String::new();
+        let mut draw = |open: &mut bool, inset, events| {
+            let mut result = None;
+            let out = ctx.run(raw(events), |ctx| {
+                result = GlassSearchOverlay::new("narrow ime")
+                    .right_to_left(rtl)
+                    .horizontal_insets(inset, inset)
+                    .show(ctx, open, &mut query, |_, q| q.to_owned());
+            });
+            (result.unwrap(), out.platform_output.ime)
+        };
+        draw(&mut open, 0., vec![]);
+        draw(&mut open, 0., vec![]);
+        let (_, wide) = draw(&mut open, 0., vec![Event::Paste("Long query ".repeat(8))]);
+        let (tight, ime) = draw(&mut open, 115., vec![]);
+        let ime = ime.unwrap();
+        // 112 minus two 16 dp pads, two 8 dp gaps and the 28/24 dp icons.
+        let field = tight.field.rect;
+        assert_eq!(field.width(), 112.);
+        assert!(tight.field.has_focus());
+        assert_eq!(ime.rect.width(), 12.);
+        assert_eq!(ime.rect.left() - field.left(), if rtl { 48. } else { 52. });
+        assert!(ime.rect.expand(1.).contains(ime.cursor_rect.center()));
+        assert!(!ime.rect.intersects(tight.clear.unwrap().rect));
+        let (_, settled) = draw(&mut open, 115., vec![]);
+        assert_eq!(settled.unwrap().cursor_rect, ime.cursor_rect);
+        assert_eq!(ctx.read_response(tight.field.id).unwrap().rect, field);
+        let (restored, ime) = draw(&mut open, 0., vec![]);
+        assert_eq!(ime.unwrap().cursor_rect, wide.unwrap().cursor_rect);
+        restored.cancel.request_focus();
+        let (_, ime) = draw(&mut open, 115., vec![key(Key::Enter)]);
+        assert!(!open && ime.is_none() && !restored.cancel.has_focus());
+        open = true;
+        draw(&mut open, 115., vec![]);
+        let (fresh, ime) = draw(&mut open, 115., vec![]);
+        assert!(fresh.field.has_focus() && fresh.inner.is_empty() && fresh.clear.is_none());
+        assert_eq!(ime.unwrap().rect.width(), 44.);
+    }
+}
+
+#[test]
 fn the_empty_hint_disappears_on_the_first_mark_without_hiding_the_caret() {
     for palette in [Palette::LIGHT, Palette::DARK] {
         let ctx = Context::default();

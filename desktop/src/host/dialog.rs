@@ -157,6 +157,13 @@ fn client_position(
     )
 }
 
+pub(super) fn client_cursor(window: &Window) -> Option<PhysicalPosition<f64>> {
+    Some(client_position(
+        window.cursor_position().ok()?,
+        window.inner_position().ok()?,
+    ))
+}
+
 /// Tao on Windows suppresses repeated WM_MOUSEMOVE coordinates per HWND,
 /// even after CursorLeft or a focus change. A stationary click or wheel
 /// event can arrive without the move that supplies its scroll target.
@@ -181,10 +188,7 @@ pub(super) fn recover_cursor(
     };
     Some(WindowEvent::CursorMoved {
         device_id: *device_id,
-        position: client_position(
-            window.cursor_position().ok()?,
-            window.inner_position().ok()?,
-        ),
+        position: client_cursor(window)?,
         modifiers: *modifiers,
     })
 }

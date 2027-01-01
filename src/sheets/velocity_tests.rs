@@ -86,6 +86,130 @@ fn recorded_acceleration_and_reversal_match_the_compose_spring_at_50_ms() {
 }
 
 #[test]
+fn half_sheet_handle_release_inherits_only_an_active_drag_tween() {
+    // Both reference traces hold the pointer still through the initial 100 ms
+    // press, then drag. Only the fast release interrupts the second tween.
+    for (offsets, release, width) in [
+        (&[7., 14., 21., 35., 63., 112.][..], 72, 84.),
+        (&[21., 42., 63., 84., 105., 126., 147., 168.][..], 81, 88.),
+    ] {
+        let ctx = crate::typography::test_metrics_context(true);
+        let density = 1.75;
+        let screen = vec2(720., 1563.) / density;
+        let mut open = true;
+        ctx.style_mut(|style| {
+            style.spacing.item_spacing.y = 0.;
+            style.animation_time = 0.;
+        });
+        let point = |dy: f32| egui::pos2(360. / density, (680. + dy) / density);
+        for frame in 57..=release + 3 {
+            if frame == 59 {
+                ctx.style_mut(|style| style.animation_time = 0.2);
+            }
+            let events = match frame {
+                58 => vec![Event::PointerMoved(point(0.))],
+                _ if frame == 59 || frame == release => vec![Event::PointerButton {
+                    pos: point(if frame == 59 {
+                        0.
+                    } else {
+                        *offsets.last().unwrap()
+                    }),
+                    pressed: frame == 59,
+                    button: PointerButton::Primary,
+                    modifiers: Default::default(),
+                }],
+                _ if (66..66 + offsets.len()).contains(&frame) => {
+                    vec![Event::PointerMoved(point(offsets[frame - 66]))]
+                }
+                _ => vec![],
+            };
+            let mut raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, screen)),
+                time: Some(frame as f64 / 60.),
+                events,
+                ..Default::default()
+            };
+            raw.viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(density);
+            let out = ctx.run(raw, |ctx| {
+                BottomSheet::new("grip")
+                    .drag_handle_color(Color32::RED)
+                    .show(ctx, &mut open, |ui| ui.add_space(904. / density - 24.));
+            });
+            let expected = if frame == 58 {
+                79.
+            } else if frame == release - 1 || frame == release {
+                96.
+            } else if frame == release + 3 {
+                width
+            } else {
+                continue;
+            };
+            let held = (59..release).contains(&frame);
+            let tint = Color32::RED.gamma_multiply(if held { 0.35 } else { 0.2 });
+            let rect = out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Path(p) if p.fill == tint => Some(Rect::from_points(&p.points)),
+                    _ => None,
+                })
+                .expect("handle");
+            assert_eq!((rect.width() * density).round(), expected, "frame {frame}");
+            assert!(((rect.center().y * density).fract() - 0.5).abs() < 0.001);
+            if held {
+                // The measured 7 px shape grows 0.525 px on either side.
+                assert!((rect.height() * density - 8.05).abs() < 0.001);
+                let edges = out.shapes.iter().filter(|s| {
+                    matches!(&s.shape, Shape::Path(p) if p.fill == tint.gamma_multiply(0.525))
+                        && (s.clip_rect.height() * density - 1.).abs() < 0.001
+                });
+                assert_eq!(edges.count(), 2);
+            }
+        }
+    }
+}
+
+#[test]
+fn handle_retarget_uses_the_previous_sample_and_respects_reduced_motion() {
+    let ctx = Context::default();
+    let mut header = HeaderMotion::default();
+    let mut sample = |time, held, restart| {
+        if restart {
+            header.start_handle_drag();
+        }
+        let mut value = 0.;
+        let _ = ctx.run(
+            RawInput {
+                time: Some(time),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    value = header.press(ui, held);
+                    assert_eq!(header.press(ui, held), value);
+                });
+            },
+        );
+        value
+    };
+    let ease = crate::easing::fast_out_slow_in;
+    assert_eq!(sample(0., true, false), 0.);
+    let last = sample(0.037, true, false);
+    assert!((last - ease(0.37)).abs() < 1e-5);
+    let drag = sample(0.060, true, true);
+    assert!((drag - egui::lerp(last..=1., ease(0.23))).abs() < 1e-5);
+    let released = sample(0.075, false, false);
+    assert!((released - drag * (1. - ease(0.10))).abs() < 1e-5);
+    ctx.style_mut(|style| style.animation_time = 0.);
+    assert_eq!(sample(0.080, false, false), 0.);
+    assert_eq!(sample(0.085, true, true), 1.);
+    assert_eq!(sample(0.090, false, false), 0.);
+}
+
+#[test]
 fn glass_handle_and_nested_body_use_the_final_release_velocity() {
     // At 20 ms per movement, averaging from DOWN through UP would dismiss
     // the reversal and the pause, but reject both accelerating flings.

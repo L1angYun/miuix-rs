@@ -99,10 +99,7 @@ impl BackdropSample<'_> {
         let screen = Rect::from_min_size(Pos2::ZERO, screen_extent_px(view, density));
         let pixels = TSTransform::new(-view.min.to_vec2() * density, density);
         let grid = PixelGrid::on_grid(self, 1., pixels, screen)?;
-        let size = grid.screen.size().ceil();
-        if size.max_elem() > grid.limit {
-            return None;
-        }
+        let screen_size = grid.image_size(grid.screen.size())?;
         // Unlike a viewport scissor, a screen texture must cover the entire
         // requested extent. Keep the original trailing edge for every level.
         let padding = grid.padding(self.effects.plan());
@@ -136,7 +133,7 @@ impl BackdropSample<'_> {
         Some(PendingBackdrop {
             region,
             bounds,
-            screen_size: [size.x as usize, size.y as usize],
+            screen_size,
         })
     }
 
@@ -213,12 +210,8 @@ impl BackdropSample<'_> {
         offset: Vec2,
         texture: &mut impl FnMut(TextureId) -> Option<&'a ColorImage>,
     ) -> Option<ColorImage> {
-        let extent = bounds.size().ceil();
-        if extent.max_elem() > grid.limit {
-            return None;
-        }
-        let mut region =
-            ColorImage::filled([extent.x as usize, extent.y as usize], Color32::TRANSPARENT);
+        let size = grid.image_size(bounds.size())?;
+        let mut region = ColorImage::filled(size, Color32::TRANSPARENT);
         self.draw_into(&mut region, grid.raster(bounds, offset), texture)?;
         Some(region)
     }
@@ -284,6 +277,19 @@ pub(super) struct PixelGrid {
 }
 
 impl PixelGrid {
+    // The host's texture limit is per axis. ColorImage also needs a
+    // representable contiguous allocation, including when a small crop
+    // will only be padded to the full screen later by PendingBackdrop.
+    pub(super) fn image_size(&self, extent: Vec2) -> Option<[usize; 2]> {
+        let size = extent.ceil();
+        if !size.is_finite() || size.min_elem() < 1. || size.max_elem() > self.limit {
+            return None;
+        }
+        let (width, height) = (size.x as usize, size.y as usize);
+        std::alloc::Layout::array::<Color32>(width.checked_mul(height)?).ok()?;
+        Some([width, height])
+    }
+
     fn padding(&self, plan: Plan<'_>) -> Vec2 {
         // Pointwise ramps (including zero-radius tints) have no spatial
         // dependencies. Never request an adjacent texture just for them.
@@ -554,6 +560,59 @@ mod tests {
                 });
                 assert_eq!(image.size, [390, 480]);
                 assert_eq!(image[(389, 479)], Color32::GREEN);
+                Some(())
+            })
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn translated_viewport_recovers_exact_pixel_endpoints_without_snapping_neighbors() {
+        let density = 1.2;
+        let pixels = vec2(480., 40.);
+        let view = Rect::from_min_size(pos2(120., 120.), pixels / density);
+        assert!(view.width() * density > pixels.x);
+        assert!(view.height() * density < pixels.y);
+        assert_eq!(screen_extent_px(view, density), pixels);
+        let next = Rect::from_min_max(view.min, pos2(view.max.x.next_up(), view.max.y.next_down()));
+        assert_eq!(screen_extent_px(next, density), next.size() * density);
+        frame(view, density, |ui| {
+            let page = LayerBackdrop::new(Id::new("translated")).background(Color32::BLUE);
+            page.record(ui, view, |_| {});
+            page.sample(ui, view, &BackdropEffects::new(), |sample| {
+                let pending = sample.pending_image_with(|_| None)?;
+                let image = pending.finish(|_, origin, extent| {
+                    assert_eq!(origin, Pos2::ZERO);
+                    assert_eq!(extent, pixels);
+                });
+                assert_eq!(image.size, [480, 40]);
+                Some(())
+            })
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn pending_capture_checks_screen_allocation_even_for_a_small_crop() {
+        let view = Rect::from_min_size(Pos2::ZERO, Vec2::splat(16.));
+        frame(view, 1., |ui| {
+            let page = LayerBackdrop::new(Id::new("small")).background(Color32::BLUE);
+            page.record(ui, view, |_| {});
+            page.sample(ui, view, &BackdropEffects::new(), |sample| {
+                let ctx = sample.ctx;
+                let saved = ctx.input(|i| i.max_texture_side);
+                ctx.input_mut(|i| i.max_texture_side = usize::MAX);
+                // The first square fits the pixel count but overflows the
+                // byte layout. The second overflows the pixel count too.
+                for shift in [usize::BITS / 2 - 1, usize::BITS / 2] {
+                    let size = Vec2::splat((1_usize << shift) as f32);
+                    let oversized = BackdropSample {
+                        screen_rect: Rect::from_min_size(Pos2::ZERO, size),
+                        ..sample
+                    };
+                    assert!(oversized.pending_image_with(|_| None).is_none());
+                }
+                ctx.input_mut(|i| i.max_texture_side = saved);
                 Some(())
             })
             .unwrap();
