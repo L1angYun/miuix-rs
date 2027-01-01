@@ -367,6 +367,8 @@ impl<'a> ListPopup<'a> {
 
     /// By default, toggle on the anchor and dismiss on outside tap, Escape, back, or `ui.close()`.
     /// During the exit only the retained drawing is painted, so this returns `None`.
+    /// An immediate reopen after closing on pointer-down can also return
+    /// `None` for one pass while the backdrop releases the old row's press.
     pub fn show<R>(self, content: impl FnOnce(&mut Ui) -> R) -> Option<InnerResponse<R>> {
         self.show_inner(false, |ui, _| content(ui))
     }
@@ -393,7 +395,7 @@ impl<'a> ListPopup<'a> {
             // A custom row may have closed without animation and left its
             // hit layer offscreen for exactly one input pass.
             if ctx.layer_transform_to_global(layer).is_some() {
-                ctx.set_transform_layer(layer, TSTransform::IDENTITY);
+                release_inactive_area(ctx, layer);
             }
             return None;
         }
@@ -401,6 +403,13 @@ impl<'a> ListPopup<'a> {
         let now = ctx.input(|i| i.time);
         let animate = ctx.style().animation_time > 0.;
         let was_visible = state.motion.open;
+        // Once the old id has been retired, a delayed release has no
+        // target. Host::tap would otherwise treat it as an outside tap.
+        let old_press = state.releasing_press;
+        if old_press {
+            state.releasing_press =
+                ctx.input(|i| i.pointer.any_down() && !i.pointer.any_released());
+        }
         let has_room = self.bounds.is_positive();
         let allowed =
             self.anchor.enabled() && (has_room || (!host.window && host.bounds.is_positive()));
@@ -422,7 +431,8 @@ impl<'a> ListPopup<'a> {
             let back = host.takes_back(ctx) && ctx.input_mut(crate::nav::take_discrete_back);
             // The previous frame's reveal owns the current pointer event. A
             // click in another scaffold never reached this popup's backdrop.
-            let outside = host.tap(ctx).is_some_and(|p| {
+            let tap = if old_press { None } else { host.tap(ctx) };
+            let outside = tap.is_some_and(|p| {
                 corner_tap = self.window
                     && self
                         .window_frame
@@ -469,9 +479,13 @@ impl<'a> ListPopup<'a> {
                 && ctx
                     .read_response(id.with("dismiss"))
                     .is_some_and(|hit| hit.is_pointer_button_down_on());
-            state.backdrop_only = !has_room;
+            let defer = has_room && !was_visible && custom::defer_for_old_press(ctx, layer);
+            if defer {
+                state.releasing_press = ctx.input(|i| i.pointer.any_down());
+            }
+            state.backdrop_only = !has_room || defer;
             let mut measured = state.first_eight.take().filter(|_| limit_rows);
-            if !has_room {
+            if state.backdrop_only {
                 // The frame can temporarily cover a whole local scaffold.
                 // Keep its pointer barrier, but don't measure or focus rows.
                 // Unlike Popup::show, this bare Ui has no Area covering the
@@ -532,8 +546,8 @@ impl<'a> ListPopup<'a> {
                 let transform = ctx.layer_transform_to_global(layer).unwrap_or_default();
                 ctx.set_transform_layer(layer, shift * transform);
                 ctx.request_repaint();
-            } else if ctx.layer_transform_to_global(layer).is_some() {
-                ctx.set_transform_layer(layer, TSTransform::IDENTITY);
+            } else {
+                release_inactive_area(ctx, layer);
             }
             if state.picture.is_none() && state.motion.finished() {
                 return None;
@@ -552,7 +566,7 @@ impl<'a> ListPopup<'a> {
             if let Some(picture) = state.picture {
                 ctx.data_mut(|d| d.remove::<egui::scroll_area::State>(picture.scroll));
             }
-            if response.is_some() {
+            if ctx.layer_transform_to_global(layer).is_some() {
                 store_popup_with_input(ctx, key, None::<State>, [None; 2], Some(layer));
             }
             if let Some(finished) = self.finished {
@@ -768,12 +782,33 @@ impl<'a> ListPopup<'a> {
     }
 }
 
+// No rows were registered in this pass, but egui still consults the last
+// pass's Area for ScrollArea wheel routing. Keep it out of the way until
+// the end of this pass, even after an immediate close from a live row.
+fn release_inactive_area(ctx: &Context, layer: LayerId) {
+    let old = ctx.memory(|m| {
+        if m.areas().visible_last_frame(&layer) {
+            m.area_rect(layer.id)
+        } else {
+            None
+        }
+    });
+    if let Some(rect) = old {
+        let screen = ctx.screen_rect();
+        let dx = screen.right() - rect.left() + screen.width();
+        ctx.set_transform_layer(layer, TSTransform::from_translation(vec2(dx, 0.)));
+    } else if ctx.layer_transform_to_global(layer).is_some() {
+        ctx.set_transform_layer(layer, TSTransform::IDENTITY);
+    }
+}
+
 #[derive(Clone, Default)]
 struct State {
     motion: Motion,
     picture: Option<Picture>,
     backdrop_only: bool,
     backdrop_press: bool,
+    releasing_press: bool,
     first_eight: Option<Vec2>,
     custom_origin: Option<egui::Pos2>,
 }

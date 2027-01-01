@@ -42,6 +42,128 @@ fn button(x: f32, y: f32, pressed: bool) -> Event {
 }
 
 #[test]
+fn navigation_alpha_only_fades_children_on_a_real_fallback() {
+    let texture = TextureId::User(82);
+    for alpha in [0., 0.5] {
+        for (prepared, renderer, expected) in [
+            (false, None, alpha),
+            (true, None, 1.),
+            (false, Some(false), alpha * 0.5),
+            (true, Some(false), 1.),
+            (false, Some(true), 1.),
+        ] {
+            let seen = Cell::new(None);
+            frame(&Context::default(), 1., vec![], |ui| {
+                ui.set_opacity(0.5);
+                let mut active = 0;
+                let mut bar = GlassNavigationBar::new(&mut active, &[""])
+                    .surface_alpha(0.75)
+                    .alpha(alpha)
+                    .icon_painter(|p, _, _, _, _| seen.set(Some(p.opacity())));
+                if prepared {
+                    bar = bar.backdrop_texture(texture);
+                }
+                if renderer.is_some() {
+                    bar = bar.effect(crate::GlassEffect::new().alpha(0.5).styled_material_with(
+                        None,
+                        |_, request| {
+                            assert_eq!(request.request.alpha, alpha * 0.5);
+                            (renderer == Some(true)).then_some(texture)
+                        },
+                    ));
+                }
+                ui.add(bar);
+                assert_eq!(ui.opacity(), 0.5);
+            });
+            assert_eq!(
+                seen.get(),
+                Some(expected * 0.5),
+                "{alpha} {prepared} {renderer:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn pressed_badge_and_icon_share_one_layer_inside_the_fallback() {
+    // Inspect the actual groups sent to the compositor. A blue icon under
+    // a green badge must not be attenuated before the two overlap.
+    type Layers = Vec<(f32, Vec<Color32>)>;
+    #[derive(Clone, Copy)]
+    enum Mode {
+        Flat,
+        MaterialOnly,
+        Uniform,
+        KnownFlat,
+    }
+    let key = egui::Id::new("navigation layers");
+    let ctx = Context::default();
+    Palette::LIGHT.apply(&ctx);
+    ctx.style_mut(|s| s.animation_time = 0.);
+    crate::set_glass_popup_filter(&ctx, |p, first, _, alpha, radius| {
+        assert_eq!(radius, 0.);
+        let colors = p.ctx().graphics(|g| {
+            g.get(p.layer_id())
+                .unwrap()
+                .all_entries()
+                .skip(first.0 + 1)
+                .filter_map(|entry| match &entry.shape {
+                    Shape::Rect(r) => Some(r.fill),
+                    Shape::Path(path) => Some(path.fill),
+                    Shape::Vec(parts) => parts.iter().find_map(|part| match part {
+                        Shape::Path(path) => Some(path.fill),
+                        _ => None,
+                    }),
+                    _ => None,
+                })
+                .filter(|&c| {
+                    [Color32::WHITE, Color32::RED, Color32::BLUE, Color32::GREEN].contains(&c)
+                })
+                .collect()
+        });
+        p.ctx().data_mut(|d| {
+            d.get_temp_mut_or_default::<Layers>(egui::Id::new("navigation layers"))
+                .push((alpha, colors))
+        });
+    });
+    let draw = |events, mode| {
+        frame(&ctx, 1., events, |ui| {
+            let mut active = 0;
+            let bar = GlassNavigationBar::new(&mut active, &["", ""])
+                .min_height(150.)
+                .alpha(0.5)
+                .selected_color(Color32::RED)
+                .unselected_color(Color32::BLUE)
+                .icon_painter(|p, _, rect, tint, _| {
+                    p.rect_filled(rect, 0., tint);
+                })
+                .badge(1, Badge::dot().container_color(Color32::GREEN));
+            ui.add(match mode {
+                Mode::Flat => bar,
+                Mode::MaterialOnly => bar.surface_alpha(0.5),
+                Mode::Uniform => bar.backdrop(Color32::GRAY),
+                Mode::KnownFlat => bar.effect(crate::GlassEffect::new().alpha(0.5)),
+            });
+        });
+        ctx.data_mut(|d| d.remove_temp::<Layers>(key).unwrap_or_default())
+    };
+    let pressed = (0.6, vec![Color32::BLUE, Color32::GREEN]);
+    let all = vec![Color32::WHITE, Color32::RED, Color32::BLUE, Color32::GREEN];
+    assert_eq!(draw(vec![], Mode::Flat), [(0.5, all.clone())]);
+    assert_eq!(
+        draw(vec![button(250., 116., true)], Mode::Flat),
+        [pressed.clone(), (0.5, all.clone())]
+    );
+    for mode in [Mode::MaterialOnly, Mode::Uniform] {
+        assert_eq!(
+            draw(vec![], mode).as_slice(),
+            std::slice::from_ref(&pressed)
+        );
+    }
+    assert_eq!(draw(vec![], Mode::KnownFlat), [pressed, (0.25, all)]);
+}
+
+#[test]
 fn measurement_tracks_wrapping_and_insets_without_allocating_or_drawing() {
     let ctx = Context::default();
     for density in [1., 1.75] {
@@ -253,6 +375,63 @@ fn uniform_navigation_backdrop_matches_the_thin_glass_preset_and_dynamic_tint() 
             ] {
                 assert_eq!(material(backdrop, dark, tint), preset.blend(backdrop, 1.));
             }
+        }
+    }
+}
+
+#[test]
+fn glass_defaults_follow_linear_background_luminance_and_replace_indicator_alpha() {
+    let backdrop = Color32::from_rgb(80, 173, 251);
+    // 160 is above half the sRGB range but below half the linear range.
+    for (gray, dark, tint, rest, held) in [
+        (160, true, Color32::WHITE, 0.12, 0.26),
+        (200, false, Color32::BLACK, 0.06, 0.16),
+    ] {
+        for dynamic in [false, true] {
+            let ctx = Context::default();
+            let mut theme = if dynamic {
+                crate::Colors::platform_dynamic(!dark)
+            } else {
+                crate::Colors::fixed(!dark)
+            };
+            theme.background = Color32::from_gray(gray);
+            theme.primary = Color32::from_rgba_unmultiplied(255, 0, 0, 128);
+            theme.apply(&ctx);
+            ctx.style_mut(|style| style.animation_time = 0.);
+            let mut active = 0;
+            let ink = Cell::new(Color32::TRANSPARENT);
+            let mut draw = |events| {
+                frame(&ctx, 1., events, |ui| {
+                    ui.add(
+                        GlassNavigationBar::new(&mut active, &["", ""])
+                            .backdrop(backdrop)
+                            .icon_painter(|_, i, _, color, _| {
+                                if i == 0 {
+                                    ink.set(color);
+                                }
+                            }),
+                    );
+                })
+            };
+            let first = draw(vec![]);
+            let body = material(
+                backdrop,
+                dark,
+                dynamic.then_some(theme.surface_container_high),
+            );
+            assert!(!path(&first, body).is_empty());
+            let indicator = if dynamic { Color32::RED } else { tint };
+            assert!(!path(&first, indicator.gamma_multiply(rest)).is_empty());
+            assert_eq!(
+                ink.get(),
+                if dynamic {
+                    theme.primary
+                } else {
+                    theme.on_background
+                }
+            );
+            let press = draw(vec![button(90., 26., true)]);
+            assert!(!path(&press, indicator.gamma_multiply(held)).is_empty());
         }
     }
 }

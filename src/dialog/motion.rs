@@ -37,7 +37,11 @@ pub(super) struct Motion {
     glass: bool,
     interrupted: bool,
     pub position: f32,
+    alpha: f32,
+    alpha_from: f32,
+    alpha_velocity: f32,
     pub dim: f32,
+    skip_dim: bool,
     pub back: f32,
     velocity: f32,
     start: f64,
@@ -53,8 +57,10 @@ pub(super) struct Motion {
     pub back_dim: f32,
 }
 impl Motion {
-    pub fn set_preset(&mut self, preset: super::DialogMotion) {
+    pub fn set_preset(&mut self, preset: super::DialogMotion, dim: bool) {
         self.glass = preset == super::DialogMotion::Glass;
+        // LaunchedEffect(show) only starts a dim job when enabled at launch.
+        self.skip_dim = !dim;
     }
 
     #[cfg(test)]
@@ -96,12 +102,19 @@ impl Motion {
             self.centered_at_start = centered;
             self.open = open;
             self.from = self.position;
+            self.alpha_from = self.alpha;
+            self.alpha_velocity = 0.;
             self.dim_from = self.dim;
             self.start_clock(now);
             self.cancelling = false;
             if open {
                 self.back = 0.;
                 self.back_dim = 0.;
+                if !centered {
+                    // The compact panel is opaque, even if it becomes
+                    // centered before its slide reaches the resting position.
+                    self.alpha = 1.;
+                }
             } else {
                 self.interrupted = self.position != 1. || self.velocity != 0.;
                 if centered || !self.glass {
@@ -133,7 +146,11 @@ impl Motion {
         }
         if !animate {
             self.position = f32::from(open);
-            self.dim = self.position;
+            self.alpha = self.position;
+            self.alpha_velocity = 0.;
+            if !open || !self.skip_dim {
+                self.dim = self.position;
+            }
             self.dim_from = self.dim;
             self.velocity = 0.;
             self.back = back;
@@ -172,7 +189,9 @@ impl Motion {
             } else {
                 eased(0.30)
             };
-            self.dim = egui::lerp(self.dim_from..=1., dim_progress);
+            if !self.skip_dim {
+                self.dim = egui::lerp(self.dim_from..=1., dim_progress);
+            }
             let damping = if self.centered_at_start {
                 0.8
             } else if self.glass {
@@ -185,23 +204,34 @@ impl Motion {
             if self.glass && !self.centered_at_start {
                 self.advance_spring(self.glass_exit(), 0., now);
             } else {
-                self.position = self.from * (1. - eased(0.20));
+                let remaining = 1. - eased(0.20);
+                self.position = self.from * remaining;
+                if self.centered_at_start {
+                    self.alpha = self.alpha_from * remaining;
+                }
             }
             let dim_progress = if self.glass {
                 (elapsed / self.exit_dim).min(1.)
             } else {
                 eased(self.exit_dim)
             };
-            self.dim = self.dim_from * (1. - dim_progress);
-            if self.position <= self.threshold {
+            if !self.skip_dim {
+                self.dim = self.dim_from * (1. - dim_progress);
+            }
+            if self.position <= self.threshold && (!self.centered_at_start || self.alpha <= 0.) {
                 self.position = 0.;
+                self.alpha = 0.;
                 self.dim = 0.;
                 self.velocity = 0.;
             }
         }
     }
     fn advance_spring(&mut self, spec: SpringSpec, target: f32, now: f64) {
-        if self.position == target && self.velocity == 0. {
+        let fade_in = self.open && self.centered_at_start;
+        if self.position == target
+            && self.velocity == 0.
+            && (!fade_in || (self.alpha == target && self.alpha_velocity == 0.))
+        {
             return;
         }
         // Compose samples a spring at whole milliseconds of play time.
@@ -215,20 +245,35 @@ impl Motion {
         }
         let dt = (ms - self.previous_ms).min(1000) as f32 / 1000.;
         self.previous_ms = ms;
-        let (x, v) = spring(spec, self.position - target, self.velocity, dt);
-        self.position = target + x;
-        self.velocity = v;
-        if x.abs() < 0.001 && v.abs() < spec.stiffness.sqrt() * 0.001 {
-            self.position = target;
-            self.velocity = 0.;
+        let advance = |value: f32, velocity: f32| {
+            let (x, v) = spring(spec, value - target, velocity, dt);
+            if x.abs() < 0.001 && v.abs() < spec.stiffness.sqrt() * 0.001 {
+                (target, 0.)
+            } else {
+                (target + x, v)
+            }
+        };
+        let next = advance(self.position, self.velocity);
+        if fade_in {
+            // Reuse the panel sample until an interrupted compact slide
+            // gives the two Animatables different starting conditions.
+            (self.alpha, self.alpha_velocity) =
+                if (self.alpha, self.alpha_velocity) == (self.position, self.velocity) {
+                    next
+                } else {
+                    advance(self.alpha, self.alpha_velocity)
+                };
         }
+        (self.position, self.velocity) = next;
     }
     pub fn finished(self) -> bool {
-        !self.open && self.position <= 0.
+        !self.open && self.position <= 0. && self.alpha <= 0.
     }
     pub fn moving(self) -> bool {
         self.position != f32::from(self.open)
-            || self.dim != f32::from(self.open)
+            || (!self.skip_dim && self.dim != f32::from(self.open))
+            || (self.centered_at_start
+                && (self.alpha != f32::from(self.open) || self.alpha_velocity != 0.))
             || self.velocity != 0.
             || self.cancelling
     }
@@ -237,13 +282,7 @@ impl Motion {
         (start + (1. - start) * self.position) * (1. - 0.2 * self.back)
     }
     pub fn centered_alpha(self) -> f32 {
-        // Compact entry snaps alphaProgress to one. Crossing the breakpoint
-        // during that slide only changes the transform, not the alpha track.
-        if self.centered_at_start {
-            self.position.clamp(0., 1.)
-        } else {
-            1.
-        }
+        self.alpha.clamp(0., 1.)
     }
     pub fn slide(self, distance: f32, ppp: f32) -> f32 {
         ((1. - self.position + self.back) * distance * ppp).round() / ppp

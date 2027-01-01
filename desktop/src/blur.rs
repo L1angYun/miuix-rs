@@ -638,6 +638,18 @@ impl SharedGlass {
         let mut params = Params::default();
         params[2..8].copy_from_slice(&[sigma, f32::from(dark), 0., 0., 1., 1.]);
         params[8] = preset;
+        // H reads complete 2x2 blocks on the original screen. V reads
+        // their centers in the ceil-sized scratch, including at odd sizes.
+        for (i, side) in size.into_iter().enumerate() {
+            let extent = if axis == 0 {
+                (side as f32 * 0.5).max(1.)
+            } else {
+                side.div_ceil(2).max(1) as f32
+            };
+            let covered = (side / 2).max(1) as f32;
+            params[20 + i] = 0.5 / extent;
+            params[22 + i] = (covered - 0.5) / extent;
+        }
         params[24..].copy_from_slice(&material.tint(false));
         params[axis] = step;
         params
@@ -653,7 +665,8 @@ impl SharedGlass {
         let size = targets.size;
         let density = targets.density;
         let material = targets.material;
-        // Odd extents repeat the clamp-to-edge texel for the last pair.
+        // Keep the trailing cells for replay. The shader repeats the last
+        // complete convolution there, excluding any unpaired source pixel.
         let reduced = size.map(|n| n.div_ceil(2));
         let intermediate = blur_image(device, "Horizontal blur", reduced);
         let glass = blur_image(device, "Glass material", reduced);
@@ -2049,6 +2062,27 @@ mod tests {
     }
 
     #[test]
+    fn shared_glass_uses_complete_block_centers_in_each_input_grid() {
+        let thin = GlassMaterial::Thin(false);
+        let bounds = |size, axis| SharedGlass::params(size, 1.75, thin, axis)[20..24].to_vec();
+        assert_eq!(
+            bounds([101, 203], 0),
+            [1. / 101., 1. / 203., 99. / 101., 201. / 203.]
+        );
+        assert_eq!(
+            bounds([101, 203], 1),
+            [0.5 / 51., 0.5 / 102., 49.5 / 51., 100.5 / 102.]
+        );
+        for axis in 0..2 {
+            assert_eq!(bounds([1, 1], axis), [0.5; 4]);
+            assert_eq!(
+                bounds([100, 202], axis),
+                [1. / 100., 1. / 202., 99. / 100., 201. / 202.]
+            );
+        }
+    }
+
+    #[test]
     #[ignore = "requires a wgpu adapter"]
     fn shared_targets_follow_glass_usage_and_reuse_texture_ids_across_theme_changes()
     -> crate::gpu::Result<()> {
@@ -2647,11 +2681,21 @@ mod tests {
             })?;
             // Averaging alternating white and black yields 50% gray before the
             // three PuredThinGlassLight layers, or 195/255 after them.
-            for i in [0, 128, 64, 192] {
-                let value = pixels[4 * i * (w as usize + 1)];
+            // On an odd side the last stripe is unpaired. Sampling that
+            // stripe as a full cell darkens the entire trailing blur halo.
+            for (x, y) in [
+                (0, 0),
+                (128, 128),
+                (64, 64),
+                (192, 192),
+                (w - 1, 128),
+                (128, h - 1),
+                (w - 1, h - 1),
+            ] {
+                let value = pixels[4 * (y * w + x) as usize];
                 assert!(
                     value.abs_diff(195) <= 2,
-                    "{w}x{h}, vertical={vertical}, {i}: {value}"
+                    "{w}x{h}, vertical={vertical}, ({x}, {y}): {value}"
                 );
             }
         }

@@ -30,7 +30,9 @@ use crate::{
     glass_effect::{EdgeStroke, GlassColorLayer},
     sheets::{BottomSheet, BottomSheetResponse, SheetDecoration, SheetMotion, SheetPaint},
 };
-use egui::{Color32, Context, Rect, TextureId, Ui, Vec2, layers::ShapeIdx};
+use egui::{
+    Color32, Context, Rect, TextureId, Ui, Vec2, emath::GuiRounding as _, layers::ShapeIdx,
+};
 use std::hash::Hash;
 
 pub type GlassBottomSheetResponse<R> = BottomSheetResponse<R>;
@@ -318,10 +320,15 @@ impl SheetDecoration for Decoration {
         if !self.sample_scrim {
             surface.scrim = Color32::TRANSPARENT;
         }
+        // egui lays out the Area in 1/32 pt increments. At 3x a full
+        // 1220 px sheet ends at 1219.96875 px, leaving the last pixel
+        // inside the AA fringe. Compose paints at integer pixel bounds.
+        surface.rect = surface.rect.round_to_pixels(ui.pixels_per_point());
         self.surface.decorate(ui, surface);
     }
 
     fn header(&self, ui: &Ui, header: Rect, radius: f32, mask: f32, slots: [ShapeIdx; 3]) {
+        let header = header.round_to_pixels(ui.pixels_per_point());
         self.paint_band(ui, header, radius, mask, slots);
     }
 }

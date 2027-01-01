@@ -299,7 +299,7 @@ impl GlassBands {
         let outer = self.outer;
         let side = egui::vec2(screen[0] as f32, screen[1] as f32);
         // One extra block for rounding the shader radius, one physical pixel
-        // for bilinear filtering. Odd extents repeat the final source texel.
+        // for bilinear filtering. Odd extents repeat the final complete block.
         let guard = egui::Vec2::splat(2. * padding as f32 + 3.);
         let lo = egui::vec2(outer.left as f32, outer.top as f32) * 2. - guard;
         let hi = egui::vec2(outer.right as f32, outer.bottom as f32) * 2. + guard;

@@ -11,8 +11,8 @@ use miuix::{
     SliderPreference, SwitchPreference, Text, color::ColorSpace, typography::TextStyles,
 };
 
-/// Keep straight RGB for the code rows. egui premultiplies Color32, so an
-/// alpha-only edit would otherwise round the channels or erase them at zero.
+/// ColorCodeSection reads straight RGB even when the alpha track is hidden.
+/// At zero opacity every swatch has the same premultiplied Color32.
 #[derive(Clone, Copy)]
 struct Selected {
     rgb: Color32,
@@ -72,6 +72,7 @@ pub(super) struct Colors {
     selected: Option<Selected>,
     space: usize,
     preview: bool,
+    show_alpha: bool,
     gray: bool,
     rows: f32,
     hues: f32,
@@ -84,6 +85,7 @@ impl Default for Colors {
             selected: None,
             space: 0,
             preview: false,
+            show_alpha: true,
             gray: true,
             rows: 7.,
             hues: 12.,
@@ -161,17 +163,21 @@ impl Colors {
             let response = if palette {
                 ui.add(
                     ColorPalette::grid(&mut color)
+                        .straight_rgb(&mut selected.rgb)
                         .rows(self.rows.round() as usize)
                         .hue_columns(self.hues.round() as usize)
                         .include_gray_column(self.gray)
                         .corner_radius(self.radius)
-                        .show_preview(self.preview),
+                        .show_preview(self.preview)
+                        .show_alpha(self.show_alpha),
                 )
             } else {
                 ui.add(
                     ColorPicker::new(&mut color)
+                        .straight_rgb(&mut selected.rgb)
                         .color_space(ColorSpace::ALL[self.space])
-                        .show_preview(self.preview),
+                        .show_preview(self.preview)
+                        .show_alpha(self.show_alpha),
                 )
             };
             if response.changed() {
@@ -224,6 +230,7 @@ impl Colors {
                 );
             }
             ui.add(SwitchPreference::new("Color Preview", &mut self.preview));
+            ui.add(SwitchPreference::new("Alpha Slider", &mut self.show_alpha));
             if palette {
                 Frame::NONE
                     .inner_margin(Margin::symmetric(16, 0))
@@ -330,6 +337,150 @@ mod tests {
         (message, output)
     }
 
+    fn label_center(output: &egui::FullOutput, text: &str) -> Pos2 {
+        output
+            .shapes
+            .iter()
+            .find_map(|item| match &item.shape {
+                egui::Shape::Text(t) if t.galley.text() == text => {
+                    let center = t.visual_bounding_rect().center();
+                    item.clip_rect.contains(center).then_some(center)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing label {text}"))
+    }
+
+    #[test]
+    fn alpha_switch_resizes_both_editors_without_changing_the_color() {
+        for palette in [false, true] {
+            let ctx = Context::default();
+            let mut demo = Colors {
+                selected: Some(Selected::new(Color32::from_rgba_unmultiplied(
+                    255, 0, 0, 128,
+                ))),
+                ..Default::default()
+            };
+            let visible = step(&ctx, &mut demo, palette, vec![]).1;
+            let switch = label_center(&visible, "Alpha Slider");
+            assert!(demo.show_alpha);
+            assert!(switch.y > label_center(&visible, "Color Preview").y);
+            if palette {
+                assert!(switch.y < label_center(&visible, "Rows").y);
+            }
+            let code = label_center(&visible, "#80FF0000");
+            frame(&ctx, &mut demo, palette, Some(switch));
+            let hidden = step(&ctx, &mut demo, palette, vec![]).1;
+            assert!(!demo.show_alpha && !demo.preview);
+            // The hidden track removes its 26dp height and 12dp gap.
+            let shift = code.y - label_center(&hidden, "#80FF0000").y;
+            assert!(
+                (shift - 38.).abs() < 0.01,
+                "palette={palette}, shift={shift}"
+            );
+            let switch = label_center(&hidden, "Alpha Slider");
+            frame(&ctx, &mut demo, palette, Some(switch));
+            let restored = step(&ctx, &mut demo, palette, vec![]).1;
+            assert!(demo.show_alpha && !demo.preview);
+            assert!(label_center(&restored, "#80FF0000").distance(code) < 0.01);
+        }
+    }
+
+    #[test]
+    fn hidden_alpha_keeps_color_codes_in_sync_at_zero_opacity() {
+        for palette in [false, true] {
+            let ctx = Context::default();
+            let red = if palette { 187 } else { 255 };
+            let mut demo = Colors {
+                selected: Some(Selected::new(Color32::from_rgb(red, 0, 0))),
+                ..Default::default()
+            };
+            frame(&ctx, &mut demo, palette, None);
+            // A 330dp-wide grid has 178dp of swatches. The picker has three
+            // tracks spanning 102dp. Tap the start of the alpha track.
+            let body_height = if palette { 178. } else { 102. };
+            let alpha_y = 28. + body_height + 12. + 13.;
+            frame(&ctx, &mut demo, palette, Some(pos2(41., alpha_y)));
+            assert_eq!(demo.selected.unwrap().alpha, 0);
+            for title in ["Alpha Slider", "Color Preview"] {
+                let out = step(&ctx, &mut demo, palette, vec![]).1;
+                frame(&ctx, &mut demo, palette, Some(label_center(&out, title)));
+            }
+            assert!(!demo.show_alpha && demo.preview);
+            frame(&ctx, &mut demo, palette, None);
+            // The preview now shifts the editor by 38dp. Select the green
+            // swatch or the midpoint of the HSV hue slider (cyan).
+            let (target, expected) = if palette {
+                (
+                    pos2(142., 155.),
+                    ["#0000BB00", "0, 187, 0, 0.0", "120°, 100%, 37%"],
+                )
+            } else {
+                (
+                    pos2(193., 79.),
+                    ["#0000FFFF", "0, 255, 255, 0.0", "180°, 100%, 50%"],
+                )
+            };
+            frame(&ctx, &mut demo, palette, Some(target));
+            let out = step(&ctx, &mut demo, palette, vec![]).1;
+            assert_eq!(demo.selected.unwrap().codes(), expected);
+            for code in expected {
+                label_center(&out, code);
+            }
+            frame(
+                &ctx,
+                &mut demo,
+                palette,
+                Some(label_center(&out, "Alpha Slider")),
+            );
+            frame(&ctx, &mut demo, palette, None);
+            frame(&ctx, &mut demo, palette, Some(pos2(345., alpha_y + 38.)));
+            assert_eq!(
+                demo.selected.unwrap().codes()[0],
+                if palette { "#00BB00" } else { "#00FFFF" }
+            );
+            if palette {
+                // A second swatch at alpha 1/255 would decode as full blue
+                // from Color32 alone, losing its actual 0xBB channel.
+                frame(&ctx, &mut demo, true, Some(pos2(42., alpha_y + 38.)));
+                frame(&ctx, &mut demo, true, Some(pos2(244., 155.)));
+                assert_eq!(demo.selected.unwrap().codes()[0], "#010000BB");
+            }
+        }
+    }
+
+    #[test]
+    fn alpha_and_preview_shift_the_code_section_by_one_desktop_track_each() {
+        use miuix::typography::{FontWeight, set_platform_metrics};
+        for palette in [false, true] {
+            let ctx = Context::default();
+            let mut fonts = egui::FontDefinitions::default();
+            let stack = fonts.families[&egui::FontFamily::Proportional].clone();
+            fonts.families.insert(FontWeight::Normal.family(), stack);
+            ctx.set_fonts(fonts);
+            set_platform_metrics(&ctx, true);
+            let scale = 1.75;
+            ctx.set_pixels_per_point(scale);
+            let mut demo = Colors::default();
+            frame(&ctx, &mut demo, palette, None);
+            let mut out = step(&ctx, &mut demo, palette, vec![]).1;
+            let start = label_center(&out, "Color Code").y;
+            // ControlAnchors.kt rounds the 26dp track and its 12dp gap
+            // separately at 1.75x. Each section therefore consumes 46 + 21px.
+            for (title, expected) in [
+                ("Alpha Slider", -67.),
+                ("Color Preview", 0.),
+                ("Alpha Slider", 67.),
+                ("Color Preview", 0.),
+            ] {
+                frame(&ctx, &mut demo, palette, Some(label_center(&out, title)));
+                out = step(&ctx, &mut demo, palette, vec![]).1;
+                let delta = (label_center(&out, "Color Code").y - start) * scale;
+                assert!((delta - expected).abs() < 0.05, "{title}: {delta}px");
+            }
+        }
+    }
+
     #[test]
     fn picker_uses_four_spaces_and_copies_the_current_alpha() {
         let ctx = Context::default();
@@ -346,18 +497,7 @@ mod tests {
         frame(&ctx, &mut demo, false, Some(pos2(193., 155.)));
         assert_eq!(demo.selected.unwrap().codes()[0], "#80FF0000");
         let output = step(&ctx, &mut demo, false, vec![]).1;
-        let label = |text: &str| {
-            output
-                .shapes
-                .iter()
-                .find_map(|item| match &item.shape {
-                    egui::Shape::Text(t) if t.galley.text() == text => {
-                        Some(t.visual_bounding_rect().center())
-                    }
-                    _ => None,
-                })
-                .unwrap()
-        };
+        let label = |text: &str| label_center(&output, text);
         let code = label("#80FF0000");
         assert!(frame(&ctx, &mut demo, false, Some(label("HEX"))).is_none());
         assert!(frame(&ctx, &mut demo, false, Some(code)).is_none());

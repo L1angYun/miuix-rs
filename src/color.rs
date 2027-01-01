@@ -14,6 +14,7 @@
 
 mod grid;
 mod sliders;
+mod visibility;
 
 pub use sliders::{Checkerboard, ColorSlider, ColorSpace, HsvChannel, OkLabChannel, OkLchChannel};
 
@@ -24,11 +25,52 @@ use egui::{
 };
 use std::sync::{Arc, Weak};
 
+// Compose retains RGB even at zero alpha. Color32 is premultiplied, so use
+// the optional opaque binding (or the widget's cache) to recover those bytes.
+struct ColorBinding<'a> {
+    packed: &'a mut Color32,
+    rgb: Option<&'a mut Color32>,
+}
+
+impl<'a> ColorBinding<'a> {
+    fn new(packed: &'a mut Color32) -> Self {
+        Self { packed, rgb: None }
+    }
+
+    fn base(&self, cached: Option<Color32>) -> Color32 {
+        let color = *self.packed;
+        if color.a() == 255 {
+            return color;
+        }
+        self.rgb
+            .as_deref()
+            .copied()
+            .or(cached)
+            .filter(|&rgb| rgb.a() == 255 && with_alpha(rgb, color.a()) == color)
+            .unwrap_or_else(|| with_alpha(color, 255))
+    }
+
+    fn finish(self, response: &mut Response, color: Color32, base: Color32, edited: bool) {
+        let changed = *self.packed != color;
+        if changed {
+            *self.packed = color;
+            response.mark_changed();
+        }
+        if (edited || changed)
+            && let Some(rgb) = self.rgb
+            && *rgb != base
+        {
+            *rgb = base;
+            response.mark_changed();
+        }
+    }
+}
+
 /// Circular presets with [`Self::new`], or a continuous grid of tints and
 /// shades with [`Self::grid`]. Swatch selection preserves opacity.
 #[must_use = "add the palette to a Ui"]
 pub struct ColorPalette<'a> {
-    selected: &'a mut Color32,
+    selected: ColorBinding<'a>,
     colors: &'a [Color32],
     grid: Option<grid::Grid>,
     corners: Option<crate::Squircle>,
@@ -40,7 +82,7 @@ pub struct ColorPalette<'a> {
 impl<'a> ColorPalette<'a> {
     pub fn new(selected: &'a mut Color32, colors: &'a [Color32]) -> Self {
         Self {
-            selected,
+            selected: ColorBinding::new(selected),
             colors,
             grid: None,
             corners: None,
@@ -54,7 +96,7 @@ impl<'a> ColorPalette<'a> {
     /// The 26-point preview and alpha track are enabled by default.
     pub fn grid(selected: &'a mut Color32) -> Self {
         Self {
-            selected,
+            selected: ColorBinding::new(selected),
             colors: &[],
             grid: Some(grid::Grid::default()),
             corners: None,
@@ -62,6 +104,12 @@ impl<'a> ColorPalette<'a> {
             preview: true,
             alpha: true,
         }
+    }
+
+    /// Bind the opaque RGB alongside the selected color. See [`ColorPicker::straight_rgb`].
+    pub fn straight_rgb(mut self, rgb: &'a mut Color32) -> Self {
+        self.selected.rgb = Some(rgb);
+        self
     }
 
     pub fn width(mut self, width: f32) -> Self {
@@ -98,11 +146,13 @@ impl<'a> ColorPalette<'a> {
         self
     }
 
+    /// Reveal the preview from the top, including the gap below it.
     pub fn show_preview(mut self, enabled: bool) -> Self {
         self.preview = enabled;
         self
     }
 
+    /// Reveal the opacity slider from the bottom. Hiding it preserves opacity.
     pub fn show_alpha(mut self, enabled: bool) -> Self {
         self.alpha = enabled;
         self
@@ -138,18 +188,16 @@ impl Widget for ColorPalette<'_> {
         let width = self.width.unwrap_or(ui.available_width());
         let columns = (((width + PITCH - SIZE) / PITCH) as usize).clamp(1, self.colors.len());
         let rows = self.colors.len().div_ceil(columns);
-        let mut size = vec2((columns - 1) as f32, (rows - 1) as f32) * PITCH + Vec2::splat(SIZE);
-        let channel_pitch = sliders::pitch(ui);
-        if self.preview || self.alpha {
-            size.x = size.x.max(52.);
-            size.y += channel_pitch * (f32::from(self.preview) + f32::from(self.alpha));
-        }
-        let (rect, mut response) = ui.allocate_exact_size(size, Sense::hover());
+        let size = vec2((columns - 1) as f32, (rows - 1) as f32) * PITCH + Vec2::splat(SIZE);
+        let id = ui.next_auto_id();
+        let (sections, mut response) =
+            visibility::Sections::allocate(ui, id, size, self.preview, self.alpha);
         let palette = Palette::of(ui);
-        let old = *self.selected;
-        let start = rect.min + vec2(0., channel_pitch * f32::from(self.preview));
+        let mut selected = *self.selected.packed;
+        let start = sections.origin;
         let memory = response.id.with("swatch_color");
-        let mut base = sliders::solid(ui, memory, old);
+        let original = self.selected.base(ui.data(|d| d.get_temp(memory)));
+        let mut base = original;
         let mut items = Vec::with_capacity(self.colors.len());
         for (i, &color) in self.colors.iter().enumerate() {
             let offset = vec2((i % columns) as f32, (i / columns) as f32) * PITCH;
@@ -157,7 +205,7 @@ impl Widget for ColorPalette<'_> {
             let item = ui.interact(swatch, response.id.with(i), Sense::click());
             if item.clicked() {
                 base = with_alpha(color, 255);
-                *self.selected = with_alpha(base, old.a());
+                selected = with_alpha(base, selected.a());
             }
             items.push(item);
         }
@@ -168,7 +216,7 @@ impl Widget for ColorPalette<'_> {
             .or_else(|| {
                 self.colors
                     .iter()
-                    .position(|&c| old.a() > 0 && with_alpha(c, old.a()) == *self.selected)
+                    .position(|&c| selected.a() > 0 && with_alpha(c, selected.a()) == selected)
             });
         for (index, item) in items.into_iter().enumerate() {
             let color = with_alpha(self.colors[index], 255);
@@ -206,24 +254,16 @@ impl Widget for ColorPalette<'_> {
             response |= item.on_hover_cursor(CursorIcon::PointingHand);
         }
         ui.data_mut(|d| d.insert_temp(memory, base));
-        if self.alpha {
-            let id = response.id.with("alpha");
-            response |= sliders::alpha_slider(
-                ui,
-                id,
-                sliders::bottom(rect),
-                base,
-                self.selected,
-                SliderHapticEffect::default(),
-                extension,
-            );
-        }
-        if self.preview {
-            sliders::preview(ui, rect, *self.selected, extension);
-        }
-        if old != *self.selected {
-            response.mark_changed();
-        }
+        sections.draw(
+            ui,
+            &mut response,
+            base,
+            &mut selected,
+            SliderHapticEffect::default(),
+            extension,
+        );
+        self.selected
+            .finish(&mut response, selected, base, base != original);
         response
     }
 }
@@ -233,7 +273,7 @@ impl Widget for ColorPalette<'_> {
 /// Hue and saturation survive passing through gray or black, independently per picker.
 #[must_use = "add the color picker to a Ui"]
 pub struct ColorPicker<'a> {
-    color: &'a mut Color32,
+    color: ColorBinding<'a>,
     width: Option<f32>,
     space: Option<ColorSpace>,
     preview: bool,
@@ -244,13 +284,23 @@ pub struct ColorPicker<'a> {
 impl<'a> ColorPicker<'a> {
     pub fn new(color: &'a mut Color32) -> Self {
         Self {
-            color,
+            color: ColorBinding::new(color),
             width: None,
             space: None,
             preview: true,
             alpha: true,
             haptic_effect: SliderHapticEffect::default(),
         }
+    }
+
+    /// Keep a second, opaque copy of the RGB channels to edit transparent colors.
+    /// Initialize it with the same RGB as the main color, at full opacity.
+    /// The main color supplies alpha and takes precedence if the two disagree.
+    /// Edits update both bindings and report a change even when the packed
+    /// color stays transparent. External updates should set both bindings.
+    pub fn straight_rgb(mut self, rgb: &'a mut Color32) -> Self {
+        self.color.rgb = Some(rgb);
+        self
     }
 
     /// Override the available width. At least 52 points are reserved for the hue strip.
@@ -273,14 +323,15 @@ impl<'a> ColorPicker<'a> {
         self
     }
 
-    /// Select the channel layout and toggle its color preview.
+    /// Select the channel layout and reveal its color preview from the top.
     pub fn show_preview(mut self, enabled: bool) -> Self {
         self.space.get_or_insert_default();
         self.preview = enabled;
         self
     }
 
-    /// Select the channel layout and toggle its checkerboard alpha slider.
+    /// Select the channel layout and reveal its alpha slider from the bottom.
+    /// Hiding the slider leaves the selected color's opacity intact.
     pub fn show_alpha(mut self, enabled: bool) -> Self {
         self.space.get_or_insert_default();
         self.alpha = enabled;
@@ -492,7 +543,9 @@ impl Widget for ColorPicker<'_> {
         let (rect, mut response) =
             ui.allocate_exact_size(vec2(width, height + 38.0), Sense::hover());
         let id = response.id.with("hsv");
-        let mut state = Selection::read(*self.color, ui.data(|d| d.get_temp(id)));
+        let previous = ui.data(|d| d.get_temp::<Selection>(id));
+        let base = self.color.base(previous.map(|s| s.rgb));
+        let mut state = Selection::read(base, previous);
         let before = state.hsv;
         let area = Rect::from_min_size(rect.min, vec2(width, height));
         let bar = Rect::from_min_size(rect.left_bottom() - vec2(0.0, 26.0), vec2(width, 26.0));
@@ -502,10 +555,9 @@ impl Widget for ColorPicker<'_> {
         edit(ui, &hue, &mut state.hsv, true);
         if before != state.hsv {
             state.rgb = state.hsv.to_color();
-            if state.rgb != *self.color {
-                *self.color = state.rgb;
-                response.mark_changed();
-            }
+            let color = with_alpha(state.rgb, self.color.packed.a());
+            self.color
+                .finish(&mut response, color, state.rgb, base != state.rgb);
         }
         ui.data_mut(|d| d.insert_temp(id, state));
         let hsv = state.hsv;
@@ -841,6 +893,186 @@ mod tests {
         assert_eq!(draw(ColorSpace::Hsv, Some(clear)).0, Color32::TRANSPARENT);
         assert!(!draw(ColorSpace::OkLch, None).1.changed());
         assert_eq!(draw(ColorSpace::OkLch, Some(opaque)).0, original);
+    }
+
+    #[test]
+    fn transparent_channel_edits_reach_the_rgb_binding_across_models() {
+        let ctx = Context::default();
+        let mut color = Color32::TRANSPARENT;
+        let mut rgb = Color32::RED;
+        let mut draw = |space, pos, rgb: &mut Color32| {
+            let hit = frame(&ctx, pos, |ui| {
+                ui.style_mut().animation_time = 0.;
+                ui.add(
+                    ColorPicker::new(&mut color)
+                        .straight_rgb(rgb)
+                        .color_space(space)
+                        .show_preview(false)
+                        .width(266.),
+                )
+            });
+            (color, hit)
+        };
+        let rect = draw(ColorSpace::Hsv, None, &mut rgb).1.rect;
+        let green = rect.min + vec2(93., 13.);
+        let (packed, hit) = draw(ColorSpace::Hsv, Some(green), &mut rgb);
+        assert!(hit.changed());
+        assert_eq!((packed, rgb), (Color32::TRANSPARENT, Color32::GREEN));
+        assert!(!draw(ColorSpace::Hsv, Some(green), &mut rgb).1.changed());
+        for space in ColorSpace::ALL {
+            assert!(!draw(space, None, &mut rgb).1.changed());
+            assert_eq!(rgb, Color32::GREEN);
+        }
+
+        // A controlled update to RGB alone must also override cached channels.
+        rgb = Color32::from_rgb(33, 62, 220);
+        assert!(!draw(ColorSpace::OkLch, None, &mut rgb).1.changed());
+        let opaque = rect.right_bottom() - vec2(13., 13.);
+        let (packed, hit) = draw(ColorSpace::OkLch, Some(opaque), &mut rgb);
+        assert!(hit.changed());
+        assert_eq!(packed, Color32::from_rgb(33, 62, 220));
+    }
+
+    #[test]
+    fn straight_rgb_survives_low_alpha_and_respects_external_packed_updates() {
+        for (rgb, packed, expected) in [
+            (
+                Color32::from_rgb(33, 62, 220),
+                Color32::from_rgba_unmultiplied(33, 62, 220, 1),
+                Color32::from_rgb(33, 62, 220),
+            ),
+            (
+                Color32::BLUE,
+                Color32::from_rgba_unmultiplied(255, 0, 0, 1),
+                Color32::RED,
+            ),
+        ] {
+            let ctx = Context::default();
+            let (mut straight, mut color) = (rgb, packed);
+            let mut draw = |pos| {
+                let hit = frame(&ctx, pos, |ui| {
+                    ui.add(
+                        ColorPicker::new(&mut color)
+                            .straight_rgb(&mut straight)
+                            .color_space(ColorSpace::OkLab)
+                            .width(266.),
+                    )
+                });
+                (straight, color, hit)
+            };
+            let (initial, input, rect) = draw(None);
+            assert_eq!((initial, input, rect.changed()), (rgb, packed, false));
+            let (base, output, hit) = draw(Some(rect.rect.right_bottom() - vec2(13., 13.)));
+            assert_eq!((base, output, hit.changed()), (expected, expected, true));
+        }
+    }
+
+    #[test]
+    fn compact_picker_and_presets_share_the_transparent_binding() {
+        let ctx = Context::default();
+        let mut color = Color32::TRANSPARENT;
+        let mut rgb = Color32::RED;
+        let mut draw = |presets, pos| {
+            let hit = frame(&ctx, pos, |ui| {
+                if presets {
+                    ui.add(
+                        ColorPalette::new(&mut color, &[Color32::GREEN, Color32::BLUE])
+                            .straight_rgb(&mut rgb),
+                    )
+                } else {
+                    ui.add(
+                        ColorPicker::new(&mut color)
+                            .straight_rgb(&mut rgb)
+                            .width(266.),
+                    )
+                }
+            });
+            (color, rgb, hit)
+        };
+        let green = draw(false, None).2.rect.left_bottom() + vec2(93., -13.);
+        let (packed, base, hit) = draw(false, Some(green));
+        assert_eq!(
+            (packed, base, hit.changed()),
+            (Color32::TRANSPARENT, Color32::GREEN, true)
+        );
+        let blue = draw(true, None).2.rect.right_center() - vec2(16., 0.);
+        let (packed, base, hit) = draw(true, Some(blue));
+        assert_eq!(
+            (packed, base, hit.changed()),
+            (Color32::TRANSPARENT, Color32::BLUE, true)
+        );
+    }
+
+    #[test]
+    fn transparent_grid_edits_survive_rebuilding_swatches() {
+        for bound in [false, true] {
+            let ctx = Context::default();
+            let mut color = Color32::TRANSPARENT;
+            let mut rgb = Color32::BLUE;
+            let mut draw = |gray, pos| {
+                let hit = frame(&ctx, pos, |ui| {
+                    ui.style_mut().animation_time = 0.;
+                    let grid = ColorPalette::grid(&mut color)
+                        .include_gray_column(gray)
+                        .show_preview(false)
+                        .width(260.);
+                    ui.add(if bound {
+                        grid.straight_rgb(&mut rgb)
+                    } else {
+                        grid
+                    })
+                });
+                (color, rgb, hit)
+            };
+            let green = Color32::from_rgb(0, 187, 0);
+            let cell = draw(true, None).2.rect.min + vec2(90., 70.);
+            let (packed, straight, hit) = draw(true, Some(cell));
+            assert_eq!(hit.changed(), bound);
+            assert_eq!(packed, Color32::TRANSPARENT);
+            if bound {
+                assert_eq!(straight, green);
+            }
+            assert!(!draw(true, Some(cell)).2.changed());
+            let resized = draw(false, None).2;
+            assert!(!resized.changed());
+            let opaque = resized.rect.right_bottom() - vec2(13., 13.);
+            assert_eq!(draw(false, Some(opaque)).0, green);
+        }
+    }
+
+    #[test]
+    fn external_neutrals_replace_hsv_and_ok_lch_channels() {
+        use crate::OkLch;
+        for space in [ColorSpace::Hsv, ColorSpace::OkLch] {
+            let ctx = Context::default();
+            let draw = |color: &mut Color32, pos| {
+                frame(&ctx, pos, |ui| {
+                    ui.style_mut().animation_time = 0.;
+                    ui.add(
+                        ColorPicker::new(color)
+                            .color_space(space)
+                            .width(266.)
+                            .show_preview(false),
+                    )
+                })
+            };
+            let mut color = Color32::BLUE;
+            let target = draw(&mut color, None).rect.min + vec2(133., 89.);
+            color = Color32::BLACK;
+            assert!(!draw(&mut color, None).changed());
+            if space == ColorSpace::OkLch {
+                let lightness = target - vec2(0., 38.);
+                assert!(draw(&mut color, Some(lightness)).changed());
+                assert_eq!(color, Color32::from_gray(32));
+            }
+            assert!(draw(&mut color, Some(target)).changed());
+            let expected = if space == ColorSpace::Hsv {
+                Color32::from_gray(128)
+            } else {
+                OkLch::new(50., 50., 0.).to_color()
+            };
+            assert_eq!(color, expected, "{space:?}");
+        }
     }
 
     #[test]

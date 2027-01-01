@@ -84,6 +84,14 @@ impl Scene {
         self.press(pos, false);
     }
 
+    fn select_sidebar(&mut self, index: usize) {
+        let id = egui::Id::new("demo.glass-sidebar").with(index);
+        let pos = self.ctx.read_response(id).unwrap().interact_rect.center();
+        self.press(pos, true);
+        self.press(pos, false);
+        self.frame(0.016, vec![]);
+    }
+
     fn drag(&mut self, start: Pos2, end: Pos2) {
         self.press(start, true);
         self.frame(0.2, vec![Event::PointerMoved(end)]);
@@ -587,10 +595,21 @@ fn expanded_rail_is_excluded_and_swipe_back_follows_the_content_viewport() {
 
 #[test]
 fn settings_keeps_covered_lists_but_reopening_a_popped_detail_starts_at_the_top() {
+    check_settings_scroll(false);
+}
+
+#[test]
+fn glass_sidebar_retires_hidden_details_without_resetting_the_settings_list() {
+    check_settings_scroll(true);
+}
+
+fn check_settings_scroll(sidebar: bool) {
     let mut s = Scene::new(4);
     let wide = vec2(1280., 540.);
     s.size = wide;
-    s.ctx.style_mut(|style| style.animation_time = 0.);
+    if !sidebar {
+        s.ctx.style_mut(|style| style.animation_time = 0.);
+    }
     s.settle();
     let scroll = |s: &mut Scene, label: &str| {
         let before = s.label(label).unwrap();
@@ -619,12 +638,53 @@ fn settings_keeps_covered_lists_but_reopening_a_popped_detail_starts_at_the_top(
     s.size = wide;
     s.settle();
     assert_eq!(s.label("Follow System").unwrap().y, detail);
-    s.app.settings.back();
+    if sidebar {
+        // Select Icon while the expanded glass rail can snap the pager.
+        // Settings is no longer drawn, so a deferred pop would replay the
+        // departed detail the next time its root becomes visible.
+        s.select_sidebar(1);
+        assert_eq!((s.app.page, s.app.settings.sub), (1, 0));
+        assert!(!s.app.settings_nav.covers_main());
+        s.size = vec2(420., 800.);
+        s.settle();
+        s.size = wide;
+        s.settle();
+        s.select_sidebar(4);
+        assert_eq!(s.app.page, 4);
+        assert!(s.label("Follow System").is_none());
+        assert_eq!(s.label("Theme Settings").unwrap().y, main);
+    } else {
+        s.app.settings.back();
+    }
     s.settle();
     assert_eq!(s.label("Theme Settings").unwrap().y, main);
     s.click("Theme Settings");
     s.settle();
     assert_eq!(s.label("Follow System").unwrap().y, initial);
+    if sidebar {
+        // The next ordinary Back still uses the configured animation.
+        s.app.settings.back();
+        s.frame(0.016, vec![]);
+        assert!(s.app.settings_nav.covers_main());
+        s.settle();
+        assert!(!s.app.settings_nav.covers_main());
+    }
+}
+
+#[test]
+fn glass_sidebar_switches_secondary_routes_without_replaying_a_covered_page() {
+    let mut s = Scene::new(7);
+    s.size = vec2(1280., 800.);
+    s.app.transition_style(1);
+    s.settle();
+    s.select_sidebar(5);
+    assert!(s.app.routes.current_preferences().is_some());
+    assert!(!s.app.settings_nav.covers_main());
+    s.select_sidebar(4);
+    assert_eq!((s.app.page, s.app.settings.sub), (4, 0));
+    assert!(s.app.routes.home_active());
+    assert!(s.label("Theme Settings").is_some());
+    assert!(s.label("Third Party Licenses").is_none());
 }
 
 #[test]

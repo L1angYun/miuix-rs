@@ -84,6 +84,43 @@ fn key(key: Key, modifiers: Modifiers) -> Event {
 }
 
 #[test]
+fn password_mark_keeps_no_plaintext_in_widget_data_and_checks_replacements() {
+    let ctx = Context::default();
+    let id = Id::new("private mark");
+    let draw = |value: &mut String, events| {
+        let mut display = String::new();
+        let raw = RawInput {
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                ui.memory_mut(|m| m.request_focus(id));
+                let field = TextField::new(value).id(id).password(true);
+                ui.add(field.on_text_layout(|layout| display = layout.galley.text().to_owned()));
+            });
+        });
+        display
+    };
+    let mut text = "A".to_owned();
+    let first = vec![
+        Event::Ime(ImeEvent::Commit("字".into())),
+        Event::Ime(ImeEvent::Preedit("mi".into())),
+    ];
+    assert_eq!(draw(&mut text, first), "••");
+    let key = mark_key(&ctx, id);
+    for _ in 0..2 {
+        let pending = ctx.data(|d| d.get_temp::<Mark>(key)).unwrap();
+        assert!(pending.password && pending.text.is_empty() && pending.base.is_none());
+        assert_eq!(draw(&mut text, vec![]), "••••");
+    }
+    text.replace_range(.., "B字");
+    let commit = vec![Event::Ime(ImeEvent::Commit("密".into()))];
+    assert_eq!(draw(&mut text, commit), "••");
+    assert_eq!(text, "B字");
+}
+
+#[test]
 fn closing_an_active_or_parked_editor_releases_only_its_own_history() {
     let root = egui::ViewportId::ROOT;
     let child = egui::ViewportId::from_hash_of("secondary");

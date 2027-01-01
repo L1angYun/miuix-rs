@@ -104,6 +104,7 @@ struct State {
     picture: Option<Picture>,
     scroll: Option<Id>,
     opener: Option<Opener>,
+    ime: Option<DialogIme>,
 }
 
 impl State {
@@ -113,6 +114,67 @@ impl State {
         // The owner or its whole viewport may disappear without a final call.
         let scroll = self.scroll;
         crate::list_popup::store_popup_state(ctx, key, self, [scroll, None]);
+    }
+}
+
+// After the nested modal's first sizing pass, egui rejects focus on lower
+// layers in create_widget. Keep the outer editor's IME session alive across
+// that layout without opening the modal input barrier to the covered panel.
+#[derive(Clone, Copy)]
+struct DialogIme {
+    editor: Id,
+    origin: egui::Pos2,
+    output: egui::output::IMEOutput,
+}
+
+impl DialogIme {
+    fn covered(self, ctx: &Context, layer: LayerId) -> bool {
+        let top = ctx.memory(|m| {
+            m.top_modal_layer()
+                .filter(|_| m.has_focus(self.editor) && !m.is_above_modal_layer(layer))
+        });
+        top.is_some_and(|top| BackLayer::live(ctx, top))
+    }
+
+    fn after_layout(ctx: &Context, layer: LayerId, held: Option<Self>) -> Option<Self> {
+        let focus = ctx.memory(|m| m.focused());
+        let output = ctx.output(|o| o.ime);
+        let editor = if output.is_some() {
+            focus?
+        } else {
+            held?.editor
+        };
+        if focus.is_some_and(|id| id != editor) {
+            return None;
+        }
+        let hit = ctx.read_response(editor)?;
+        if hit.layer_id != layer || !hit.enabled() || !hit.sense.is_focusable() {
+            return None;
+        }
+        let origin = ctx.layer_transform_to_global(layer).unwrap_or_default() * hit.rect.min;
+        let output = if let Some(output) = output {
+            output
+        } else {
+            let mut ime = held?;
+            if !ctx.input(|i| i.focused && !i.pointer.any_pressed() && !i.key_pressed(Key::Tab)) {
+                return None;
+            }
+            // The covered editor can move with its panel. Save viewport
+            // coordinates before Picture::paint applies this frame's motion.
+            let shift = origin - ime.origin;
+            ime.output.rect = ime.output.rect.translate(shift);
+            ime.output.cursor_rect = ime.output.cursor_rect.translate(shift);
+            if focus.is_none() {
+                hit.request_focus();
+            }
+            ctx.output_mut(|o| o.ime = Some(ime.output));
+            ime.output
+        };
+        Some(Self {
+            editor,
+            origin,
+            output,
+        })
     }
 }
 
@@ -294,7 +356,7 @@ struct Picture {
     before_scrim: usize,
     surface: Option<DialogSurface>,
     glass: Option<GlassDialogSurface>,
-    dim: Color32,
+    theme_dim: Color32,
 }
 
 #[derive(Clone, Copy)]
@@ -491,6 +553,13 @@ impl<'a> Dialog<'a> {
         self.dim_color = Some(color);
         self
     }
+    fn scrim_color(&self, theme_dim: Color32) -> Color32 {
+        if self.dim {
+            self.dim_color.unwrap_or(theme_dim)
+        } else {
+            Color32::TRANSPARENT
+        }
+    }
     pub(crate) fn glass_surface(
         mut self,
         surface: GlassDialogSurface,
@@ -626,11 +695,7 @@ impl<'a> Dialog<'a> {
             .fade_in(false)
             .show_overlay(ctx, self.host.pane(), Color32::TRANSPARENT, |ui| {
                 let c = Colors::of(ui);
-                let dim = if self.dim {
-                    self.dim_color.unwrap_or(c.window_dimming)
-                } else {
-                    Color32::TRANSPARENT
-                };
+                let dim = self.scrim_color(c.window_dimming);
                 let window = ctx.screen_rect();
                 let screen = b.client.unwrap_or(window);
                 let layer = ui.layer_id();
@@ -817,7 +882,7 @@ impl<'a> Dialog<'a> {
                         before_scrim: start.0 - first.0,
                         surface: self.surface.clone(),
                         glass: self.glass,
-                        dim,
+                        theme_dim: c.window_dimming,
                     });
                 }
                 body.inner
@@ -867,6 +932,7 @@ impl<'a> Dialog<'a> {
             return out;
         }
         let mut state = stored.unwrap_or_default();
+        let previous_editor = state.ime.take();
         if !*open {
             if state.motion.is_open() {
                 release_focus(ctx, layer);
@@ -922,7 +988,7 @@ impl<'a> Dialog<'a> {
         // by the caller before input dispatch uses the current frame instead.
         if changed {
             // DialogContentLayout captures currentMotion in LaunchedEffect(show).
-            state.motion.set_preset(self.motion);
+            state.motion.set_preset(self.motion, self.dim);
             state.launch_frame = (animate && activated).then(|| ctx.cumulative_frame_nr());
         } else if let Some(frame) = state.launch_frame
             && frame != ctx.cumulative_frame_nr()
@@ -945,6 +1011,8 @@ impl<'a> Dialog<'a> {
             let covered_click = self.host.pane().is_some()
                 && ctx.input(|input| input.pointer.any_click())
                 && self.host.sheet_covered(ctx, layer);
+            let previous_ime = ctx.output(|o| o.ime);
+            let held = previous_editor.filter(|ime| ime.covered(ctx, layer));
             let modal = self.layout(ctx, b, slide, Some(&mut state), content);
             // Give an inner popup first refusal even if it closed during layout.
             let back_pressed = !modal.any_popup_open
@@ -967,12 +1035,20 @@ impl<'a> Dialog<'a> {
                 }
                 .register(ctx);
                 release_focus(ctx, layer);
-                state.motion.set_preset(self.motion);
+                // A live editor may already have published its caret before
+                // ui.close() or Back. PlatformOutput::append keeps that caret
+                // even across retries, so unwind only this dialog's output.
+                if ctx.memory(|m| m.focused().is_none()) {
+                    ctx.output_mut(|o| o.ime = previous_ime);
+                }
+                state.motion.set_preset(self.motion, self.dim);
                 state.launch_frame = animate.then(|| ctx.cumulative_frame_nr());
                 state
                     .motion
                     .update(now, false, b.centered, back, distance, animate);
                 ctx.request_repaint();
+            } else if held.is_some() || ctx.output(|o| o.ime != previous_ime) {
+                state.ime = DialogIme::after_layout(ctx, layer, held);
             }
         }
         if state.motion.finished() {
@@ -993,7 +1069,7 @@ impl<'a> Dialog<'a> {
                 self.host.block_exit_input(ctx, layer);
                 pic.text.refresh(ctx, &mut pic.content);
             }
-            out.rect = Some(pic.paint(ctx, self.id, state.motion, b));
+            out.rect = Some(pic.paint(ctx, &self, state.motion, b));
         }
         if state.motion.moving() {
             ctx.request_repaint();
@@ -1030,10 +1106,10 @@ fn release_focus(ctx: &Context, layer: LayerId) {
 }
 
 impl Picture {
-    fn paint(&self, ctx: &Context, id: Id, m: Motion, b: Bounds) -> Rect {
+    fn paint(&self, ctx: &Context, dialog: &Dialog<'_>, m: Motion, b: Bounds) -> Rect {
         let window = ctx.screen_rect();
         let screen = b.client.unwrap_or(window);
-        let layer = LayerId::new(Order::Foreground, id);
+        let layer = LayerId::new(Order::Foreground, dialog.id);
         let mut painter = ctx.layer_painter(layer).with_clip_rect(screen);
         let (capture, panel) = self.content.split_at(self.before_scrim);
         for entry in capture {
@@ -1048,7 +1124,11 @@ impl Picture {
             };
             painter.with_clip_rect(clip).add(entry.shape.clone());
         }
-        let scrim = self.dim.gamma_multiply(m.dim * (1. - m.back_dim));
+        // The recorded panel survives dismissal. The scrim and the glass
+        // backdrop still read this pass's enableWindowDim and dimColor.
+        let scrim = dialog
+            .scrim_color(self.theme_dim)
+            .gamma_multiply(m.dim * (1. - m.back_dim));
         let ppp = ctx.pixels_per_point();
         // Anchor the measured panel to the current client area. During exit
         // there is no live layout to reflow, so shrink the frozen drawing only

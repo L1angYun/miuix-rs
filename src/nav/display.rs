@@ -19,10 +19,12 @@ use std::{
 
 mod effects;
 mod expansion;
+mod state;
 mod swipe;
 mod window;
 pub use effects::{NavCornerClipMode, NavDisplayEffects};
 pub use expansion::NavExpansionHost;
+pub use state::{NavPageStateError, NavPageStates, NavSavedPage};
 pub use swipe::{NavSwipeDismiss, NavSwipeGesture, NavSwipeResponse};
 pub use window::{
     NavBackAction, NavBackUpdate, PredictiveBackHandler, WindowNavigationEventBridge,
@@ -546,6 +548,36 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
     /// Includes pages that are no longer on the stack but still animating out.
     pub fn contains(&self, id: Id) -> bool {
         self.indices.contains_key(&id)
+    }
+
+    fn matches_stack(&self, nav: &NavController<K>) -> bool {
+        nav.back_stack.len() == self.live
+            && self
+                .entries
+                .iter()
+                .zip(&nav.back_stack)
+                .all(|(entry, key)| entry.key == *key)
+    }
+
+    /// Save page state in root-to-top order, including covered pages. Use the
+    /// instance ID to look up local state, e.g. `|id, key| (key, drafts.get(&id))`.
+    /// A popped page may still be drawn and revived with the same ID, but its
+    /// saver is skipped while it is off the logical stack.
+    ///
+    /// If content edited the stack since the last update, returns `None` without
+    /// calling any saver. Retry after the next [Self::update] or [Self::show].
+    pub fn save_entry_states_with<'a, T>(
+        &self,
+        nav: &'a NavController<K>,
+        mut save: impl FnMut(Id, &'a K) -> T,
+    ) -> Option<Vec<T>> {
+        self.matches_stack(nav).then(|| {
+            self.entries
+                .iter()
+                .zip(&nav.back_stack)
+                .map(|(entry, key)| save(entry.id, key))
+                .collect()
+        })
     }
 
     /// Requested transition for a presented entry, including an exiting one.
@@ -1769,12 +1801,7 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         {
             self.focus_owner = None;
         }
-        let changed = nav.back_stack.len() != self.live
-            || self
-                .entries
-                .iter()
-                .zip(&nav.back_stack)
-                .any(|(e, key)| e.key != *key);
+        let changed = !self.matches_stack(nav);
         // A handler that already changed the stack has resolved this press.
         // Never apply a second pop to its replacement route.
         let handled = pending.is_some_and(|now| {

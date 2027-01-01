@@ -95,6 +95,83 @@ fn source_tap_revives_once_without_jumping_or_losing_state() {
 }
 
 #[test]
+fn reviving_a_page_during_pop_saves_its_original_state_and_covered_pages() {
+    let mut h = Host::new(&[1, 2, 42]);
+    let top = h.display.current_id().unwrap();
+    let drafts = HashMap::from([
+        (h.display.entries[0].id, "home"),
+        (h.display.entries[1].id, "list"),
+        (top, "first draft"),
+    ]);
+    assert!(h.nav.pop());
+    h.frame(0.1, vec![]);
+    h.frame(0.164, vec![]);
+    h.nav.push(42);
+    h.frame(0.165, vec![]);
+    h.frame(1., vec![]);
+
+    assert_eq!(h.display.current_id(), Some(top));
+    assert!(h.display.layers().all(|layer| *layer.key != 1));
+    let saved = h
+        .display
+        .save_entry_states_with(&h.nav, |id, key| (*key, drafts[&id]));
+    assert_eq!(
+        saved,
+        Some(vec![(1, "home"), (2, "list"), (42, "first draft")])
+    );
+}
+
+#[test]
+fn popped_instance_never_runs_its_saver_even_with_an_identical_live_route() {
+    let mut h = Host::new(&[1, 42, 42]);
+    let root = h.display.entries[0].id;
+    let sibling = h.display.entries[1].id;
+    let old = h.display.current_id().unwrap();
+    let mut old_saves = 0;
+    let mut save = |id, _: &u32| {
+        if id == old {
+            old_saves += 1;
+        }
+        id
+    };
+
+    assert!(h.nav.pop());
+    assert_eq!(h.display.save_entry_states_with(&h.nav, &mut save), None);
+    h.frame(0.1, vec![]);
+    assert!(h.display.contains(old));
+    assert_eq!(
+        h.display.save_entry_states_with(&h.nav, &mut save),
+        Some(vec![root, sibling])
+    );
+    h.frame(1., vec![]);
+    assert!(!h.display.contains(old));
+    assert_eq!(
+        h.display.save_entry_states_with(&h.nav, &mut save),
+        Some(vec![root, sibling])
+    );
+
+    h.nav.push(42);
+    h.frame(1.1, vec![]);
+    let fresh = h.display.current_id().unwrap();
+    assert_ne!(fresh, old);
+    assert_eq!(
+        h.display.save_entry_states_with(&h.nav, &mut save),
+        Some(vec![root, sibling, fresh])
+    );
+    assert_eq!(old_saves, 0);
+}
+
+#[test]
+fn pending_replacement_does_not_save_any_state_under_the_wrong_key() {
+    let mut h = Host::new(&[1, 42]);
+    h.nav.replace(7);
+    let mut calls = 0;
+    let saved = h.display.save_entry_states_with(&h.nav, |_, _| calls += 1);
+    assert!(saved.is_none());
+    assert_eq!(calls, 0);
+}
+
+#[test]
 fn opt_in_blocking_swallows_reentry_until_the_pop_settles() {
     let mut h = Host::new(&[1, 2]);
     h.display.effects.block_input_during_transition = true;

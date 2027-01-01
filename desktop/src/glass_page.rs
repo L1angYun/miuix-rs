@@ -100,6 +100,7 @@ pub struct GlassPage {
     dialog: bool,
     nested: bool,
     dialog_text: String,
+    dialog_password: crate::examples::Password,
     sheet: bool,
     half: bool,
     sheets: crate::routes::sheets::GlassSheets,
@@ -141,6 +142,7 @@ impl Default for GlassPage {
             dialog: false,
             nested: false,
             dialog_text: String::new(),
+            dialog_password: Default::default(),
             sheet: false,
             half: false,
             sheets: Default::default(),
@@ -852,6 +854,7 @@ impl GlassPage {
             &mut self.dialog,
             &mut self.nested,
             &mut self.dialog_text,
+            &mut self.dialog_password,
             stroke,
         );
         self.sheets

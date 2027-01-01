@@ -236,7 +236,8 @@ impl SymbolRef<'_> {
             let (image, footprint) = self.rasterize_bounds(dims, extent, weight, max, coverage);
             let name = format!("miuix::{}@{dims:?}/{weight}", self.name());
             let image = Arc::new(image);
-            let texture = ctx.load_texture(name, image.as_ref().clone(), TextureOptions::LINEAR);
+            // Both the renderer and the CPU resolver only read this mask.
+            let texture = ctx.load_texture(name, image.clone(), TextureOptions::LINEAR);
             crate::generated_textures::remember_arc(texture.id(), image.clone());
             Mask {
                 texture,
@@ -299,6 +300,39 @@ mod tests {
             }
         });
         (out, ids)
+    }
+
+    #[test]
+    fn symbol_uploads_share_the_cached_raster_without_copying_pixels() {
+        let ctx = Context::default();
+        let (out, ids) = draw(&ctx, &Symbol::ALL[..32], 49, REGULAR);
+        crate::presented::with_cache(
+            &ctx,
+            |_| (),
+            |slots: &mut Slots, ()| {
+                assert_eq!(slots.active.len(), ids.len());
+                for slot in slots.active.values() {
+                    let mask = slot.mask.get().unwrap();
+                    let (_, delta) = out
+                        .textures_delta
+                        .set
+                        .iter()
+                        .find(|(id, _)| *id == mask.texture.id())
+                        .unwrap();
+                    assert!(delta.pos.is_none());
+                    let egui::ImageData::Color(upload) = &delta.image;
+                    assert!(Arc::ptr_eq(upload, &mask.image));
+                }
+            },
+        );
+        let (next, again) = draw(&ctx, &Symbol::ALL[..32], 49, REGULAR);
+        assert_eq!(ids, again);
+        assert!(
+            next.textures_delta
+                .set
+                .iter()
+                .all(|(id, _)| !ids.contains(id))
+        );
     }
 
     #[test]

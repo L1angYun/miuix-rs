@@ -261,6 +261,19 @@ impl BackdropEffects {
         offset: Vec2,
         source_over: bool,
     ) {
+        let extent = vec2(image.width() as f32, image.height() as f32);
+        self.apply_recording(image, density, rect, offset, source_over, extent);
+    }
+
+    pub(super) fn apply_recording(
+        &self,
+        image: &mut ColorImage,
+        density: f32,
+        rect: Rect,
+        offset: Vec2,
+        source_over: bool,
+        extent: Vec2,
+    ) {
         if !valid_image(image) || !super::valid_area(rect) || !density.is_finite() || density <= 0.
         {
             return;
@@ -287,6 +300,7 @@ impl BackdropEffects {
                     noise,
                     source_over,
                     offset,
+                    extent,
                 }
                 .apply(image, radius);
             } else {
@@ -304,7 +318,7 @@ impl BackdropEffects {
                 // In particular nonlinear controls act on the box-filtered
                 // texels, and post blends precede bilinear reconstruction.
                 let origin = (-(offset / level.scale).floor()).to_pos2();
-                level.apply(image, offset, |image, sigma| {
+                level.apply(image, offset, extent, |image, sigma, covered| {
                     apply_colors(image, pre);
                     let tint = inline_tint(post);
                     let fold = sigma.max_elem() > 0.5 && (post.is_empty() || tint.is_some());
@@ -317,7 +331,13 @@ impl BackdropEffects {
                     } else {
                         Finish::default()
                     };
-                    filter(image, sigma, None::<Ramp<'_, fn(Pos2) -> f32>>, finish);
+                    filter(
+                        image,
+                        covered,
+                        sigma,
+                        None::<Ramp<'_, fn(Pos2) -> f32>>,
+                        finish,
+                    );
                     if !fold {
                         apply_colors(image, post);
                         dither(image, origin, local_noise);
@@ -488,7 +508,8 @@ fn progressive_reach(sigma: f32) -> f32 {
 /// radii disable their axis. Taps clamp at the image boundary. As in Miuix,
 /// the last pass recovers opaque RGB where the blurred source is translucent.
 pub fn blur_image(image: &mut ColorImage, radius_px: Vec2) {
-    blur_image_with(image, radius_px, 0., |_, _| {});
+    let extent = vec2(image.width() as f32, image.height() as f32);
+    blur_image_with(image, radius_px, 0., extent, |_, _| {});
 }
 
 // A material's pointwise passes run on the blurred recording, before its
@@ -497,13 +518,14 @@ pub(crate) fn blur_image_with(
     image: &mut ColorImage,
     radius_px: Vec2,
     inline_noise: f32,
+    full_extent: Vec2,
     finish: impl FnOnce(&mut ColorImage, f32),
 ) {
     if !valid_image(image) {
         return;
     }
     let level = Level::new(radius_px * SIGMA);
-    level.apply(image, Vec2::ZERO, |image, sigma| {
+    level.apply(image, Vec2::ZERO, full_extent, |image, sigma, covered| {
         let scale = level.scale.max_elem();
         let noise = if scale == 1. && inline_noise.is_finite() {
             inline_noise
@@ -513,6 +535,7 @@ pub(crate) fn blur_image_with(
         if sigma.max_elem() > 0.5 {
             filter(
                 image,
+                covered,
                 sigma,
                 None::<Ramp<'_, fn(Pos2) -> f32>>,
                 Finish {
@@ -580,6 +603,7 @@ struct Ramp<'a, F> {
 // progressive level supplies its own local, position-dependent support.
 fn filter(
     image: &mut ColorImage,
+    covered: [usize; 2],
     sigma: Vec2,
     ramp: Option<Ramp<'_, impl Fn(Pos2) -> f32>>,
     finish: Finish,
@@ -617,7 +641,7 @@ fn filter(
         if !active(axis) {
             continue;
         }
-        let length = image.size[axis];
+        let length = covered[axis];
         let stride = if axis == 0 { 1 } else { width };
         let last = axis == 1 || !active(1);
         let sigma = sigma[axis];
@@ -638,12 +662,20 @@ fn filter(
         let mut previous_reach = -1.;
         let max_reach = progressive_reach(sigma);
         for (index, pixel) in buffer.iter_mut().enumerate() {
+            // Shaders.kt clamps both coordinates before adding tap offsets,
+            // including the early return on the sharp end of a ramp. Keep
+            // gradient and dither coordinates in the original output space.
+            let sample = if covered == image.size {
+                index
+            } else {
+                (index / width).min(covered[1] - 1) * width + (index % width).min(covered[0] - 1)
+            };
             let mut strength = 1.;
             if let Some(pass) = &ramp {
                 strength = (pass.weight)(center(index, width));
                 let reach = max_reach * (strength / pass.span).min(1.);
                 if reach <= 0.004 {
-                    let source = image.pixels[index];
+                    let source = image.pixels[sample];
                     // The clear end still needs final alpha recovery and any
                     // inline tint or noise, even though it reads no neighbours.
                     if !last {
@@ -663,14 +695,18 @@ fn filter(
                     previous_reach = reach;
                 }
             }
-            let position = (index / stride) % length;
-            let mut rgba = image.pixels[index].to_array().map(f32::from);
+            let position = if axis == 0 {
+                sample % width
+            } else {
+                sample / width
+            };
+            let mut rgba = image.pixels[sample].to_array().map(f32::from);
             for value in &mut rgba {
                 *value *= weights[0];
             }
             for (offset, &weight) in weights[..len].iter().enumerate().skip(1) {
-                let a = image.pixels[index - offset.min(position) * stride];
-                let b = image.pixels[index + offset.min(length - 1 - position) * stride];
+                let a = image.pixels[sample - offset.min(position) * stride];
+                let b = image.pixels[sample + offset.min(length - 1 - position) * stride];
                 for c in 0..4 {
                     rgba[c] += (a[c] as f32 + b[c] as f32) * weight;
                 }

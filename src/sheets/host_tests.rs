@@ -310,6 +310,57 @@ fn return_focus_after_the_window_exits_without_overriding_a_new_selection() {
 }
 
 #[test]
+fn browser_back_restores_focus_even_if_finished_unmounts_the_sheet() {
+    for (glass, retarget) in [(false, false), (true, false), (true, true)] {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut open = true;
+        let mut mounted = true;
+        let mut expected = None;
+        for frame in 0..5 {
+            let key = (frame == 2).then_some(Key::BrowserBack);
+            let _ = ctx.run(input(500., key), |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let trigger = ui.button("Open");
+                    let next = ui.button("Other");
+                    if frame == 0 {
+                        trigger.request_focus();
+                    } else if retarget && frame == 3 {
+                        next.request_focus();
+                    }
+                    expected = Some(if retarget { next.id } else { trigger.id });
+                });
+                if mounted {
+                    let body = |ui: &mut Ui| {
+                        let field = ui.button("Inside");
+                        if frame == 1 {
+                            field.request_focus();
+                        }
+                    };
+                    let response = if glass {
+                        GlassBottomSheet::new("unmount").show(ctx, &mut open, body)
+                    } else {
+                        BottomSheet::new("unmount")
+                            .window(true)
+                            .show(ctx, &mut open, body)
+                    };
+                    mounted = !response.finished;
+                }
+            });
+            if frame >= 2 {
+                assert!(!open && !mounted);
+            }
+            if frame == 2 {
+                assert!(ctx.memory(|m| m.focused()).is_none());
+            }
+            if frame > 2 {
+                assert_eq!(ctx.memory(|m| m.focused()), expected);
+            }
+        }
+    }
+}
+
+#[test]
 fn tab_skips_sheet_gesture_targets_after_open_and_reopen() {
     for glass in [false, true] {
         let ctx = Context::default();

@@ -447,6 +447,41 @@ fn scroll_pills_accept_the_first_drag_and_drop_inertia_on_unmount() {
 }
 
 #[test]
+fn changing_layout_during_a_held_scroll_does_not_revive_the_drag() {
+    for rtl in [false, true] {
+        for switch in [false, true] {
+            let mut row = Tabs::new(Mode::Scroll, rtl);
+            row.width = 160.;
+            let x = |out: &FullOutput| text(out, "Two").visual_bounding_rect().center().x;
+            let initial = x(&row.run(vec![]));
+            let pos = |distance: f32| pos2(initial + if rtl { distance } else { -distance }, 18.);
+            row.down(pos(0.));
+            row.run(vec![Event::PointerMoved(pos(30.))]);
+            let shifted = x(&row.run(vec![]));
+            assert!((initial - shifted).abs() > 20.);
+            if switch {
+                row.mode = Mode::Pills;
+            } else {
+                row.enabled = false;
+            }
+            row.run(vec![]);
+            row.mode = Mode::Scroll;
+            row.enabled = true;
+            let expected = if switch { initial } else { shifted };
+            for distance in [40., 50., 60.] {
+                assert_eq!(
+                    x(&row.run(vec![Event::PointerMoved(pos(distance))])),
+                    expected
+                );
+            }
+            row.up(pos(60.));
+            assert!(!row.clicked && row.selections.is_empty());
+            assert_eq!(x(&row.run(vec![])), expected);
+        }
+    }
+}
+
+#[test]
 fn disabling_during_a_press_discards_that_activation_only() {
     for mode in [Mode::Pills, Mode::Scroll, Mode::Segmented] {
         let mut tabs = Tabs::new(mode, false);
@@ -777,6 +812,47 @@ fn content_uses_the_navigation_tween_and_restarts_from_the_displayed_tint() {
     tabs.run(vec![]);
     tabs.animate = false;
     assert_eq!(ink(&tabs.run(vec![])), colors.on_surface_variant_summary);
+}
+
+#[test]
+fn pill_and_segment_tints_follow_the_label_through_reordering_and_rtl() {
+    for mode in [Mode::Pills, Mode::Scroll, Mode::Segmented] {
+        let ctx = Context::default();
+        let draw = |labels: &[&str], mut selected, rtl| {
+            frame(&ctx, vec![], |ui| {
+                ui.style_mut().animation_time = 0.2;
+                let align = if rtl { Align::Max } else { Align::Min };
+                ui.with_layout(Layout::top_down(align), |ui| {
+                    let tabs = GlassTabRow::new(&mut selected, labels).colors(GlassTabColors {
+                        selected_content_color: Some(Color32::RED),
+                        content_color: Some(Color32::BLUE),
+                        ..Default::default()
+                    });
+                    ui.add(match mode {
+                        Mode::Pills => tabs,
+                        Mode::Scroll => tabs.scrollable(true),
+                        Mode::Segmented => tabs.segmented(true),
+                    });
+                });
+            })
+        };
+        let labels = ["A", "B", "C"];
+        draw(&labels, 0, false);
+        draw(&labels, 1, false);
+        let start = ctx.input(|i| i.time);
+        for (names, selected, rtl) in [
+            (labels, 1, true),
+            (["B", "C", "A"], 0, true),
+            (["C", "A", "B"], 2, false),
+        ] {
+            let out = draw(&names, selected, rtl);
+            let t = ctx.input(|i| ((i.time - start) / 0.15) as f32);
+            let expected =
+                crate::nav::mix_oklab(Color32::RED, Color32::BLUE, crate::glass::nav_content(t));
+            assert_eq!(text(&out, "A").fallback_color, expected, "{mode:?}");
+            assert_ne!(expected, Color32::BLUE);
+        }
+    }
 }
 
 #[test]
@@ -1308,8 +1384,8 @@ fn activations_are_delivered_once_across_repeated_layout_and_reselection() {
 }
 
 #[test]
-fn scrolling_pill_release_never_activates_a_replacement_in_the_same_slot() {
-    for rtl in [false, true] {
+fn pill_release_never_activates_a_replacement_in_the_same_slot() {
+    for (scroll, rtl) in [(false, false), (false, true), (true, false), (true, true)] {
         let ctx = Context::default();
         let draw = |events, middle: &str| {
             let mut requests = Vec::new();
@@ -1318,9 +1394,9 @@ fn scrolling_pill_release_never_activates_a_replacement_in_the_same_slot() {
                 ui.with_layout(Layout::top_down(align), |ui| {
                     let response = ui.add(
                         GlassTabRow::new(&mut 1, &["A", middle, "C"])
-                            .scrollable(true)
+                            .scrollable(scroll)
                             .shadow(false)
-                            .width(168.)
+                            .width(if scroll { 168. } else { 360. })
                             .on_select(|i| requests.push(i)),
                     );
                     assert!(!response.changed());
@@ -1343,19 +1419,25 @@ fn scrolling_pill_release_never_activates_a_replacement_in_the_same_slot() {
 }
 
 #[test]
-fn a_scrolling_pill_keeps_keyboard_focus_with_the_label_until_removed() {
-    for key in [Key::Space, Key::Enter] {
+fn keyboard_focus_follows_the_label_until_removed() {
+    for (mode, key) in [Mode::Pills, Mode::Scroll, Mode::Segmented]
+        .into_iter()
+        .flat_map(|mode| [Key::Space, Key::Enter].map(|key| (mode, key)))
+    {
         let ctx = Context::default();
         let draw = |events, labels: &[&str]| {
             let mut requests = Vec::new();
             frame(&ctx, events, |ui| {
-                let response = ui.add(
-                    GlassTabRow::new(&mut 0, labels)
-                        .scrollable(true)
-                        .width(320.)
-                        .controlled(true)
-                        .on_select(|i| requests.push(i)),
-                );
+                let mut selected = 0;
+                let tabs = GlassTabRow::new(&mut selected, labels)
+                    .width(320.)
+                    .controlled(true)
+                    .on_select(|i| requests.push(i));
+                let response = ui.add(match mode {
+                    Mode::Pills => tabs,
+                    Mode::Scroll => tabs.scrollable(true),
+                    Mode::Segmented => tabs.segmented(true),
+                });
                 assert!(!response.changed());
                 assert_eq!(response.clicked(), !requests.is_empty());
             });

@@ -21,6 +21,7 @@ pub(super) struct Options {
     radius: f32,
     shadow: bool,
     pub(super) squircle: bool,
+    inherit_squircle: bool,
     colors: Option<[Color32; 2]>,
     blur: Option<BarBackdrop>,
     bottom_cutout: f32,
@@ -35,6 +36,7 @@ impl Default for Options {
             radius: 50.,
             shadow: true,
             squircle: true,
+            inherit_squircle: true,
             colors: None,
             blur: None,
             bottom_cutout: 0.,
@@ -104,10 +106,11 @@ impl<'a, const F: bool> Navigation<'a, false, F> {
         self
     }
 
-    /// Use continuous corners for the floating surface and navigation badges.
-    /// Defaults to true. Disable for circular corners with the same radii.
+    /// Override the inherited [crate::Squircle] for the floating surface and
+    /// navigation badges. Disable for circular corners with the same radii.
     /// An explicit [Badge::squircle_enabled] takes precedence.
     pub fn squircle_enabled(mut self, enabled: bool) -> Self {
+        self.bar.inherit_squircle = false;
         self.bar.squircle = enabled;
         self
     }
@@ -753,7 +756,7 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
                 .fill(fill);
             // AppContent blends its tint inside textureBlur. Only a raw
             // backdrop needs a separate layer. Both paths add the edge last.
-            match backdrop {
+            let surface = match backdrop {
                 BarBackdrop::Raw(texture) => {
                     let tint = self
                         .color
@@ -765,8 +768,13 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
                         .backdrop_texture(texture)
                 }
                 BarBackdrop::Material(texture) => surface.backdrop_texture(texture),
+            };
+            // The bar has resolved the corner preference for the whole
+            // silhouette. Do not reapply an enclosing circular scope to
+            // just the texture and rim after an explicit override.
+            if inner.is_positive() && ui.is_rect_visible(inner) {
+                ui.painter().add(surface.popup_face(ui.painter(), p, inner));
             }
-            .paint(ui, inner);
             if F && self.bar.shadow {
                 blur_shadow::paint(ui, inner, radius, extension, true);
             }
@@ -938,6 +946,9 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
     }
 
     pub(super) fn show_bar(&mut self, ui: &mut Ui) -> Response {
+        if self.bar.inherit_squircle {
+            self.bar.squircle = crate::Squircle::of(ui).enabled();
+        }
         let BarLayout {
             rtl,
             width,
@@ -1145,6 +1156,71 @@ mod tests {
                     .show(ctx, |ui| draw(ui));
             },
         );
+    }
+
+    #[test]
+    fn corner_scope_reaches_both_badges_and_flat_or_textured_floating_faces() {
+        use egui::Shape;
+
+        let ctx = Context::default();
+        let draw = |scope: bool, forced: Option<bool>, textured: bool| {
+            let out = ctx.run(RawInput::default(), |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    crate::Squircle::new(scope).scope(ui, |ui| {
+                        let mut page = 0;
+                        let mut dock = NavigationBar::new(&mut page, &["A", "B"])
+                            .width(320.)
+                            .icons(&["A", "B"])
+                            .badge(0, Badge::new("1234").container_color(Color32::BLUE));
+                        if let Some(value) = forced {
+                            dock = dock.squircle_enabled(value);
+                        }
+                        ui.add(dock);
+                        let mut floating = FloatingNavigationBar::new(&mut page, &["A", "B"])
+                            .width(320.)
+                            .corner_radius(12.)
+                            .color(Color32::RED)
+                            .icons(&["A", "B"])
+                            .badge(0, Badge::new("1234").container_color(Color32::GREEN));
+                        if let Some(value) = forced {
+                            floating = floating.squircle_enabled(value);
+                        }
+                        if textured {
+                            floating = floating.backdrop_texture(TextureId::User(59));
+                        }
+                        ui.add(floating);
+                    });
+                });
+            });
+            let face = if textured {
+                Color32::RED.gamma_multiply(0.6)
+            } else {
+                Color32::RED
+            };
+            [Color32::BLUE, Color32::GREEN, face].map(|fill| {
+                out.shapes
+                    .iter()
+                    .find_map(|entry| match &entry.shape {
+                        Shape::Path(p) if p.fill == fill => Some(p.points.clone()),
+                        Shape::Vec(parts) => parts.iter().find_map(|part| match part {
+                            Shape::Path(p) if p.fill == fill => Some(p.points.clone()),
+                            _ => None,
+                        }),
+                        _ => None,
+                    })
+                    .expect("navigation contour")
+            })
+        };
+        for textured in [false, true] {
+            let round = draw(false, None, textured);
+            let smooth = draw(true, None, textured);
+            assert_eq!(round, draw(true, Some(false), textured));
+            assert_eq!(smooth, draw(false, Some(true), textured));
+            for (a, b) in round.iter().zip(&smooth) {
+                assert_eq!(Rect::from_points(a), Rect::from_points(b));
+                assert_ne!(a, b);
+            }
+        }
     }
 
     #[test]

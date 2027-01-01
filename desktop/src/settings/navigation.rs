@@ -89,6 +89,44 @@ impl SettingsNavigation {
         self.display.layers().any(|layer| *layer.key != 0)
     }
 
+    pub(crate) fn leave_from_glass_sidebar(
+        &mut self,
+        ctx: &egui::Context,
+        bounds: egui::Rect,
+        settings: &mut Settings,
+    ) {
+        if settings.sub == 0 && self.nav.current() == Some(&0) {
+            return;
+        }
+        settings.sub = 0;
+        settings.pending = None;
+        settings.scale_input = None;
+        settings.license = false;
+        crate::routes::switch_glass_destination(
+            ctx,
+            bounds,
+            &mut self.nav,
+            &mut self.display,
+            None,
+        );
+        self.retain_presented_pages(settings);
+    }
+
+    fn retain_presented_pages(&mut self, settings: &mut Settings) {
+        // Theme Settings can switch styles while it is itself on the stack.
+        // A captured row must not override the newly selected return motion.
+        self.anchors
+            .retain(|id, _| settings.transition_style == 2 && self.display.contains(*id));
+        self.lifecycle.retain(|id| self.display.contains(id));
+        if !self.display.layers().any(|layer| *layer.key == 2) {
+            if settings.sub == 3 {
+                settings.about_state.pause();
+            } else if settings.sub < 2 {
+                settings.about_state = Default::default();
+            }
+        }
+    }
+
     pub(crate) fn show(
         &mut self,
         ui: &mut Ui,
@@ -134,24 +172,13 @@ impl SettingsNavigation {
                 }
             });
         }
-        // Theme Settings can switch styles while it is itself on the stack.
-        // A captured row must not override the newly selected return motion.
-        self.anchors
-            .retain(|id, _| settings.transition_style == 2 && self.display.contains(*id));
-        self.lifecycle.retain(|id| self.display.contains(id));
+        self.retain_presented_pages(settings);
         if let Some(source) = settings.pending.take()
             && settings.transition_style == 2
             && let Some(target) = current
             && previous != Some(target)
         {
             self.anchors.insert(target, source);
-        }
-        if !self.display.layers().any(|layer| *layer.key == 2) {
-            if settings.sub == 3 {
-                settings.about_state.pause();
-            } else if settings.sub < 2 {
-                settings.about_state = Default::default();
-            }
         }
         let upper_id = self.display.layers().nth(1).map(|layer| layer.id);
         let expansion = upper_id.and_then(|id| self.anchors.get(&id));

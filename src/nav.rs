@@ -36,9 +36,9 @@ mod gesture_tests;
 mod snapshot;
 pub use display::{
     NavBackAction, NavBackUpdate, NavCornerClipMode, NavDisplay, NavDisplayEffects,
-    NavExpansionHost, NavLayer, NavPredictiveBackSession, NavSwipeDirection, NavSwipeDismiss,
-    NavSwipeGesture, NavSwipeResponse, PredictiveBackHandler, WindowNavigationEventBridge,
-    WindowNavigationEventScope,
+    NavExpansionHost, NavLayer, NavPageStateError, NavPageStates, NavPredictiveBackSession,
+    NavSavedPage, NavSwipeDirection, NavSwipeDismiss, NavSwipeGesture, NavSwipeResponse,
+    PredictiveBackHandler, WindowNavigationEventBridge, WindowNavigationEventScope,
 };
 pub use driver::{
     NavBackEvent, NavBackGesture, NavBackSample, NavDriver, NavPhase, NavPredictiveBackStream,
@@ -46,7 +46,8 @@ pub use driver::{
 };
 
 /// Destinations in root-to-current order. See [`NavController::try_save_state_with`]
-/// and [`NavController::try_restore_state_with`] for persistence.
+/// and [`NavController::try_restore_state_with`] for persistence of routes alone.
+/// Use [`NavPageStates`] for a combined route and per-visit state snapshot.
 pub type NavBackStack<K> = Vec<K>;
 
 #[derive(Default, Clone, Debug, PartialEq, Eq)]

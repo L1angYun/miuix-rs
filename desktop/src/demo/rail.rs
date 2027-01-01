@@ -215,26 +215,20 @@ impl Demo {
         if !ui.add(rail).changed() {
             return;
         }
-        match selected {
+        let target = match selected {
             0..=4 => {
-                routes.return_to_main();
-                s.sub = 0;
                 self.page = selected;
                 self.pager.request_page(selected);
+                None
             }
-            5 | 6 => {
-                routes.return_to_main();
-                s.sub = 0;
-                routes
-                    .open(if selected == 5 {
-                        "Preferences"
-                    } else {
-                        "Glass Component"
-                    })
-                    .expect("known sidebar route");
-            }
+            5 => Some("Preferences"),
+            6 => Some("Glass Component"),
             _ => return,
-        }
+        };
+        let mut bounds = layout.screen;
+        bounds.min.x += layout.start;
+        self.settings_nav.leave_from_glass_sidebar(ctx, bounds, s);
+        routes.select_glass_destination(ctx, bounds, target);
         ctx.request_repaint();
     }
 }

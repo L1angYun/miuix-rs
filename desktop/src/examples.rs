@@ -14,9 +14,9 @@ use egui::{Color32 as C, FontId, Frame, Id, Margin, Ui, vec2};
 use miuix::{
     ArrowPreference, Button, Card, CheckboxPreference, ChoiceLocation, Dialog, DropdownEntry,
     DropdownItem, DropdownMenu, NumberPicker, Palette, Preference, PreferenceImeAction,
-    PreferenceKeyboardType, RadioButtonPreference, RangeSlider, RangeSliderPreference, Slider,
-    SliderHapticEffect, SliderPreference, SmallTitle, Snackbar, SpinnerPreference,
-    SwitchPreference, Symbol, TextField, TextFieldPreference,
+    PreferenceKeyboardType, RadioButtonPreference, RangeSlider, RangeSliderPreference,
+    SecureTextFieldPreference, Slider, SliderHapticEffect, SliderPreference, SmallTitle, Snackbar,
+    SpinnerPreference, SwitchPreference, Symbol, TextField, TextFieldPreference,
 };
 use std::{collections::HashSet, time::Duration};
 
@@ -732,6 +732,56 @@ impl Numbers {
 
 mod preference_menus;
 
+/// TextFieldSection.kt keeps each password and its visibility in memory only.
+/// Reuse the same trailing action on Home, Preferences and both dialog hosts.
+#[derive(Default)]
+pub(crate) struct Password {
+    pub(crate) text: String,
+    pub(crate) visible: bool,
+}
+
+impl Password {
+    pub(crate) fn parts(
+        &mut self,
+    ) -> (
+        &mut String,
+        miuix::TextObfuscationMode,
+        impl FnOnce(&mut Ui) + '_,
+    ) {
+        use miuix::TextObfuscationMode::{System, Visible};
+        use miuix::typography::platform_dp;
+        let Self { text, visible } = self;
+        let mode = if *visible { Visible } else { System };
+        (text, mode, move |ui: &mut Ui| {
+            // The slot lays out from the trailing edge, including in RTL.
+            ui.add_space(platform_dp(ui, 8.));
+            let (icon, label) = if *visible {
+                (Symbol::Hide, "Hide password")
+            } else {
+                (Symbol::Show, "Show password")
+            };
+            let ink = miuix::Colors::of(ui).on_surface_variant_actions;
+            if ui
+                .add(
+                    miuix::IconButton::symbol(icon, label)
+                        .size(platform_dp(ui, 40.))
+                        .content_color(ink),
+                )
+                .clicked()
+            {
+                *visible = !*visible;
+                // Both the editor mode and the button use the state from
+                // before this click. Do not present the old plaintext on Hide.
+                ui.ctx()
+                    .request_discard("Update password and visibility action together");
+                if !ui.ctx().will_discard() {
+                    ui.ctx().request_repaint();
+                }
+            }
+        })
+    }
+}
+
 struct Preferences {
     expanded: bool,
     switch: bool,
@@ -749,6 +799,9 @@ struct Preferences {
     field_scope: Id,
     fields: [String; 4],
     disabled_field: String,
+    password: Password,
+    pin: String,
+    disabled_password: String,
     menus: preference_menus::Menus,
 }
 
@@ -771,12 +824,18 @@ impl Default for Preferences {
             field_scope: Id::NULL,
             fields: Default::default(),
             disabled_field: "Text".into(),
+            password: Password::default(),
+            pin: String::new(),
+            disabled_password: "Password".into(),
             menus: preference_menus::Menus::new(),
         }
     }
 }
 
 impl Preferences {
+    const PASSWORD: &str = "Password";
+    const PIN: &str = "PIN (max 6)";
+
     // TextFieldSection.kt, textFieldPreferenceSection. The numeric keyboard
     // is a hint for the prefix length. The demo applies no input filter.
     const FIELDS: [(&str, &str, PreferenceKeyboardType, PreferenceImeAction); 4] = {
@@ -980,6 +1039,30 @@ impl Preferences {
                     .enabled(false),
             );
         });
+        group(ui, "SecureTextFieldPreference", 0, |ui| {
+            let (password, mode, toggle) = self.password.parts();
+            ui.add(
+                SecureTextFieldPreference::new(Self::PASSWORD, password)
+                    .id(self.field_scope.with(Self::PASSWORD))
+                    .placeholder("Required")
+                    .ime_action(PreferenceImeAction::Next)
+                    .text_obfuscation_mode(mode)
+                    .trailing_content(toggle),
+            );
+            ui.add(
+                SecureTextFieldPreference::new(Self::PIN, &mut self.pin)
+                    .id(self.field_scope.with(Self::PIN))
+                    .placeholder("Optional")
+                    .max_length_reject(6)
+                    .keyboard_type(PreferenceKeyboardType::NumberPassword)
+                    .ime_action(PreferenceImeAction::Done),
+            );
+            ui.add(
+                SecureTextFieldPreference::new("Disabled", &mut self.disabled_password)
+                    .id(self.field_scope.with("Disabled password"))
+                    .enabled(false),
+            );
+        });
         self.menus.show(ui);
         if let Some(edge) = jump {
             // Include the page's final spacer so End reaches the same
@@ -1043,7 +1126,9 @@ impl Preferences {
         if focused.is_some_and(|id| {
             Self::FIELDS
                 .iter()
-                .any(|&(title, ..)| id == self.field_scope.with(title))
+                .map(|&(title, ..)| title)
+                .chain([Self::PASSWORD, Self::PIN])
+                .any(|title| id == self.field_scope.with(title))
         }) {
             return None;
         }
@@ -1098,6 +1183,64 @@ mod preference_controls_tests;
 mod tests {
     use super::*;
     use egui::Rect;
+
+    #[test]
+    fn password_action_rounds_the_button_and_end_padding_separately() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let stack = fonts.families[&egui::FontFamily::Proportional].clone();
+        fonts
+            .families
+            .insert(miuix::typography::FontWeight::Normal.family(), stack);
+        ctx.set_fonts(fonts);
+        miuix::typography::set_platform_metrics(&ctx, true);
+        for scale in [1.11_f32, 1.17, 1.21] {
+            let mut input = egui::RawInput::default();
+            input
+                .viewports
+                .get_mut(&input.viewport_id)
+                .unwrap()
+                .native_pixels_per_point = Some(scale);
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    for layout in [
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                    ] {
+                        let mut slot = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(Rect::from_min_size(egui::Pos2::ZERO, vec2(200., 60.)))
+                                .layout(layout),
+                        );
+                        let mut password = Password::default();
+                        let (_, _, action) = password.parts();
+                        let id = slot.next_auto_id();
+                        action(&mut slot);
+                        let face = ctx.read_response(id).unwrap().rect;
+                        let end = if layout.main_dir() == egui::Direction::RightToLeft {
+                            200. - face.right()
+                        } else {
+                            face.left()
+                        };
+                        let side = (40. * scale).round();
+                        // egui rounds placement to 1/32 point.
+                        assert!(
+                            (face.width() * scale - side).abs() < 0.08,
+                            "{scale}: {face:?}"
+                        );
+                        assert!(
+                            (face.height() * scale - side).abs() < 0.08,
+                            "{scale}: {face:?}"
+                        );
+                        assert!(
+                            (end * scale - (8. * scale).round()).abs() < 0.08,
+                            "{scale}: {face:?}"
+                        );
+                    }
+                });
+            });
+        }
+    }
 
     #[test]
     fn picker_demos_keep_native_labels_and_clamp_the_day_after_a_month_change() {

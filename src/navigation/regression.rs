@@ -1441,6 +1441,106 @@ fn touch_events(id: u64, phase: egui::TouchPhase, pos: egui::Pos2, echo: Echo) -
 }
 
 #[test]
+fn a_parent_taking_the_drag_cancels_a_pending_destination_tap() {
+    use egui::TouchPhase::{End, Start};
+    fn check<const FLOAT: bool>() {
+        for echo in [None, Some(Echo::TouchFirst), Some(Echo::PointerFirst)] {
+            let input = |pressed| match echo {
+                None => vec![button(240., 25., pressed)],
+                Some(echo) => {
+                    touch_events(1, if pressed { Start } else { End }, pos2(240., 25.), echo)
+                }
+            };
+            for immediate in [false, true] {
+                let ctx = Context::default();
+                let mut run = tab_scene::<FLOAT>(&ctx);
+                run(vec![]);
+                run(input(true));
+                let parent = Id::new("parent scroll");
+                ctx.set_dragged_id(parent);
+                if !immediate {
+                    run(vec![]);
+                }
+                assert_eq!(run(input(false)), (0, false, false));
+                assert_eq!(ctx.drag_stopped_id(), Some(parent));
+                run(input(true));
+                assert_eq!(run(input(false)), (1, true, true));
+            }
+        }
+    }
+    check::<false>();
+    check::<true>();
+}
+
+#[test]
+fn an_overlapping_button_owns_paired_touch_in_either_echo_order() {
+    use egui::TouchPhase::{End, Start};
+    fn check<const FLOAT: bool>(echo: Echo) {
+        let ctx = Context::default();
+        let mut selected = 0;
+        let mut run = |events| {
+            let mut clicks = (false, false);
+            frame(&ctx, events, |ui| {
+                let bar = ui.add(
+                    Navigation::<false, FLOAT>::new(&mut selected, &["Home", "More"])
+                        .icons(&["H", "M"]),
+                );
+                let button = ui.interact(bar.rect, Id::new("overlay"), Sense::click());
+                clicks = (bar.clicked(), button.clicked());
+            });
+            (selected, clicks)
+        };
+        let input = |phase| touch_events(1, phase, pos2(240., 25.), echo);
+        run(vec![]);
+        run(input(Start));
+        assert_eq!(run(input(End)), (0, (false, true)));
+        let mut tap = input(Start);
+        tap.extend(input(End));
+        assert_eq!(run(tap), (0, (false, true)));
+    }
+    for echo in [Echo::TouchFirst, Echo::PointerFirst] {
+        check::<false>(echo);
+        check::<true>(echo);
+    }
+}
+
+#[test]
+fn an_independent_mouse_drag_does_not_consume_a_touch_only_press() {
+    use egui::TouchPhase::{End, Start};
+    let ctx = Context::default();
+    let mut run = tab_scene::<true>(&ctx);
+    let touch = |phase| touch_events(1, phase, pos2(240., 25.), Echo::TouchOnly);
+    run(vec![]);
+    run(touch(Start));
+    run(vec![button(20., 150., true)]);
+    let parent = Id::new("independent drag");
+    ctx.set_dragged_id(parent);
+    assert_eq!(run(touch(End)), (1, true, true));
+    assert_eq!(ctx.dragged_id(), Some(parent));
+}
+
+#[test]
+fn a_drag_only_parent_present_at_down_still_allows_a_stationary_tap() {
+    let ctx = Context::default();
+    let parent = Id::new("parent scroll");
+    let mut selected = 0;
+    let mut run = |events| {
+        let mut clicked = false;
+        frame(&ctx, events, |ui| {
+            let _ = ui.interact(ui.max_rect(), parent, Sense::drag());
+            clicked = ui
+                .add(NavigationBar::new(&mut selected, &["Home", "More"]))
+                .clicked();
+        });
+        (selected, clicked)
+    };
+    run(vec![]);
+    run(vec![button(240., 25., true)]);
+    assert_eq!(ctx.dragged_id(), Some(parent));
+    assert_eq!(run(vec![button(240., 25., false)]), (1, true));
+}
+
+#[test]
 fn raw_and_echoed_touch_press_the_original_tab_and_commit_once() {
     use egui::TouchPhase::{Cancel, End, Move, Start};
     fn check<const FLOAT: bool>(echo: Echo) {

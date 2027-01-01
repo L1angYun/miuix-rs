@@ -7,7 +7,7 @@
 
 缩放时按连续比例计算字宽和基线，保留每个数字的水平子像素位置。当前轮廓比例用 1/1024 步长近似，这是根据 Windows 桌面样本选出的拟合值。其他字体、密度和光栅化后端需要单独测量。
 
-B28 在 1.75 倍密度下测量明暗两套页面。770 帧的选值均相同，数字区平均绝对误差由 0.13732 降至 0.01798。详见[控件测量](CONTROLS.md#b28-关键帧与边界)和[纹理开销测试](../tools/PICKER_BUDGET.md)。
+[B33 复测](CONTROLS.md#b33-关键帧与边界)的 770 帧选值仍全部相同，数字区平均绝对误差为 0.01798。B28 在 1.75 倍密度下测量明暗两套页面。770 帧的选值均相同，数字区平均绝对误差由 0.13732 降至 0.01798。详见[控件测量](CONTROLS.md#b28-关键帧与边界)和[纹理开销测试](../tools/PICKER_BUDGET.md)。
 
 ## 体验桌面示例
 
@@ -136,7 +136,7 @@ fn weekday(ui: &mut miuix::egui::Ui, day: &mut i32, enabled: bool) {
 
 ## 验证选值
 
-上游 [NumberPickerTest.kt 的九项用例](https://github.com/compose-miuix-ui/miuix/blob/3834c4f779a2009968786870632f47cd2d7748b3/miuix-ui/src/desktopTest/kotlin/top/yukonga/miuix/kmp/basic/NumberPickerTest.kt)在 Rust 中对应以下三组公共接口测试。另有[多列与焦点测试](../tests/number_picker_columns.rs)验证布局重试和延迟确认。
+上游 [NumberPickerTest.kt 的九项用例](https://github.com/compose-miuix-ui/miuix/blob/132b6d3571920e4207403f388d6c2a823ba7cc8f/miuix-ui/src/desktopTest/kotlin/top/yukonga/miuix/kmp/basic/NumberPickerTest.kt)在 Rust 中对应以下三组公共接口测试。另有[多列与焦点测试](../tests/number_picker_columns.rs)验证布局重试和延迟确认。
 
 | 测试 | 核验行为 |
 | --- | --- |

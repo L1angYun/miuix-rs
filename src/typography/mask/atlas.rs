@@ -238,7 +238,7 @@ impl Atlas {
 type Shared = Arc<Mutex<Atlas>>;
 
 // egui updates caches before collecting texture deltas. Flush runs of
-// adjacent glyphs as a single strip, with no persistent CPU page mirror.
+// adjacent glyphs as a single strip and update the software renderer's page.
 #[derive(Default)]
 struct Pool {
     atlas: Shared,
@@ -299,33 +299,41 @@ impl Page {
             for upload in self.pending.drain(..) {
                 upload.copy_into(&mut full, [0; 2]);
             }
-            self.cpu = Arc::new(full.clone());
-            self.image.set(full, TextureOptions::LINEAR);
+            // Share the first full upload. A still-pending renderer or an
+            // earlier CPU snapshot will trigger copy-on-write on the next edit.
+            self.cpu = Arc::new(full);
+            self.image.set(self.cpu.clone(), TextureOptions::LINEAR);
             self.fresh = false;
         } else {
             crate::generated_textures::take(self.image.id());
             // Each shelf is filled from left to right. No other live glyph
             // can occupy the padding between adjacent newly appended masks.
-            let mut uploads = self.pending.drain(..).peekable();
+            let cpu = Arc::make_mut(&mut self.cpu);
+            let mut uploads = self.pending.drain(..);
             while let Some(start) = uploads.next() {
                 let [x, y] = start.pos;
-                if uploads.peek().is_none_or(|a| a.pos[1] != y) {
-                    start.copy_into(Arc::make_mut(&mut self.cpu), [0; 2]);
+                // Measure the remaining shelf in place. The drain already
+                // owns every bitmap, so a temporary row vector is redundant.
+                let [mut width, mut height] = start.bitmap.size;
+                let mut extra = 0;
+                for upload in uploads.as_slice() {
+                    if upload.pos[1] != y {
+                        break;
+                    }
+                    width = upload.pos[0] - x + upload.bitmap.width();
+                    height = height.max(upload.bitmap.height());
+                    extra += 1;
+                }
+                if extra == 0 {
+                    start.copy_into(cpu, [0; 2]);
                     self.image
                         .set_partial(start.pos, start.bitmap, TextureOptions::LINEAR);
                     continue;
                 }
-                let mut row = vec![start];
-                while uploads.peek().is_some_and(|a| a.pos[1] == y) {
-                    row.push(uploads.next().unwrap());
-                }
-                let last = row.last().unwrap();
-                let width = last.pos[0] - x + last.bitmap.width();
-                let height = row.iter().map(|a| a.bitmap.height()).max().unwrap();
                 let mut strip = ColorImage::filled([width, height], Color32::TRANSPARENT);
-                for upload in row {
+                for upload in std::iter::once(start).chain(uploads.by_ref().take(extra)) {
                     upload.copy_into(&mut strip, [x, y]);
-                    upload.copy_into(Arc::make_mut(&mut self.cpu), [0; 2]);
+                    upload.copy_into(cpu, [0; 2]);
                 }
                 self.image
                     .set_partial([x, y], strip, TextureOptions::LINEAR);
@@ -452,16 +460,17 @@ impl Atlas {
         // Reserve the ID. The first complete page replaces this placeholder
         // before the renderer sees the texture delta. Never re-enter the
         // context under the atlas lock, including when allocating a page.
+        let placeholder = Arc::new(ColorImage::filled([1; 2], Color32::TRANSPARENT));
         let id = r.manager.write().alloc(
             "miuix::text-atlas".into(),
-            ColorImage::filled([1; 2], Color32::TRANSPARENT).into(),
+            placeholder.clone().into(),
             TextureOptions::LINEAR,
         );
         let page = Page {
             image: TextureHandle::new(r.manager.clone(), id),
             pending: Vec::new(),
             fresh: true,
-            cpu: Arc::new(ColorImage::filled([1; 2], Color32::TRANSPARENT)),
+            cpu: placeholder,
             shelf,
             entries: HashMap::new(),
             last_use: self.pass,

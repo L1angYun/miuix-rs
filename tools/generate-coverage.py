@@ -16,10 +16,10 @@ from collections import Counter
 from functools import cache
 from pathlib import Path
 
-REV = "3834c4f779a2009968786870632f47cd2d7748b3"
+REV = "132b6d3571920e4207403f388d6c2a823ba7cc8f"
 URL = "https://github.com/compose-miuix-ui/miuix"
 BASE = f"{URL}/blob/{REV}/"
-DIGEST = "7d9971e06263479f305de147513c52bb3ea709998b90877e58456b4f18720445"
+DIGEST = "1c7531f92e90eeb6ddaa18a71f129c92e93b75ea23250cf570e78b32a71807a0"
 INDEX = Path(__file__).with_name("coverage.tsv")
 DECL = re.compile(
     r"^(?:(?:public|open|const|data|enum|value|sealed|inline|annotation|operator|expect|"
@@ -56,7 +56,7 @@ def inventory(root, upstream, rows):
     scope = files - generated - prefs
     check(prefs <= table("PREFERENCES"), "Missing preferences")
     check((len(files), len(generated), len(prefs), len(covered), len(covered & scope))
-          == (1159, 920, 20, 100, 94), "Recheck scope and exclusions")
+          == (1163, 920, 21, 102, 96), "Recheck scope and exclusions")
     digest = hashlib.sha256()
     public, internal = {}, {}
     for path in sorted(scope):
@@ -68,10 +68,10 @@ def inventory(root, upstream, rows):
                     where.setdefault(path, []).append((line, m[1], m[2]))
     check(digest.hexdigest() == DIGEST, "Unexpected Kotlin sources. Review changes before repinning.")
     f, a, i = ({r["upstream"] for r in rows if r["page"] == page} for page in "FAI")
-    check((len(rows), len(f), len(a), len(i), len(f | a | i)) == (76, 62, 11, 3, 76), "Index rows")
+    check((len(rows), len(f), len(a), len(i), len(f | a | i)) == (77, 63, 11, 3, 77), "Index rows")
     check(f | a == set(public) - covered, "Public index mismatch " + str((f | a) ^ (set(public) - covered)))
     check(i == set(internal) - covered - f - a, "Internal expect index mismatch")
-    check(stats(public.values()) == (167, 531, 471) and sum(len(internal[p]) for p in i) == 7,
+    check(stats(public.values()) == (170, 538, 478) and sum(len(internal[p]) for p in i) == 7,
           "Review declaration extraction")
     return public, internal
 
@@ -164,7 +164,7 @@ def render(root, rows, public, internal, page):
     entries = [row for row in rows if row["page"] == page]
     groups = [public[row["upstream"]] for row in entries]
     files, total, names = stats(groups)
-    check((files, total, names) == ((62, 141, 128) if found else (11, 28, 26)), "Count mismatch")
+    check((files, total, names) == ((63, 145, 132) if found else (11, 28, 26)), "Count mismatch")
     levels = Counter(row["review"] for row in entries)
     check(set(levels) == set(LEVELS), "Unexpected scope")
     title = "基础接口与平台差异" if found else "commonMain 公开接口补充对照"
@@ -239,11 +239,11 @@ def render(root, rows, public, internal, page):
 
 RECOUNT = """## 如何复算
 
-按 `settings.gradle.kts` 中的 `miuix-*` 库模块扫描 `src/commonMain`。共 1,159 个 Kotlin 文件，排除 `miuix-icons-symbol` 下 `kmp/icon/symbol/` 的 920 个生成实体，以及[偏好组件表](PREFERENCES.md)已列出的 20 个 `miuix-preference` 文件，剩 219 个。示例和文档应用不在库模块内。
+按 `settings.gradle.kts` 中的 `miuix-*` 库模块扫描 `src/commonMain`。共 1,163 个 Kotlin 文件，排除 `miuix-icons-symbol` 下 `kmp/icon/symbol/` 的 920 个生成实体，以及[偏好组件表](PREFERENCES.md)已列出的 21 个 `miuix-preference` 文件，剩 222 个。示例和文档应用不在库模块内。
 
-仅按表格首列的上游路径计数。组件表 100 个文件中有 2 个位于 `desktopMain`，4 个属于已排除的偏好组件，计入 94 个。基础表另有 62 个，两表无交集。余下 63 个文件中，11 个含公开声明，3 个含内部平台约定，49 个均无上述声明。导航模块 `miuix-nav` 的 39 个文件中，7 个在组件表、13 个在基础表，其余 19 个均属内部实现。`miuix-material` 的 22 个文件依次为 7、12、3 个。
+仅按表格首列的上游路径计数。组件表 102 个文件中有 2 个位于 `desktopMain`，4 个属于已排除的偏好组件，计入 96 个。基础表另有 63 个，两表无交集。余下 63 个文件中，11 个含公开声明，3 个含内部平台约定，49 个均无上述声明。导航模块 `miuix-nav` 的 39 个文件中，7 个在组件表、13 个在基础表，其余 19 个均属内部实现。`miuix-material` 的 22 个文件依次为 7、12、3 个。
 
-在上述 219 个文件中，**167 个文件共声明 531 项公开顶层接口，按文件和名称去重为 471 个**。计入默认公开的顶层声明、重载和需显式启用的接口。复核时在仓库根目录运行 `python tools/generate-coverage.py --upstream ../miuix --check`，将 `../miuix` 替换为指定版本的上游源码目录。"""
+在上述 222 个文件中，**170 个文件共声明 538 项公开顶层接口，按文件和名称去重为 478 个**。计入默认公开的顶层声明、重载和需显式启用的接口。复核时在仓库根目录运行 `python tools/generate-coverage.py --upstream ../miuix --check`，将 `../miuix` 替换为指定版本的上游源码目录。"""
 
 
 def main():

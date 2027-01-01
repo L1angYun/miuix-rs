@@ -605,6 +605,155 @@ fn band_uses_surface_container_only_with_a_live_scene() {
 }
 
 #[test]
+fn full_width_sheet_covers_the_last_pixel_centers_at_triple_density() {
+    const PANEL: TextureId = TextureId::User(313);
+    const BAND: TextureId = TextureId::User(314);
+    const DENSITY: f32 = 3.;
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let mut open = true;
+    // GlassBottomSheetSurfaceTest uses 1220x900. Repeat with a fractional
+    // bottom in logical points so both trailing edges need the correction.
+    for (height, layered) in [(900., false), (899., false), (899., true)] {
+        let pixels = vec2(1220., height);
+        let mut frame = || {
+            let mut input = raw(vec![]);
+            input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, pixels / DENSITY));
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(DENSITY);
+            ctx.run(input, |ctx| {
+                GlassBottomSheet::new("full width")
+                    .backdrop_texture(PANEL)
+                    .stroke(None)
+                    .sample_scrim(layered)
+                    .progressive_blur(layered)
+                    .progressive_texture(BAND)
+                    .scroll_offset(1.)
+                    .show(ctx, &mut open, |ui| ui.add_space(200.));
+            })
+        };
+        let _ = frame();
+        let out = frame();
+        let jobs = ctx.tessellate(out.shapes, out.pixels_per_point);
+        let capture = |id| {
+            let (clip, mesh) = jobs
+                .iter()
+                .find_map(|entry| match &entry.primitive {
+                    Primitive::Mesh(mesh) if mesh.texture_id == id => Some((entry.clip_rect, mesh)),
+                    _ => None,
+                })
+                .expect("sheet backdrop");
+            for v in &mesh.vertices {
+                let pos = v.pos * DENSITY;
+                let sample = v.uv.to_vec2() * pixels;
+                assert!(
+                    (sample - pos.to_vec2()).length() < 0.001,
+                    "{id:?} {sample:.5?} {pos:.5?}"
+                );
+            }
+            (clip, mesh)
+        };
+        if layered {
+            capture(BAND);
+        }
+        let (clip, mesh) = capture(PANEL);
+        // The transparent outside vertices also extend beyond the last
+        // pixel on a short fill. Check the opaque contour separately.
+        let path: Vec<_> = mesh
+            .vertices
+            .iter()
+            .filter(|v| v.color == Color32::WHITE)
+            .map(|v| v.pos * DENSITY)
+            .collect();
+        let opaque = crate::material::clip::PreparedClip::new(&path);
+        let check = |x: f32, y: f32| {
+            let center = pos2(x + 0.5, y + 0.5);
+            assert!(clip.contains(center / DENSITY));
+            assert!(opaque.contains(center - Vec2::splat(0.001)), "{center:?}");
+
+            // Sample the actual triangles. A vertex may be outside the
+            // viewport, but a fragment center must see its own screen texel.
+            let (texel, alpha) = mesh
+                .triangles()
+                .find_map(|indices| {
+                    let tri = indices.map(|index| &mesh.vertices[index as usize]);
+                    let [a, b, c] = tri.map(|v| v.pos * DENSITY - center);
+                    let cross = |u: Vec2, v: Vec2| u.dot(v.rot90());
+                    let weights = [cross(b, c), cross(c, a), cross(a, b)];
+                    let area = weights.iter().sum::<f32>();
+                    if area == 0. || weights.iter().any(|w| w * area < 0.) {
+                        return None;
+                    }
+                    let mut uv = Vec2::ZERO;
+                    let mut alpha = 0.;
+                    for (v, w) in tri.into_iter().zip(weights) {
+                        uv += v.uv.to_vec2() * (w / area);
+                        alpha += f32::from(v.color.a()) * (w / area);
+                    }
+                    Some((uv * pixels, alpha))
+                })
+                .expect("pixel center in a sheet triangle");
+            assert!(
+                (texel - center.to_vec2()).length() < 0.001,
+                "{center:?} {texel:?}"
+            );
+            alpha
+        };
+        let mid = (mesh.calc_bounds().center().y * DENSITY).floor();
+        let interior = check(1200., mid);
+        assert!((interior - 255.).abs() < 0.001);
+        // On a solid white scene the interpolated coverage is also the
+        // premultiplied channel value. Match the upstream 4/255 tolerance.
+        for x in 1214..1220 {
+            assert!((check(x as f32, mid) - interior).abs() <= 4.);
+        }
+        assert!((check(610., height - 1.) - interior).abs() <= 4.);
+        assert!((check(1219., height - 1.) - interior).abs() <= 4.);
+    }
+}
+
+#[test]
+fn transformed_sheet_samples_the_unrounded_screen_origin() {
+    use egui::emath::TSTransform;
+    const PANEL: TextureId = TextureId::User(315);
+    let ctx = Context::default();
+    let mut input = raw(vec![]);
+    let screen = Rect::from_min_size(pos2(1. / 3., 2. / 3.), vec2(1220., 899.) / 3.);
+    input.screen_rect = Some(screen);
+    input
+        .viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .native_pixels_per_point = Some(3.);
+    let out = ctx.run(input, |ctx| {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| {
+                ctx.set_transform_layer(ui.layer_id(), TSTransform::new(vec2(13., 7.), 1.25));
+                GlassBottomSheetSurface::new()
+                    .backdrop_texture(PANEL)
+                    .stroke(None)
+                    .paint(ui, Rect::from_min_size(pos2(20., 20.), vec2(200., 120.)));
+            });
+    });
+    let mesh = out
+        .shapes
+        .iter()
+        .find_map(|entry| match &entry.shape {
+            egui::Shape::Mesh(mesh) if mesh.texture_id == PANEL => Some(mesh),
+            _ => None,
+        })
+        .expect("transformed sheet backdrop");
+    for vertex in &mesh.vertices {
+        let projected = screen.min + vertex.uv.to_vec2() * screen.size();
+        assert!(projected.distance(vertex.pos) * out.pixels_per_point < 0.001);
+    }
+}
+
+#[test]
 fn prepared_surface_skips_invisible_panels_and_clips_only_the_lighting() {
     use egui::Shape;
     const PANEL: TextureId = TextureId::User(311);

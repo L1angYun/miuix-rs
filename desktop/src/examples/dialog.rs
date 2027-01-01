@@ -2,12 +2,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Rust adaptation of the Apache-2.0 DialogSection.kt and GlassDialogDemo.kt.
 
-use super::group;
+use super::{Password, group};
 use crate::gpu::{OVERLAY_GLASS, dialog_backdrop};
 use egui::{Align, Stroke, Ui, Vec2};
 use miuix::{
     ArrowPreference, Button, Colors, Dialog, EdgeStroke, GlassDialog, GlassDialogButton,
-    GlassDialogDefaults, GlassTextField,
+    GlassDialogDefaults, GlassSecureTextField, GlassTextField,
     typography::{TextStyles, platform_dp},
 };
 
@@ -55,6 +55,7 @@ pub(super) struct DialogPage {
     dismissal_frame: Option<u64>,
     nested: bool,
     text: String,
+    password: Password,
 }
 
 impl DialogPage {
@@ -102,6 +103,7 @@ impl DialogPage {
                 &mut self.open,
                 &mut self.nested,
                 &mut self.text,
+                &mut self.password,
                 Some(GlassDialogDefaults::stroke(&Colors::of(ui))),
             )
         } else {
@@ -265,6 +267,7 @@ pub(crate) fn glass_dialogs(
     open: &mut bool,
     nested: &mut bool,
     text: &mut String,
+    password: &mut Password,
     stroke: Option<EdgeStroke>,
 ) -> bool {
     let dialog = |title| {
@@ -278,8 +281,15 @@ pub(crate) fn glass_dialogs(
         .summary("Blurred background with the dialog's own three-layer material.")
         .allow_dismiss(!*nested)
         .show(ui.ctx(), open, |ui| {
-            ui.spacing_mut().item_spacing = Vec2::splat(12.);
+            ui.spacing_mut().item_spacing = Vec2::splat(platform_dp(ui, 12.));
             ui.add(GlassTextField::new(text).hint("Input something..."));
+            let (value, mode, toggle) = password.parts();
+            ui.add(
+                GlassSecureTextField::new(value)
+                    .hint("Password")
+                    .text_obfuscation_mode(mode)
+                    .trailing_content(toggle),
+            );
             if ui
                 .add(GlassDialogButton::new("Show Another Dialog").width(ui.available_width()))
                 .clicked()
@@ -308,6 +318,7 @@ pub(crate) fn glass_dialogs(
         });
     if outer.finished {
         text.clear();
+        *password = Password::default();
     }
     outer.finished
 }

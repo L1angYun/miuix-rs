@@ -19,6 +19,7 @@ use egui::{
 };
 use std::hash::Hash;
 
+mod focus;
 mod header;
 mod motion;
 mod overlay;
@@ -489,21 +490,17 @@ impl<'a> BottomSheet<'a> {
         let key = self.id.with("motion");
         let layer = LayerId::new(Order::Foreground, self.id);
         // Do not create a state entry until the caller opens the sheet.
-        let (previous, pending_focus) = ctx.data(|d| match d.get_temp::<State>(key) {
-            Some(state) => (Some(state), None),
-            None => (
-                None,
-                d.get_temp::<Option<(u64, Id)>>(key.with("focus")).flatten(),
-            ),
+        let (previous, was_modal) = ctx.memory(|m| {
+            (
+                m.data.get_temp::<State>(key),
+                m.top_modal_layer() == Some(layer),
+            )
         });
         if previous.is_none() {
-            // A synchronous dismissal still drew the modal on its final
-            // pass. egui drops focus behind that layer on the next pass.
-            if let Some((pass, target)) = pending_focus {
-                ctx.data_mut(|d| d.remove::<Option<(u64, Id)>>(key.with("focus")));
-                if pass == ctx.cumulative_pass_nr() {
-                    restore_focus(ctx, layer, target);
-                }
+            // On an immediate reopen, let sheet_opener capture the returned
+            // focus before the end-of-pass callback would restore it.
+            if was_modal {
+                focus::resume(ctx, layer);
             }
             if !*open {
                 return result;
@@ -1142,13 +1139,7 @@ impl<'a> BottomSheet<'a> {
         if !*open && !animate {
             result.finished = true;
             if let Some(target) = self.clear_session(ctx, key, &state) {
-                let pass = ctx.cumulative_pass_nr().wrapping_add(1);
-                crate::list_popup::store_popup_state(
-                    ctx,
-                    key.with("focus"),
-                    Some((pass, target)),
-                    [None; 2],
-                );
+                focus::defer(ctx, layer, target);
             }
             ctx.request_repaint();
         } else {
@@ -1222,11 +1213,17 @@ impl<'a> BottomSheet<'a> {
                 d.remove::<egui::scroll_area::State>(id);
             }
         });
+        let layer = LayerId::new(Order::Foreground, self.id);
         if self.host.pane().is_some() {
-            let layer = LayerId::new(Order::Foreground, self.id);
             self.host.release_sheet(ctx, layer, state.previous_focus);
             None
         } else {
+            // An unmounted editor must lose focus even without an opener.
+            if let Some(id) = ctx.memory(|m| m.focused())
+                && ctx.read_response(id).is_some_and(|r| r.layer_id == layer)
+            {
+                ctx.memory_mut(|m| m.surrender_focus(id));
+            }
             state.previous_focus
         }
     }

@@ -2,6 +2,30 @@
 
 B24 和 B23 的静态对照以 [Compose Desktop 示例 2cbbe81](https://github.com/compose-miuix-ui/miuix/tree/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb) 为准。12 组测试覆盖 26 个页面，按浅色和深色分别对照，共 274 对 PNG。每对包含同尺寸、同帧号的 Kotlin 和 Rust 原图。两端均不预留手机状态栏和手势区。[手机 README 截图](PORTING.md#截图比较)、[底栏手势回放](GESTURES.md)和[绘制性能](PERFORMANCE.md)单独统计。
 
+## B33 静态结果
+
+用 [Miuix 132b6d3](https://github.com/compose-miuix-ui/miuix/tree/132b6d3571920e4207403f388d6c2a823ba7cc8f) 重新录制 12 组参照，再分别回放 Rust [2fee7ce](https://github.com/L1angYun/miuix-rs/commit/2fee7ce0b9ca8f0dbf605754ac9cd523d12eea10) 和本轮发布版。程序 SHA-256 为 `8c8d03a75b9045d505eccd454907e35e34379f7c45c7f795014b84a6c878aa09`。MAE 是每个 RGB 通道在 0 至 255 刻度上的平均绝对误差。关于和许可页保留各自的版本与依赖。
+
+| 整页样本 | 图片对数 | 像素总数 | 每对同权 MAE | 每像素同权 MAE | 差异像素占比 | 通道差超过 16 的像素占比 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 全部 | 274 | 233,380,752 | 0.19590 | 0.23348 | 4.7802% | 0.2646% |
+| 排除关于和第三方许可 | 260 | 219,589,584 | 0.04896 | 0.04811 | 3.6715% | 0.0375% |
+| 再排除设置 | 248 | 208,049,136 | 0.04803 | 0.04688 | 3.8020% | 0.0355% |
+
+与 2fee7ce 使用相同参照时，整页误差下降 40 对，持平 222 对，上升 12 对。较大改善来自新增透明度开关的两个调色页面。上升最多的是浅色玻璃悬浮栏首页，整页 MAE 增加 0.00056。
+
+### B33 首页底栏
+
+720 × 1,563 像素，密度 1.75，第 5 帧。右下边界不计入栏内。两端均使用同一台 Windows 设备上的 MiSans。
+
+| 样式 | 浅色整页 | 深色整页 | 浅色栏内 | 深色栏内 | 栏体范围 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 玻璃悬浮 | 0.02892 | 0.04144 | 0.12891 | 0.16024 | (42, 1431) 至 (678, 1526) |
+| 普通悬浮 | 0.03203 | 0.04100 | 0.15704 | 0.16014 | (42, 1435) 至 (678, 1526) |
+| 贴底 | 0.02272 | 0.04370 | 0.07691 | 0.17182 | (0, 1460) 至 (720, 1563) |
+
+与同一参照下的 2fee7ce 相比，贴底栏浅色和深色的栏内误差分别从 0.50001、0.61192 下降。浅色玻璃悬浮栏的栏内误差由 0.11855 升至 0.12891。深色玻璃悬浮栏仍有 4 个像素的最大通道差超过 16，均在文字轮廓处。玻璃边缘和文字抗锯齿仍需核对。
+
 ## B28 静态结果
 
 本轮从 Miuix [3834c4f](https://github.com/compose-miuix-ui/miuix/tree/3834c4f779a2009968786870632f47cd2d7748b3) 重建 Compose Desktop 参照。上游 [f68fd9f](https://github.com/compose-miuix-ui/miuix/commit/f68fd9fbecbdcad401f540a546d32298a73b6cc1) 只改动圆角指南。按下文相同的 12 组条件录制。Rust 发布程序 SHA-256 为 `433826430b98b4545fd550dc8e654d157c3d08a47d90d7d03c299ecf0c151d30`。MAE 表示每个 RGB 通道在 0 至 255 刻度上的平均绝对误差。
@@ -325,7 +349,7 @@ B20 的[底栏回放](GESTURES.md)另测 24 条轨迹和 174 对关键帧截图�
 
 ```powershell
 git clone -c core.longpaths=true --no-checkout https://github.com/compose-miuix-ui/miuix.git ../miuix-upstream
-git -C ../miuix-upstream checkout --detach 2cbbe8106ba3213f2bbd5d23015d24f99b8599cb
+git -C ../miuix-upstream checkout --detach 132b6d3571920e4207403f388d6c2a823ba7cc8f
 cargo build --release --locked -p miuix-desktop
 ```
 

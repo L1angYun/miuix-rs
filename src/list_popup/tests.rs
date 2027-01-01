@@ -191,6 +191,7 @@ struct Scene {
     back: f32,
     row_calls: usize,
     selected: usize,
+    close_on_press: bool,
     last_selection: Option<usize>,
     underlying: usize,
     requests: usize,
@@ -237,6 +238,9 @@ impl Scene {
                         if i == 0 {
                             self.row_calls += 1;
                             self.row = rect.center();
+                            if self.close_on_press && row.is_pointer_button_down_on() {
+                                ui.close();
+                            }
                         }
                         if row.clicked() {
                             self.selected += 1;
@@ -506,6 +510,101 @@ fn a_single_pass_releases_the_entire_dismissed_layer() {
         assert_eq!((s.selected, s.underlying, s.requests), (1, 1, 1));
         s.tap(s.anchor);
         assert!(s.open);
+    }
+}
+
+#[test]
+fn immediately_reopened_list_rejects_release_from_previous_row() {
+    for (animate, release) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut scene = Scene::opened(160.);
+        scene
+            .ctx
+            .options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        if !animate {
+            scene.ctx.style_mut(|s| s.animation_time = 0.);
+        }
+        let row = scene.row;
+        scene.close_on_press = true;
+        scene.contact(row, TouchPhase::Start);
+        assert!(!scene.open);
+        scene.close_on_press = false;
+        scene.open = true;
+        let calls = scene.row_calls;
+        if !release {
+            scene.frame(vec![]);
+            assert!(scene.open);
+            assert_eq!(scene.row_calls, calls);
+        }
+        scene.contact(row, TouchPhase::End);
+        assert!(scene.open);
+        assert_eq!(
+            (scene.selected, scene.requests, scene.underlying),
+            (0, 1, 0)
+        );
+        scene.frame(vec![]);
+        scene.tap(scene.row);
+        assert_eq!(
+            (scene.selected, scene.requests, scene.underlying),
+            (1, 2, 0)
+        );
+    }
+}
+
+#[test]
+fn closing_releases_the_first_wheel_over_the_old_rows_to_the_host() {
+    for (animate, close_row) in [(true, false), (false, false), (true, true), (false, true)] {
+        let ctx = Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        if !animate {
+            ctx.style_mut(|s| s.animation_time = 0.);
+        }
+        let draw = |time, mut open, close, wheel: Option<Pos2>| {
+            let mut raw = RawInput {
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(440., 600.))),
+                ..Default::default()
+            };
+            if let Some(pos) = wheel {
+                raw.events.push(Event::PointerMoved(pos));
+                raw.events.push(Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0., -4.),
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            let mut panel = None;
+            let mut offset = 0.;
+            let _ = ctx.run(raw, |ctx| {
+                CentralPanel::default().show(ctx, |owner| {
+                    let host = ScrollArea::vertical().show(owner, |ui| {
+                        let anchor = ui.button("Menu");
+                        panel = ListPopup::new(&anchor)
+                            .open(&mut open)
+                            .max_height(140.)
+                            .show(|ui| {
+                                ui.allocate_space(vec2(200., 600.));
+                                if close {
+                                    ui.close();
+                                }
+                            })
+                            .map(|r| r.response.rect);
+                        ui.allocate_space(vec2(400., 1200.));
+                    });
+                    offset = host.state.offset.y;
+                });
+            });
+            (offset, panel, open)
+        };
+        draw(0., true, false, None);
+        let pos = draw(1., true, false, None).1.unwrap().center();
+        assert_eq!(draw(1.01, true, false, Some(pos)).0, 0.);
+        if close_row {
+            assert!(!draw(1.02, true, true, None).2);
+        }
+        // Aim directly at the old rows, including during an animated exit.
+        assert_eq!(draw(1.03, false, false, Some(pos)), (4., None, false));
+        assert!(draw(1.04, true, false, None).1.is_some());
+        assert_eq!(draw(1.05, true, false, Some(pos)).0, 4.);
     }
 }
 

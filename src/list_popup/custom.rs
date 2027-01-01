@@ -47,6 +47,8 @@ pub struct PopupLayout {
 struct State {
     clock: OverlayClock,
     rows: Option<RecordedRows>,
+    held_click: bool,
+    held_drag: Option<Id>,
 }
 
 impl PopupLayout {
@@ -139,6 +141,8 @@ impl PopupLayout {
 
     /// Use screen coordinates in the supplied Ui. Returns the closure's
     /// result even for disabled content, or None when closed or replaying an exit.
+    /// Reopening immediately after a live `ui.close()` on pointer-down can
+    /// return None for one cleanup pass before the replacement receives input.
     pub fn show<R>(
         self,
         owner: &Ui,
@@ -152,12 +156,12 @@ impl PopupLayout {
     /// content. Supply both closures each pass. At most one runs per call.
     /// A live `ui.close()` keeps that call's drawing and return value.
     ///
-    /// During a visible exit, `draw_exit` runs in a disabled Ui with the same
-    /// widget ids. Input and platform output are isolated. Avoid application
-    /// mutations and separate windows here. This method returns None during
-    /// exit, including when only the backdrop remains and neither closure runs.
-    /// If reopening early, keep supplying the outgoing model to `draw_exit`
-    /// until `content` runs again. No closures are stored between passes.
+    /// During exit, `draw_exit` uses a disabled Ui with the same ids and
+    /// isolated input and output. Avoid mutations and separate windows here.
+    /// A held press can require one pass of replay before redrawing resumes.
+    /// Returns None during exit. Neither callback runs for a lone backdrop.
+    /// Keep supplying the outgoing model until `content` runs again, even
+    /// when reopening early. No closures are stored between passes.
     ///
     /// ```
     /// fn panel(ui: &miuix::egui::Ui, open: &mut bool, status: &str) {
@@ -201,7 +205,9 @@ impl PopupLayout {
             clock: OverlayClock::new(now),
             ..Default::default()
         };
-        let mut state = match ctx.data_mut(|d| d.remove_temp::<State>(key)) {
+        let stored = ctx.data_mut(|d| d.remove_temp::<State>(key));
+        let mut opening = stored.is_none();
+        let mut state = match stored {
             Some(state) => state,
             None if *visible => {
                 ctx.move_to_top(host.layer);
@@ -234,7 +240,10 @@ impl PopupLayout {
         clear_transform(ctx, input);
         if state.clock.leaving && *visible && sample(&mut state.clock).finished {
             state = fresh();
+            opening = true;
         }
+        let release_press = opening && *visible && defer_for_old_press(ctx, input);
+        state.track_press(ctx, input);
 
         let prepare = || {
             ctx.set_sublayer(host.layer, input);
@@ -251,7 +260,7 @@ impl PopupLayout {
             |start, previous| Some(RecordedRows::capture(ctx, input, start, bounds, previous));
         let mut result = None;
         let mut previous_ime = None;
-        if !state.clock.leaving && *visible && bounds.is_positive() {
+        if !release_press && !state.clock.leaving && *visible && bounds.is_positive() {
             let (start, builder) = prepare();
             // Ui::new doesn't inherit the owner's disabled state.
             let close = if self.interactive && owner.is_enabled() {
@@ -279,6 +288,16 @@ impl PopupLayout {
         }
         if !state.clock.leaving && !*visible {
             host.release_focus(&owner.response(), Some(input), false);
+            // egui keeps even a missing drag target alive for drag-and-drop.
+            // Cancel both an active drag and one still below the threshold.
+            if let Some(id) = state.held_drag.take()
+                && !ctx.dragging_something_else(id)
+                && ctx
+                    .read_response(id)
+                    .is_some_and(|r| r.layer_id == input && r.is_pointer_button_down_on())
+            {
+                ctx.stop_dragging();
+            }
             // A TextEdit can publish a caret before ui.close(). Even a
             // discarded pass keeps it in PlatformOutput::append. Undo that
             // publication unless focus already moved to another layer.
@@ -299,9 +318,16 @@ impl PopupLayout {
             && alpha.content > 0.
             && bounds.is_positive()
         {
-            let (start, builder) = prepare();
-            super::inert::record_inert_ui(ctx, input, bounds, builder, draw_exit);
-            state.rows = capture(start, state.rows.take());
+            if std::mem::take(&mut state.held_click) {
+                // egui retains a pending click while its id exists, even on
+                // a disabled, translated layer. Leave it out for one pass so
+                // releasing over a queued replacement cannot activate it.
+                ctx.request_discard("Cancel a press on a closing popup");
+            } else {
+                let (start, builder) = prepare();
+                super::inert::record_inert_ui(ctx, input, bounds, builder, draw_exit);
+                state.rows = capture(start, state.rows.take());
+            }
         }
         let shifted = ctx.layer_transform_to_global(input).map(|_| input);
         if alpha.finished {
@@ -345,6 +371,66 @@ impl PopupLayout {
         }
         store_popup_with_input(ctx, key, Some(state), [None; 2], shifted);
         result
+    }
+}
+
+// A live ui.close() registered its widgets before dismissal. A zero-duration
+// exit or a frame gap can leave those ids in egui's hit map when reopening.
+// Keep the backdrop, but omit the old ids for one pass to clear the press.
+pub(super) fn defer_for_old_press(ctx: &egui::Context, input: LayerId) -> bool {
+    let mut buttons = Vec::new();
+    let released = ctx.viewport(|v| {
+        let widgets = &v.prev_pass.widgets;
+        let p = &v.input.pointer;
+        // Only an immediate remount can find enabled controls here. Read
+        // the actual press owner outside the viewport lock: the pointer
+        // might have moved off the button or be held on another panel.
+        if p.any_down() && p.could_any_button_be_click() {
+            buttons.extend(
+                widgets
+                    .get_layer(input)
+                    .filter(|w| w.enabled && w.sense.senses_click())
+                    .map(|w| w.id),
+            );
+        }
+        v.interact_widgets
+            .clicked
+            .and_then(|id| widgets.get(id))
+            .is_some_and(|w| w.layer_id == input)
+    });
+    let defer = released
+        || buttons.into_iter().any(|id| {
+            ctx.read_response(id)
+                .is_some_and(|r| r.is_pointer_button_down_on())
+        });
+    if defer {
+        ctx.request_discard("Release the previous popup's press");
+        if !ctx.will_discard() {
+            ctx.request_repaint();
+        }
+    }
+    defer
+}
+
+impl State {
+    // Capture the actual press targets. Hover can move elsewhere or the
+    // owner can disable the panel before dismissal. A click and a drag can
+    // belong to different layers (e.g. a button above a scroll area).
+    fn track_press(&mut self, ctx: &egui::Context, input: LayerId) {
+        ctx.viewport(|v| {
+            let pointer = &v.input.pointer;
+            if !pointer.any_down() || pointer.any_released() {
+                self.held_click = false;
+                self.held_drag = None;
+            }
+            if pointer.any_down() && pointer.any_pressed() {
+                self.held_click |= v.hits.click.is_some_and(|w| w.layer_id == input);
+                if self.held_drag.is_none() {
+                    self.held_drag = v.hits.drag.filter(|w| w.layer_id == input).map(|w| w.id);
+                }
+            }
+            self.held_click &= pointer.could_any_button_be_click();
+        });
     }
 }
 
@@ -823,6 +909,217 @@ mod tests {
         check(0.48, true, false, "New", Some("Skip"), [0, 0], "");
         check(0.62, true, false, "New", Some("Skip"), [1, 0], "New");
         check(0.65, false, false, "New", Some("End"), [0, 1], "End");
+    }
+
+    #[test]
+    fn stacked_live_exit_cancels_a_held_press_and_passes_new_taps_only_when_unblocked() {
+        for (block, passes) in [(false, 1usize), (true, 1), (false, 2), (true, 2)] {
+            let ctx = Context::default();
+            ctx.options_mut(|o| o.max_passes = passes.try_into().unwrap());
+            let rect = Rect::from_center_size(pos2(90., 80.), vec2(100., 48.));
+            let mut bottom = true;
+            let top_button = Id::new("upper action");
+            let mut draw = |time, mut visible, pressed: Option<bool>| {
+                let mut input = RawInput {
+                    time: Some(time),
+                    ..Default::default()
+                };
+                if let Some(pressed) = pressed {
+                    input.events.push(Event::PointerMoved(rect.center()));
+                    input.events.push(Event::PointerButton {
+                        pos: rect.center(),
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    });
+                }
+                let mut taps = [false; 2];
+                let out = run(&ctx, input, |owner| {
+                    taps[0] |= PopupLayout::new("lower")
+                        .content_fade(Duration::ZERO, Duration::ZERO)
+                        .show(owner, &mut bottom, |ui| {
+                            ui.label("Lower");
+                            ui.interact(rect, Id::new("lower action"), Sense::click())
+                                .clicked()
+                        })
+                        .unwrap();
+                    taps[1] |= PopupLayout::new("upper")
+                        .enable_touch_blocking(block)
+                        .content_interactive(time != 0.015)
+                        .content_fade(Duration::ZERO, Duration::from_millis(100))
+                        .dim_fade(Duration::ZERO, Duration::from_millis(100))
+                        .show_with_exit(
+                            owner,
+                            &mut visible,
+                            |ui| {
+                                ui.label("Upper");
+                                let row = ui.interact(rect, top_button, Sense::click());
+                                if pressed == Some(true) {
+                                    assert!(row.is_pointer_button_down_on());
+                                }
+                                row.clicked()
+                            },
+                            |ui| {
+                                let row = ui.interact(rect, top_button, Sense::click());
+                                assert!(!row.enabled() && !row.clicked());
+                                ui.label("Leaving");
+                            },
+                        )
+                        .unwrap_or(false);
+                });
+                let mut labels = out.shapes.iter().filter_map(|s| match &s.shape {
+                    Shape::Text(t) => Some(t.galley.text()),
+                    _ => None,
+                });
+                assert_eq!(labels.next(), Some("Lower"));
+                let upper = labels.next().unwrap();
+                assert!(matches!(upper, "Upper" | "Leaving"));
+                (taps, upper == "Leaving")
+            };
+            let none = [false; 2];
+            assert_eq!(draw(0., true, None), (none, false));
+            assert_eq!(draw(0.01, true, Some(true)), (none, false));
+            // Being covered can disable and translate the old button, but
+            // egui still associates the held press with that same id.
+            if !block {
+                assert_eq!(draw(0.015, true, None), (none, false));
+            }
+            assert_eq!(draw(0.02, false, None), (none, passes == 2));
+            assert_eq!(draw(0.04, true, None), (none, true));
+            // The same id now represents a new action. The old press must die.
+            assert_eq!(draw(0.15, true, Some(false)), (none, false));
+            assert_eq!(draw(0.20, false, None), (none, true));
+            assert_eq!(draw(0.21, false, Some(true)), (none, true));
+            assert_eq!(draw(0.22, false, Some(false)), ([!block, false], true));
+            assert_eq!(draw(0.35, true, None), (none, false));
+            assert_eq!(draw(0.36, true, Some(true)), (none, false));
+            assert_eq!(draw(0.37, true, Some(false)), ([false, true], false));
+        }
+    }
+
+    #[test]
+    fn closing_on_press_does_not_activate_the_immediate_replacement() {
+        for (passes, exit) in [(1usize, 0), (2, 0), (3, 0), (1, 50), (2, 50)] {
+            for release_on_reopen in [true, false] {
+                let ctx = Context::default();
+                ctx.options_mut(|o| o.max_passes = passes.try_into().unwrap());
+                let rect = Rect::from_center_size(pos2(80., 70.), vec2(100., 42.));
+                let mut replacement = false;
+                let mut visible = true;
+                let mut draw = |time, pressed: Option<bool>| {
+                    let mut raw = RawInput {
+                        time: Some(time),
+                        ..Default::default()
+                    };
+                    if let Some(pressed) = pressed {
+                        raw.events.push(Event::PointerMoved(rect.center()));
+                        raw.events.push(Event::PointerButton {
+                            pos: rect.center(),
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        });
+                    }
+                    let mut taps = 0;
+                    let mut shown = false;
+                    let _ = run(&ctx, raw, |owner| {
+                        let popup = PopupLayout::new("replace")
+                            .enable_window_dim(false)
+                            .content_fade(Duration::ZERO, Duration::from_millis(exit));
+                        popup.show(owner, &mut visible, |ui| {
+                            let row = ui.interact(rect, Id::new("action"), Sense::click());
+                            if replacement {
+                                shown = true;
+                                taps += usize::from(row.clicked());
+                            } else if row.is_pointer_button_down_on() {
+                                ui.close();
+                            }
+                        });
+                        // An owner can open another action as soon as the
+                        // first one closes, even within a retried frame.
+                        if !visible {
+                            replacement = true;
+                            visible = true;
+                        }
+                    });
+                    (replacement, shown, taps)
+                };
+                assert_eq!(draw(0., None), (false, false, 0));
+                assert_eq!(draw(0.01, Some(true)), (true, passes == 3, 0));
+                // The next frame can fall beyond the entire exit animation.
+                let released = release_on_reopen.then_some(false);
+                assert_eq!(draw(0.08, released), (true, passes > 1, 0));
+                assert_eq!(
+                    draw(0.09, released.is_none().then_some(false)),
+                    (true, true, 0)
+                );
+                assert_eq!(draw(0.10, Some(true)), (true, true, 0));
+                assert_eq!(draw(0.11, Some(false)), (true, true, 1));
+            }
+        }
+    }
+
+    #[test]
+    fn reopening_does_not_inherit_a_drag_or_cancel_a_drag_on_the_page() {
+        for (inside, started) in [(true, true), (true, false), (false, true)] {
+            let ctx = Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            let id = Id::new("slider");
+            let rect = Rect::from_center_size(pos2(90., 80.), vec2(100., 48.));
+            let draw = |time, mut visible, moved, pressed: Option<bool>| {
+                let pos = rect.center() + vec2(if moved { 24. } else { 0. }, 0.);
+                let mut raw = RawInput {
+                    time: Some(time),
+                    events: vec![Event::PointerMoved(pos)],
+                    ..Default::default()
+                };
+                if let Some(pressed) = pressed {
+                    raw.events.push(Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    });
+                }
+                let mut active = false;
+                let _ = run(&ctx, raw, |owner| {
+                    let slider = |ui: &Ui| {
+                        let hit = ui.interact(rect, id, Sense::click_and_drag());
+                        hit.dragged() || hit.drag_stopped() || hit.is_pointer_button_down_on()
+                    };
+                    if !inside {
+                        active = slider(owner);
+                    }
+                    PopupLayout::new("panel")
+                        .enable_touch_blocking(false)
+                        .enable_window_dim(false)
+                        .content_fade(Duration::ZERO, Duration::from_millis(100))
+                        .show_with_exit(
+                            owner,
+                            &mut visible,
+                            |ui| {
+                                if inside {
+                                    active = slider(ui);
+                                }
+                            },
+                            |ui| {
+                                if inside {
+                                    let _ = slider(ui);
+                                }
+                            },
+                        );
+                });
+                active
+            };
+            assert!(!draw(0., true, false, None));
+            assert!(draw(0.01, true, false, Some(true)));
+            assert!(draw(0.02, true, started, None));
+            assert_eq!(ctx.dragged_id(), started.then_some(id));
+            assert_eq!(draw(0.03, false, started, None), !inside);
+            assert_eq!(ctx.dragged_id(), (!inside).then_some(id));
+            assert_eq!(draw(0.15, true, true, None), !inside);
+            assert_eq!(draw(0.16, true, true, Some(false)), !inside);
+        }
     }
 
     #[test]

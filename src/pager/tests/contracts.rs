@@ -219,6 +219,7 @@ fn primary_lift_transfers_motion_and_resets_velocity() {
 #[test]
 fn smooth_wheel_applies_six_points_then_animates_the_remainder() {
     let mut s = Scene::new();
+    s.ctx.set_os(egui::os::OperatingSystem::Windows);
     s.frame(
         0.,
         wheel(vec2(-3., 0.), MouseWheelUnit::Line, Modifiers::NONE),

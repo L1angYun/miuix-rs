@@ -73,6 +73,48 @@ fn a_pointer_updates_the_hue_without_leaving_a_keyboard_outline() {
 }
 
 #[test]
+fn ok_hsv_picker_resets_external_neutrals_but_keeps_edits_at_black() {
+    let ctx = Context::default();
+    let draw = |color: &mut Color32, events| {
+        frame(&ctx, events, |ui| {
+            ui.add(
+                crate::ColorPicker::new(color)
+                    .color_space(ColorSpace::OkHsv)
+                    .show_preview(false)
+                    .width(266.),
+            )
+        })
+        .0
+    };
+    let mut color = Color32::BLUE;
+    let rect = draw(&mut color, vec![]).rect;
+    let hue = Rect::from_min_size(rect.min, vec2(rect.width(), HEIGHT));
+    let step = vec2(0., crate::color::sliders::PITCH);
+    let saturation = hue.translate(step);
+    let value = saturation.translate(step);
+
+    // A new external black must not inherit blue's saturation.
+    color = Color32::BLACK;
+    assert!(!draw(&mut color, vec![]).changed());
+    assert!(draw(&mut color, click(value, 0.5)).changed());
+    assert_eq!(color, OkHsv::new(0., 0., 50.).to_color());
+
+    // Changes to hue and saturation at zero value become visible together.
+    assert!(draw(&mut color, click(value, 0.)).changed());
+    assert!(!draw(&mut color, click(hue, 0.25)).changed());
+    assert!(!draw(&mut color, click(saturation, 0.5)).changed());
+    assert_eq!(color, Color32::BLACK);
+    assert!(draw(&mut color, click(value, 0.5)).changed());
+    assert_eq!(color, OkHsv::new(90., 50., 50.).to_color());
+
+    color = Color32::from_gray(128);
+    let gray = OkHsv::from(color);
+    assert!(!draw(&mut color, vec![]).changed());
+    assert!(draw(&mut color, click(saturation, 1.)).changed());
+    assert_eq!(color, OkHsv::new(0., 100., gray.v).to_color());
+}
+
+#[test]
 fn picker_and_palette_alpha_tracks_share_the_standalone_edge_feedback() {
     use crate::haptic::{HapticFeedbackType::GestureThresholdActivate, take_haptic_events};
     for kind in 0..3 {

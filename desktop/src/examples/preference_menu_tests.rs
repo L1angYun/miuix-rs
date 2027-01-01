@@ -134,7 +134,8 @@ fn network_fields_keep_section_padding_and_edit_independently_before_the_menus()
         assert!(editor.rect.center().y > last);
         last = editor.rect.center().y;
     }
-    assert!(label(&fields, "Dropdown").unwrap().y > last);
+    let secure = label(&fields, "SecureTextFieldPreference").unwrap();
+    assert!(secure.y > last && label(&fields, "Dropdown").unwrap().y > secure.y);
 
     let router = examples.preference_field_id("Router");
     let at = editors
@@ -165,6 +166,70 @@ fn network_fields_keep_section_padding_and_edit_independently_before_the_menus()
     let menus = frame(&ctx, &mut examples, vec![]);
     assert!(label(&menus, "Window Cascading Menu").is_some());
     assert_eq!(examples.preferences.fields[1], "10.0.0.1");
+}
+
+#[test]
+fn secure_preferences_toggle_advance_to_pin_and_reject_an_oversize_paste() {
+    use miuix::{PreferenceImeAction, PreferenceKeyboardOptions, PreferenceKeyboardType};
+    let ctx = Context::default();
+    let mut examples = Examples {
+        preferences_fields: true,
+        ..Examples::default()
+    };
+    for _ in 0..3 {
+        frame(&ctx, &mut examples, vec![]);
+    }
+    let (out, [password, pin, disabled]) = frame_with(&ctx, &mut examples, vec![], |page| {
+        ["Password", "PIN (max 6)", "Disabled password"]
+            .map(|title| ctx.read_response(page.preference_field_id(title)).unwrap())
+    });
+    let required = label(&out, "Required").unwrap();
+    assert!(required.y < label(&out, "Optional").unwrap().y);
+    assert!(!disabled.enabled());
+    assert_ne!(disabled.id, examples.preference_field_id("Disabled"));
+    let hints = || PreferenceKeyboardOptions::after_run(&ctx, egui::ViewportId::ROOT).unwrap();
+    click(&ctx, &mut examples, required);
+    assert!(ctx.memory(|m| m.has_focus(password.id)));
+    assert_eq!(hints().keyboard_type, PreferenceKeyboardType::Password);
+    assert_eq!(hints().ime_action, PreferenceImeAction::Next);
+    let masked = frame(&ctx, &mut examples, vec![Event::Text("example".into())]);
+    assert!(label(&masked, "example").is_none());
+    let toggle = pos2(420. - 12. - 8. - 20., required.y);
+    // The preference paints its trailing action after the editor.
+    // Check the release output without any settling frames.
+    let button = |pressed| {
+        vec![
+            Event::PointerMoved(toggle),
+            Event::PointerButton {
+                pos: toggle,
+                pressed,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::NONE,
+            },
+        ]
+    };
+    frame(&ctx, &mut examples, button(true));
+    let shown = frame(&ctx, &mut examples, button(false));
+    assert!(examples.preferences.password.visible);
+    click(&ctx, &mut examples, label(&shown, "example").unwrap());
+    frame(&ctx, &mut examples, key(Key::Enter));
+    assert!(ctx.memory(|m| m.has_focus(pin.id)));
+    assert_eq!(
+        hints().keyboard_type,
+        PreferenceKeyboardType::NumberPassword
+    );
+    assert_eq!(hints().ime_action, PreferenceImeAction::Done);
+    frame(&ctx, &mut examples, vec![Event::Paste("1234567".into())]);
+    assert!(examples.preferences.pin.is_empty());
+    frame(&ctx, &mut examples, vec![Event::Paste("123456".into())]);
+    let done = frame(&ctx, &mut examples, key(Key::Enter));
+    assert!(ctx.memory(|m| m.focused().is_none()));
+    assert!(label(&done, "123456").is_none());
+    click(&ctx, &mut examples, disabled.interact_rect.center());
+    frame(&ctx, &mut examples, vec![Event::Text("ignored".into())]);
+    assert_eq!(examples.preferences.pin, "123456");
+    assert_eq!(examples.preferences.password.text, "example");
+    assert_eq!(examples.preferences.disabled_password, "Password");
 }
 
 #[test]

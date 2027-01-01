@@ -193,6 +193,52 @@ fn wide_borders_cover_each_point_once_and_preserve_the_hole() {
 }
 
 #[test]
+fn shrinking_a_subpixel_hole_combines_both_edges_in_one_pass() {
+    // Across the straight section of a 65 px capsule, the middle pixel
+    // spans [32, 33]. A 32.25 px inside stroke covers 1/4 from each side.
+    let mut builder = Builder::default();
+    for density in [1_f32, 1.5, 2., 3.] {
+        for vertical in [false, true] {
+            let local = |x, y| (if vertical { vec2(y, x) } else { vec2(x, y) }) / density;
+            let rect = Rect::from_min_size(Pos2::ZERO, local(143., 65.));
+            let pixel = rect.min + local(69.5, 32.5);
+            for (radius, extension) in [(32.5, 1.1), (32.5, 2.), (18., 1.5)] {
+                for width in [32.125_f32, 32.25, 32.375, 32.5, 32.75, 32.25] {
+                    let ink = Color32::from_white_alpha(128);
+                    let key = Key {
+                        rect,
+                        radius: radius / density,
+                        extension,
+                        width: width / density,
+                        feather: 1. / density,
+                        ink,
+                    };
+                    let mesh = builder.compute(key);
+                    let expected = ink.gamma_multiply((2. * (width - 32.)).min(1.));
+                    let mut hits = 0;
+                    for tri in mesh.indices.as_chunks::<3>().0 {
+                        let vertices = tri.map(|i| &mesh.vertices[i as usize]);
+                        if (0..3).all(|i| {
+                            let a = vertices[i].pos;
+                            let edge = vertices[(i + 1) % 3].pos - a;
+                            let side = edge.rot90().dot(a - pixel);
+                            // Top-left rasterization rule for a fan seam
+                            // through the centre of the vertical capsule.
+                            side > 0.
+                                || (side == 0. && (edge.y < 0. || (edge.y == 0. && edge.x > 0.)))
+                        }) {
+                            hits += 1;
+                            assert_eq!(vertices.map(|v| v.color), [expected; 3]);
+                        }
+                    }
+                    assert_eq!(hits, 1, "{density} {vertical} {radius} {extension} {width}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn very_large_and_subpixel_capsules_have_bounded_tessellation() {
     for size in [vec2(0.75, 100.), vec2(120., 16.), vec2(80_000., 80_000.)] {
         let mesh = Builder::default().compute(Key {

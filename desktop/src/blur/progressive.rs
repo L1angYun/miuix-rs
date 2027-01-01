@@ -103,7 +103,9 @@ impl Gradient {
         }
     }
 
-    fn primary(&self, kernel: Kernel, params: &Params, screen: [u32; 2]) -> Grid {
+    // Padding follows the gradient and can end between physical pixels.
+    // Return the full extent until each recording scale is known.
+    fn primary(&self, kernel: Kernel, params: &Params, screen: [u32; 2]) -> ([f32; 2], [f32; 2]) {
         let reach = (kernel.radius.ceil() + 1.) * kernel.scale;
         let mut leading = [reach; 2];
         let mut trailing = leading;
@@ -125,7 +127,8 @@ impl Gradient {
                 trailing[1 - axis] = leading[1 - axis];
             }
         }
-        let mut grid = self.area;
+        let mut origin = self.area.origin;
+        let mut size = [0.; 2];
         for i in 0..2 {
             let side = screen[i] as f32;
             let (min, max) = if params[19] != 0. {
@@ -138,10 +141,10 @@ impl Gradient {
             };
             let before = leading[i].min((self.area.origin[i] - min).max(0.));
             let after = trailing[i].min((max - self.area.end(i)).max(0.));
-            grid.origin[i] -= before;
-            grid.size[i] = (self.area.size[i] as f32 + before + after) as u32;
+            origin[i] -= before;
+            size[i] = self.area.size[i] as f32 + before + after;
         }
-        grid
+        (origin, size)
     }
 
     fn band(&self, kernel: Kernel, mask_only: bool) -> Option<Grid> {
@@ -272,13 +275,13 @@ impl Plan {
     fn new(params: Params, screen: [u32; 2], density: f32) -> Self {
         let gradient = Gradient::new(&params, screen);
         let [primary, bridge, fine] = kernels(params[2]);
-        let grid = gradient.primary(primary, &params, screen);
+        let (origin, full) = gradient.primary(primary, &params, screen);
         let mut plan = Self {
             stages: Vec::with_capacity(10),
             layers: [0; 3],
             resolve: Params::default(),
         };
-        let steps = reduction_steps(grid.size, primary.scale);
+        let steps = reduction_steps(full, primary.scale);
         let mut previous = screen;
         let mut covered = 1.;
         let mut input = None;
@@ -290,22 +293,24 @@ impl Plan {
                 let side = previous[i] as f32;
                 p[i] = step.scale / covered / side;
                 if n == 0 {
-                    p[8 + i] = grid.origin[i] / side;
-                    p[20 + i] = (grid.origin[i] + 0.5) / side;
-                    p[22 + i] = (grid.end(i) - 0.5) / side;
+                    p[8 + i] = origin[i] / side;
+                    p[20 + i] = (origin[i] + 0.5) / side;
+                    p[22 + i] = (origin[i] + full[i] - 0.5) / side;
                     if params[19] != 0. {
                         p[20 + i] = p[20 + i].clamp(params[20 + i], params[22 + i]);
                         p[22 + i] = p[22 + i].clamp(params[20 + i], params[22 + i]);
                     }
                 }
             }
+            if n > 0 {
+                p[20..24].copy_from_slice(&steps[n - 1].bounds);
+            }
             // On the integer 2x grid the first bilinear recording and the
             // ±0.25 tent both reduce to four equally weighted source bytes.
             // Leave fractional padding and the shared-band copy untouched.
-            if step.scale == covered * 2. && (n != 0 || grid.origin.iter().all(|v| v.fract() == 0.))
-            {
+            if step.scale == covered * 2. && (n != 0 || origin.iter().all(|v| v.fract() == 0.)) {
                 if n == 0 {
-                    p[24..26].copy_from_slice(&grid.origin);
+                    p[24..26].copy_from_slice(&origin);
                 }
                 p[26] = 2.;
             }
@@ -319,14 +324,15 @@ impl Plan {
             covered = step.scale;
         }
         let reduced = Grid {
-            origin: grid.origin,
+            origin,
             size: previous,
         };
-        let main = plan.blur(&params, screen, reduced, primary, input, false);
+        let recording = input.map(|id| (id, steps.last().unwrap().bounds));
+        let main = plan.blur(&params, screen, reduced, primary, recording, false);
         plan.layers.fill(main);
         plan.resolve[3] = 5.;
         plan.resolve[4..6].copy_from_slice(&gradient.area.origin);
-        plan.resolve[8..10].copy_from_slice(&grid.origin);
+        plan.resolve[8..10].copy_from_slice(&origin);
         plan.resolve[10] = primary.scale;
         // A reduced progressive stack never stretches dither across pixels.
         // DrawBackdropModifier only allocates a fine grain layer within budget.
@@ -346,14 +352,14 @@ impl Plan {
                 let shared = steps[0].scale == 2.;
                 let mut p = Params::default();
                 for i in 0..2 {
-                    let (origin, pixels, scale) = if shared {
-                        (grid.origin[i], steps[0].size[i], 2.)
+                    let (start, pixels, scale) = if shared {
+                        (origin[i], steps[0].size[i], 2.)
                     } else {
                         (0., screen[i], 1.)
                     };
                     let side = pixels as f32 * scale;
                     p[i] = 2. / side;
-                    p[8 + i] = (band.origin[i] - origin) / side;
+                    p[8 + i] = (band.origin[i] - start) / side;
                     p[20 + i] = 0.5 / pixels as f32;
                     p[22 + i] = 1. - p[20 + i];
                     if !shared && params[19] != 0. {
@@ -362,7 +368,9 @@ impl Plan {
                     }
                 }
                 p[12..15].copy_from_slice(&params[12..15]);
-                Some(plan.add(shared.then_some(0), band.size, p))
+                // The handoff has its own integer band extent.
+                let id = plan.add(shared.then_some(0), band.size, p);
+                Some((id, [0., 0., 1., 1.]))
             } else {
                 None
             };
@@ -381,9 +389,11 @@ impl Plan {
         screen: [u32; 2],
         grid: Grid,
         kernel: Kernel,
-        mut input: Option<usize>,
+        recording: Option<(usize, [f32; 4])>,
         mask_only: bool,
     ) -> usize {
+        let mut input = recording.map(|(id, _)| id);
+        let bounds = recording.map_or([0., 0., 1., 1.], |(_, bounds)| bounds);
         for axis in 0..if mask_only { 1 } else { 2 } {
             let mut p = Params::default();
             let dimensions = if input.is_none() { screen } else { grid.size };
@@ -396,7 +406,7 @@ impl Plan {
             p[8..12].copy_from_slice(&params[8..12]);
             p[13..15].fill(1.);
             p[19] = 1.;
-            p[22..24].fill(1.);
+            p[20..24].copy_from_slice(&bounds);
             if input.is_none() {
                 // Full-resolution band: sample the original scene in place.
                 p[12..15].copy_from_slice(&params[12..15]);

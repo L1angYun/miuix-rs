@@ -6,7 +6,7 @@
 
 ## 对话框和底部面板背景
 
-[Dialog::surface](../src/dialog.rs#L529) 和 [BottomSheet::surface](../src/sheets.rs#L348) 接收绘制回调，返回的 `Shape` 放在内容后面。在应用状态里保存 `Panels::default()`，每帧调用 `panels.show(ui)`。`Some(true)` 表示打开，`Some(false)` 表示正在关闭。收到 `finished` 后恢复为 `None`，空闲时不再构造绘制回调。
+[Dialog::surface](../src/dialog.rs#L598) 和 [BottomSheet::surface](../src/sheets.rs#L349) 接收绘制回调，返回的 `Shape` 放在内容后面。在应用状态里保存 `Panels::default()`，每帧调用 `panels.show(ui)`。`Some(true)` 表示打开，`Some(false)` 表示正在关闭。收到 `finished` 后恢复为 `None`，空闲时不再构造绘制回调。
 
 ```rust
 use miuix::{
@@ -68,9 +68,9 @@ impl Panels {
 }
 ```
 
-- [DialogSurfaceScope](../src/dialog.rs#L76) 的 `rect` 已包含平移和缩放，按布局点给出的圆角还需乘以 `scale`。动画退场复用最后一次内容和绘制回调，继续传入当帧的缩放与遮罩。回调要求 `Fn + Send + Sync + 'static`，用到纹理时应持有其句柄。[退场测试](../src/dialog/tests.rs#L2219)也覆盖预测返回。
-- [BottomSheet::surface](../src/sheets.rs#L348) 使用 `FnMut`。每次绘制可见面板时，回调收到一个连续的屏幕矩形。同一帧重新布局时可能再次调用。上拉手柄时，[绘制范围](../src/sheets/interaction_tests.rs#L636)延伸到客户区底部或键盘上沿，`BottomSheetResponse::rect` 仍只包含标题区和正文。
-- 两种回调的 `scrim_color` 都是当前窗口遮罩色，关闭调暗时为透明。宿主已绘制遮罩，例中无需重复叠加。返回 `Shape::Noop` 会留空背景，点击范围和返回操作仍由宿主管理。[GlassDialog](../src/glass_dialog.rs#L445) 和 [GlassBottomSheet](../src/glass_bottom_sheet.rs#L97) 的同名方法接收专用表面对象。
+- [DialogSurfaceScope](../src/dialog.rs#L76) 的 `rect` 已包含平移和缩放，按布局点给出的圆角还需乘以 `scale`。动画退场复用最后一次内容和绘制回调，继续传入当帧的缩放与遮罩。回调要求 `Fn + Send + Sync + 'static`，用到纹理时应持有其句柄。[退场测试](../src/dialog/tests.rs#L2290)也覆盖预测返回。
+- [BottomSheet::surface](../src/sheets.rs#L349) 使用 `FnMut`。每次绘制可见面板时，回调收到一个连续的屏幕矩形。同一帧重新布局时可能再次调用。上拉手柄时，[绘制范围](../src/sheets/interaction_tests.rs#L636)延伸到客户区底部或键盘上沿，`BottomSheetResponse::rect` 仍只包含标题区和正文。
+- 两种回调的 `scrim_color` 都是当前窗口遮罩色，关闭调暗时为透明。宿主已绘制遮罩，例中无需重复叠加。返回 `Shape::Noop` 会留空背景，点击范围和返回操作仍由宿主管理。[GlassDialog](../src/glass_dialog.rs#L443) 和 [GlassBottomSheet](../src/glass_bottom_sheet.rs#L99) 的同名方法接收专用表面对象。
 
 ## 底部面板的固定标题与背景插槽
 
@@ -142,9 +142,9 @@ pub fn reading_list(ui: &mut Ui, open: &mut bool, starred: &mut bool) {
 
 ### 从旧版 `surface` 升级
 
-如果背景是连续的纯色、渐变或纹理，保留 `.surface(...)`，移除 `is_overscroll` 分支。此时 [`corner_radius`](../src/sheets.rs#L60) 是配置值，`is_overscroll` 始终为假。上游 40b062d [创建作用域时也传入 false](https://github.com/compose-miuix-ui/miuix/blob/40b062d86f0d8708cf16680ce57e3360e1f5f420/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/layout/BottomSheetContentLayout.kt#L364-L366)，上拉时[增加背景高度](https://github.com/compose-miuix-ui/miuix/blob/40b062d86f0d8708cf16680ce57e3360e1f5f420/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/layout/BottomSheetContentLayout.kt#L1136-L1139)。
+如果背景是连续的纯色、渐变或纹理，保留 `.surface(...)`，移除 `is_overscroll` 分支。此时 [`corner_radius`](../src/sheets.rs#L61) 是配置值，`is_overscroll` 始终为假。上游 40b062d [创建作用域时也传入 false](https://github.com/compose-miuix-ui/miuix/blob/40b062d86f0d8708cf16680ce57e3360e1f5f420/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/layout/BottomSheetContentLayout.kt#L364-L366)，上拉时[增加背景高度](https://github.com/compose-miuix-ui/miuix/blob/40b062d86f0d8708cf16680ce57e3360e1f5f420/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/layout/BottomSheetContentLayout.kt#L1136-L1139)。
 
-如果旧回调依赖主体的原始高度，或要给底部补绘条单独着色，请改用 [`.surface_with_overscroll(...)`](../src/sheets.rs#L360)。主体的圆角会按尺寸收紧。只有露出可见的补绘条时，才会[单独传入它的矩形](../src/sheets/interaction_tests.rs#L564)，此时 `is_overscroll` 为真，圆角为零。直接填充即可，描边会在接缝处多画一条线。
+如果旧回调依赖主体的原始高度，或要给底部补绘条单独着色，请改用 [`.surface_with_overscroll(...)`](../src/sheets.rs#L361)。主体的圆角会按尺寸收紧。只有露出可见的补绘条时，才会[单独传入它的矩形](../src/sheets/interaction_tests.rs#L564)，此时 `is_overscroll` 为真，圆角为零。直接填充即可，描边会在接缝处多画一条线。
 
 ### 独立示例
 
@@ -186,13 +186,13 @@ pub fn downloads(ui: &mut Ui, open: &mut bool) {
 
 [`component_frame`](../src/window/geometry.rs#L251) 会加上标题栏高度。接入时传入实际的窗口信息和未计入标题栏的边距，单位为逻辑点。`window(true)` 向宿主请求独立弹窗。宿主在 `Context::run` 后用 [`take_window_popup`](../src/menus.rs#L748) 读取根视口的请求，其他视口用 `take_window_popup_for`。
 
-[`show_in_ui`](../src/sheets.rs#L259) 继承最近的 `frame.scope`，显式传入的 [`window_frame(frame)`](../src/sheets.rs#L225) 优先。只用 `show(ctx, ...)` 时需显式传入窗口框架才能使用这组圆角。
+[`show_in_ui`](../src/sheets.rs#L260) 继承最近的 `frame.scope`，显式传入的 [`window_frame(frame)`](../src/sheets.rs#L226) 优先。只用 `show(ctx, ...)` 时需显式传入窗口框架才能使用这组圆角。
 
 ### 裁剪和输入
 
-- [窗口圆角](../src/sheets/host_tests.rs#L604)裁剪遮罩和同层网格。自定义 GPU 绘制回调只得到[矩形裁剪](../src/material/clip.rs#L186-L223)，曲线裁剪和子控件的精确命中需自行处理，可用 `frame.outline(ui.ctx().screen_rect())` 取得轮廓。
-- [圆角外](../src/sheets/host_tests.rs#L846-L894)不能开始拖动手柄或用滚轮滚动正文，已在框内开始的拖动可继续。允许关闭时，点击[窗口框架的留白](https://github.com/compose-miuix-ui/miuix/blob/40b062d86f0d8708cf16680ce57e3360e1f5f420/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/window/WindowComponentHost.kt#L134-L139)可关闭面板。被取消的触摸、[面板外边距与键盘留白](../src/sheets/host_tests.rs#L897-L981)、[上拉补绘条](../src/sheets/interaction_tests.rs#L726)都不会触发外部点击关闭。
-- 用 Tab 切换到屏幕外的正文按钮时，面板会[滚动到新焦点](../src/sheets/host_tests.rs#L350)。之后手动滚动不会被原焦点拉回。
+- [窗口圆角](../src/sheets/host_tests.rs#L655)裁剪遮罩和同层网格。自定义 GPU 绘制回调只得到[矩形裁剪](../src/material/clip.rs#L186-L223)，曲线裁剪和子控件的精确命中需自行处理，可用 `frame.outline(ui.ctx().screen_rect())` 取得轮廓。
+- [圆角外](../src/sheets/host_tests.rs#L897-L945)不能开始拖动手柄或用滚轮滚动正文，已在框内开始的拖动可继续。允许关闭时，点击[窗口框架的留白](https://github.com/compose-miuix-ui/miuix/blob/40b062d86f0d8708cf16680ce57e3360e1f5f420/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/window/WindowComponentHost.kt#L134-L139)可关闭面板。被取消的触摸、[面板外边距与键盘留白](../src/sheets/host_tests.rs#L948-L1032)、[上拉补绘条](../src/sheets/interaction_tests.rs#L726)都不会触发外部点击关闭。
+- 用 Tab 切换到屏幕外的正文按钮时，面板会[滚动到新焦点](../src/sheets/host_tests.rs#L401)。之后手动滚动不会被原焦点拉回。
 
 ## 锚点列表与退场
 
@@ -297,7 +297,7 @@ fn main() {
 
 ## 自绘弹层退场时继续播放动画
 
-[`PopupLayout::show`](../src/list_popup/custom.rs#L142) 默认在退场时回放最后一次绘制，适合静态内容。若要让上传提示里的进度环在淡出时继续转动，可用 [`show_with_exit`](../src/list_popup/custom.rs#L171) 提供退场绘制回调。
+[`PopupLayout::show`](../src/list_popup/custom.rs#L146) 默认在退场时回放最后一次绘制，适合静态内容。若要让上传提示里的进度环在淡出时继续转动，可用 [`show_with_exit`](../src/list_popup/custom.rs#L175) 提供退场绘制回调。
 
 在页面里保存 `UploadPopup::default()`，开始上传时把 `open` 设为 `true`。每轮布局都调用 `show`，关闭后也继续调用。同一视口内给每个独立弹层分配唯一、稳定的 ID。
 

@@ -48,14 +48,16 @@ impl Frame {
         pixel
     }
 
-    fn reduce(&self, size: [usize; 2], step: f64, tap: f64) -> Self {
+    fn reduce(&self, size: [usize; 2], step: f64, tap: f64, covered: [usize; 2]) -> Self {
+        let [right, bottom] = covered.map(|n| n.max(1) as f64 - 0.5);
         Self::from_fn(size[0], size[1], |x, y| {
             let x = (x as f64 + 0.5) * step;
             let y = (y as f64 + 0.5) * step;
             let mut sum = [0.; 4];
             for dx in [-tap, tap] {
                 for dy in [-tap, tap] {
-                    for (out, v) in sum.iter_mut().zip(self.sample(x + dx, y + dy)) {
+                    let pixel = self.sample((x + dx).min(right), (y + dy).min(bottom));
+                    for (out, v) in sum.iter_mut().zip(pixel) {
                         *out += v * 0.25;
                     }
                 }
@@ -72,6 +74,13 @@ impl Frame {
         threshold: f64,
         slope: f64,
     ) -> Self {
+        // Only the primary tier has a partial trailing texel. Sharp bands
+        // are independent recordings with their own integer bounds.
+        let last = if threshold == 0. {
+            [settings.width, settings.height].map(|n| (n / scale as usize).max(1) - 1)
+        } else {
+            [self.width - 1, self.height - 1]
+        };
         let pass = |source: &Self, axis: usize| {
             Self::from_fn(source.width, source.height, |x, y| {
                 let phase = settings.phase(x, y, scale);
@@ -96,9 +105,8 @@ impl Frame {
                 for delta in -extent..=extent {
                     let d = delta as f64;
                     let w = (-0.5 * (d / sigma).powi(2)).exp() * (1. + radius - d.abs()).min(1.);
-                    let mut pos = [x, y];
-                    let last = [source.width - 1, source.height - 1][axis];
-                    pos[axis] = pos[axis].saturating_add_signed(delta).min(last);
+                    let mut pos = [x.min(last[0]), y.min(last[1])];
+                    pos[axis] = pos[axis].saturating_add_signed(delta).min(last[axis]);
                     let sample = source.pixels[pos[1] * source.width + pos[0]];
                     for (out, value) in sum.iter_mut().zip(sample) {
                         *out += w * value;
@@ -165,20 +173,21 @@ pub(crate) fn tier_reference(
         let [r, g, b] = source[y * width + x].map(f64::from);
         [r, g, b, 255.]
     });
-    let extent = |step: f64| [width, height].map(|v| ((v as f64 / step).round() as usize).max(1));
-    let half = original.reduce(extent(2.), 2., 0.);
+    let extent = |step: usize| [width, height].map(|v| v.div_ceil(step));
+    let covered = |step: usize| [width, height].map(|v| v / step);
+    let half = original.reduce(extent(2), 2., 0., covered(1));
     let mut coarse = &half;
     let quarter;
     let eighth;
     let sixteenth;
     if scale == 4. {
-        quarter = half.reduce(extent(4.), 2., 0.25);
+        quarter = half.reduce(extent(4), 2., 0.25, covered(2));
         coarse = &quarter;
     } else if scale >= 8. {
-        eighth = half.reduce(extent(8.), 4., 1.);
+        eighth = half.reduce(extent(8), 4., 1., covered(2));
         coarse = &eighth;
         if scale == 16. {
-            sixteenth = eighth.reduce(extent(16.), 2., 0.25);
+            sixteenth = eighth.reduce(extent(16), 2., 0.25, covered(8));
             coarse = &sixteenth;
         }
     }
@@ -399,6 +408,33 @@ fn top_bar_skips_transparent_rows_without_shrinking_the_kernel_inputs() {
 }
 
 #[test]
+fn partial_rows_and_columns_are_excluded_from_reduction_and_both_blur_axes() {
+    let mut p = Params::default();
+    p[2] = 54.;
+    p[4..8].copy_from_slice(&[0., 0., 1., 1.]);
+    p[8..12].copy_from_slice(&[0., 0., 1. / 421., 1.]);
+    p[13..15].fill(1.);
+    // BackdropInputBoundsTest uses a 1221 x 421 unpadded backdrop at 8x.
+    let plan = Plan::new(p, [1221, 421], 3.);
+    let first = &plan.stages[0];
+    assert_eq!(first.size, [611, 211]);
+    let half_bounds = [0.5 / 611., 0.5 / 211., 609.5 / 611., 209.5 / 211.];
+    assert_eq!(plan.stages[1].params[20..24], half_bounds);
+    for stage in &plan.stages[2..=plan.layers[0]] {
+        assert_eq!(stage.size, [153, 53]);
+        assert_eq!(
+            stage.params[20..24],
+            [0.5 / 153., 0.5 / 53., 151.5 / 153., 51.5 / 53.]
+        );
+    }
+    // The exact integer 2x2 path needs the same input clamp as the 4x box.
+    p[2] = 13.5;
+    let quarter = Plan::new(p, [1221, 421], 3.);
+    assert_eq!(quarter.stages[1].params[26], 2.);
+    assert_eq!(quarter.stages[1].params[20..24], half_bounds);
+}
+
+#[test]
 fn aligned_half_recordings_round_once_and_duplicate_the_odd_edge() {
     // The first 2x2 mean is exactly 127.5. On the last row and column the
     // out-of-bounds neighbors must repeat the final visible source texel.
@@ -410,7 +446,7 @@ fn aligned_half_recordings_round_once_and_duplicate_the_odd_edge() {
             255.,
         ]
     });
-    let half = image.reduce([2, 2], 2., 0.);
+    let half = image.reduce([2, 2], 2., 0., [3, 3]);
     assert_eq!(
         half.pixels,
         [

@@ -9,7 +9,7 @@
 
 ```powershell
 git clone https://github.com/compose-miuix-ui/miuix.git ../miuix-upstream
-git -C ../miuix-upstream checkout --detach 2cbbe8106ba3213f2bbd5d23015d24f99b8599cb
+git -C ../miuix-upstream checkout --detach 132b6d3571920e4207403f388d6c2a823ba7cc8f
 cargo build --release --locked -p miuix-desktop
 $exe = 'target/release/miuix-desktop.exe'
 python -B tools/compose-reference/controls.py --source ../miuix-upstream --rust $exe --html target/controls/index.html
@@ -64,6 +64,29 @@ python -B tools/compose-reference/controls.py --reuse --picker-dense regrab both
 打开 `--html` 指定的离线文件。选主题、场景和阶段，滑杆按采样顺序切换，间隔不等。用 Tab 聚焦预览后，← 和 → 切换阶段，Home 和 End 跳到首尾，1 至 4 依次选并排、叠图、Compose、Rust。叠图可调 Rust 不透明度。取消“只看控件区域”看全图。
 
 `metrics.json` 的 `frames` 给出采样帧号。`items` 中 `mae` 和 `regionMae` 分别是全图和区域的 RGB 通道平均绝对误差，范围 0 至 255。区域含左上边界，排除右下边界。任一通道不同即计一个差异像素。`regionFromIdle` 先分别减去各端自己的 `idle`，再比较区域内的变化量。统计取自原图，忽略透明度。
+
+## B33 关键帧与边界
+
+使用 [Miuix 132b6d3](https://github.com/compose-miuix-ui/miuix/tree/132b6d3571920e4207403f388d6c2a823ba7cc8f) 的 Compose Desktop 示例和[同版发布程序](DESKTOP.md#b33-静态结果)，逐帧等权计算 RGB 三通道的绝对误差。表内三组单独录制。
+
+| 回放 | 图片对数 | 整页 MAE | 控件区域 MAE |
+| --- | ---: | ---: | ---: |
+| 交互关键帧 | 478 | 0.12445 | 0.14952 |
+| 边界场景 | 76 | 0.06947 | 0.14783 |
+| 数字选择器 | 770 | 0.04176 | 0.01798 |
+
+常规交互中的 22 个选择器读数与密集采样的 770 个读数分别全部吻合。普通偏好输入与新增密码输入都有名为 `Disabled` 的行，录制器按语义子树区分两者。
+
+### 显隐与颜色读数
+
+[位置检查](../tools/compose-reference/control_anchors.py)在上游两种主题的五个页面检查 54 个位置。[独立回放](../tools/compose-reference/anchor_replay.py)比较 78 对截图，覆盖两种调色页面和玻璃对话框。首页和偏好页的密码控件在本轮只记录了上游位置。上游探针和回放须使用同一套工具生成的构建。
+
+```powershell
+python -B tools/compose-reference/control_anchors.py --source ../miuix-upstream
+python -B tools/compose-reference/anchor_replay.py --rust target/release/miuix-desktop.exe --output target/anchor-report --html
+```
+
+分别切换预览和透明度滑块后，标题每次移动 67 像素，开关状态与上游吻合。两端各自的 HEX 和透明度文字在开关切换中保持不变。两端之间的读数仍有差异，例如一次居中点击的透明度在上游为 0.502，在 Rust 中为 0.498。截图保留完整页面。文字稳定性单独在每行中心取样，以免混入卡片的顶边。
 
 ## B28 关键帧与边界
 

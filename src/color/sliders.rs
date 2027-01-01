@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Rust adaptation of the Apache-2.0 basic/ColorPicker.kt.
 
-use super::with_alpha;
+use super::{ColorBinding, with_alpha};
 use crate::{
     Palette,
     color_space::{
@@ -13,7 +13,7 @@ use crate::{
         SliderFeedback, SliderHapticEffect, SliderScale, reading_rtl, slider_fraction,
         slider_pointer,
     },
-    geometry::{fill_squircle_with_corners, squircle_points_with_extension},
+    geometry::squircle_points_with_extension,
     typography::platform_dp,
 };
 use egui::{
@@ -175,53 +175,11 @@ struct Selection {
     space: ColorSpace,
     channels: [f32; 3],
     base: Color32,
-    last: Color32,
-}
-
-impl Selection {
-    // Only decode external changes. Re-decoding the clamped, premultiplied
-    // output every frame loses both the user's hue and the original opacity.
-    fn read(color: Color32, space: ColorSpace, previous: Option<Self>) -> Self {
-        let base = if let Some(saved) = previous
-            && (saved.last == color || with_alpha(saved.base, color.a()) == color)
-        {
-            if saved.space == space {
-                return Self {
-                    last: color,
-                    ..saved
-                };
-            }
-            saved.base
-        } else {
-            with_alpha(color, 255)
-        };
-        let mut channels = space.channels(base);
-        if let Some(saved) = previous.filter(|saved| saved.space == space) {
-            match space {
-                ColorSpace::Hsv | ColorSpace::OkHsv => {
-                    if channels[1] == 0. {
-                        channels[0] = saved.channels[0];
-                    }
-                    if channels[2] == 0. {
-                        channels[1] = saved.channels[1];
-                    }
-                }
-                ColorSpace::OkLch if channels[2] == 0. => channels[0] = saved.channels[0],
-                _ => {}
-            }
-        }
-        Self {
-            space,
-            channels,
-            base,
-            last: color,
-        }
-    }
 }
 
 pub(super) fn show(
     ui: &mut Ui,
-    color: &mut Color32,
+    binding: ColorBinding<'_>,
     width: f32,
     space: ColorSpace,
     show_preview: bool,
@@ -230,16 +188,27 @@ pub(super) fn show(
 ) -> Response {
     let pitch = pitch(ui);
     let track_height = platform_dp(ui, HEIGHT);
-    let height = (2. + f32::from(show_preview) + f32::from(alpha)) * pitch + track_height;
-    let (rect, mut response) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
-    let id = response.id.with("channel_picker");
-    let before = *color;
-    let mut selection = Selection::read(before, space, ui.data(|d| d.get_temp(id)));
+    let size = vec2(width, 2. * pitch + track_height);
+    let id = ui.auto_id_with("channel_picker");
+    let (sections, mut response) =
+        super::visibility::Sections::allocate(ui, id, size, show_preview, alpha);
+    let mut color = *binding.packed;
+    let previous = ui.data(|d| d.get_temp::<Selection>(id));
+    let base = binding.base(previous.map(|s| s.base));
+    // Keep user edits to invisible channels at black or gray. Switching
+    // models or receiving a different RGB replaces all three channels.
+    let mut selection = previous
+        .filter(|s| s.space == space && s.base == base)
+        .unwrap_or_else(|| Selection {
+            space,
+            base,
+            channels: space.channels(base),
+        });
     let old_channels = selection.channels;
     let names = space.names();
     let tracks: [_; 3] = std::array::from_fn(|i| {
-        let y = pitch * (i as f32 + f32::from(show_preview));
-        let area = Rect::from_min_size(rect.min + vec2(0., y), vec2(width, track_height));
+        let y = pitch * i as f32;
+        let area = Rect::from_min_size(sections.origin + vec2(0., y), vec2(width, track_height));
         let track = interact(
             ui,
             id.with((space, i)),
@@ -252,7 +221,7 @@ pub(super) fn show(
     });
     if old_channels != selection.channels {
         selection.base = space.color(selection.channels);
-        *color = with_alpha(selection.base, before.a());
+        color = with_alpha(selection.base, color.a());
     }
     for (i, (hit, state)) in tracks.into_iter().enumerate() {
         if ui.is_rect_visible(hit.rect) {
@@ -262,37 +231,39 @@ pub(super) fn show(
         response |= hit;
     }
     let extension = crate::Squircle::of(ui).extension();
-    if alpha {
-        response |= alpha_slider(
-            ui,
-            id.with("alpha"),
-            bottom(rect),
-            selection.base,
-            color,
-            haptic_effect,
-            extension,
-        );
-    }
-    if show_preview {
-        preview(ui, rect, *color, extension);
-    }
-    selection.last = *color;
+    sections.draw(
+        ui,
+        &mut response,
+        selection.base,
+        &mut color,
+        haptic_effect,
+        extension,
+    );
     ui.data_mut(|d| d.insert_temp(id, selection));
-    if before != *color {
-        response.mark_changed();
-    }
+    binding.finish(&mut response, color, selection.base, selection.base != base);
     response
 }
 
-pub(super) fn preview(ui: &Ui, rect: Rect, color: Color32, extension: f32) {
+pub(super) fn preview(
+    ui: &Ui,
+    slot: egui::layers::ShapeIdx,
+    rect: Rect,
+    color: Color32,
+    extension: f32,
+) {
     let preview = Rect::from_min_size(rect.min, vec2(rect.width(), platform_dp(ui, HEIGHT)));
-    fill_squircle_with_corners(
-        ui.painter(),
-        preview,
-        [preview.height() * 0.5; 4],
-        extension,
-        color,
-    );
+    if color != Color32::TRANSPARENT
+        && ui.is_visible()
+        && ui.clip_rect().intersect(preview).is_positive()
+    {
+        let points = squircle_points_with_extension(preview, preview.height() * 0.5, extension);
+        if points.len() >= 3 {
+            ui.painter().set(
+                slot,
+                egui::Shape::convex_polygon(points, color, Stroke::NONE),
+            );
+        }
+    }
 }
 
 pub(super) fn bottom(rect: Rect) -> Rect {
@@ -300,12 +271,6 @@ pub(super) fn bottom(rect: Rect) -> Rect {
         rect.left_bottom() - vec2(0., HEIGHT),
         vec2(rect.width(), HEIGHT),
     )
-}
-
-pub(super) fn solid(ui: &Ui, id: Id, color: Color32) -> Color32 {
-    ui.data(|d| d.get_temp::<Color32>(id))
-        .filter(|&saved| with_alpha(saved, color.a()) == color)
-        .unwrap_or_else(|| with_alpha(color, 255))
 }
 
 #[derive(Clone, Copy, Hash)]
@@ -329,20 +294,41 @@ pub(super) fn visible_texture(ui: &Ui, key: ImageKey) -> TextureSlot {
     crate::presented::get::<TextureSlot, Textures, _>(ui.ctx(), key)
 }
 
+// AnimatedVisibility disposes the thumb when fully closed. On re-entry
+// an externally changed opacity supplies both its initial position and
+// the tap exclusion radius, even without the themed frame clock.
+pub(super) fn reset_alpha_indicator(ui: &Ui, id: Id, color: Color32) {
+    let value = f32::from(color.a()) / 255.;
+    ui.data_mut(|d| d.insert_temp(id.with("painted_progress"), value));
+    crate::motion::snap(ui, id.with("indicator"), value * 10.);
+}
+
 pub(super) fn alpha_slider(
     ui: &Ui,
     id: Id,
     mut rect: Rect,
     base: Color32,
     color: &mut Color32,
-    haptic_effect: SliderHapticEffect,
+    interactive: Option<SliderHapticEffect>,
     extension: f32,
 ) -> Response {
     rect.min.y = rect.bottom() - platform_dp(ui, HEIGHT);
     let old = f32::from(color.a()) / 255.;
     let mut alpha = old;
-    let (hit, state) = interact(ui, id, rect, &mut alpha, haptic_effect);
-    describe(&hit, alpha, "Alpha");
+    let (hit, state) = if let Some(effect) = interactive {
+        let track = interact(ui, id, rect, &mut alpha, effect);
+        describe(&track.0, alpha, "Alpha");
+        track
+    } else {
+        // The outgoing layer keeps its colors but no longer accepts edits.
+        (
+            ui.interact(rect, id, Sense::hover()),
+            TrackPaint {
+                dragging: false,
+                focus_visible: false,
+            },
+        )
+    };
     if alpha != old {
         *color = with_alpha(base, (255. * alpha).round() as u8);
     }

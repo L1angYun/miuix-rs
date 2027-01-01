@@ -60,6 +60,98 @@ fn desktop_preserves_layout_and_navigation_rounding_is_opt_in() {
 }
 
 #[test]
+fn split_and_floating_windows_never_read_the_screen_radius() {
+    let mut host = WindowInsets::default();
+    let fullscreen = NavSystemCornerSource {
+        has_window_insets_corner_api: true,
+        has_window_insets: true,
+        bottom_left_radius_px: Some(120),
+        ..Default::default()
+    };
+    for (in_multi_window_mode, matches_maximum_bounds, has_window_insets) in [
+        (true, true, true),
+        (false, false, true),
+        (false, false, false),
+    ] {
+        host.apply_nav_system_corner(fullscreen, || panic!("attached insets"));
+        let source = NavSystemCornerSource {
+            in_multi_window_mode,
+            matches_maximum_bounds,
+            has_window_insets,
+            ..fullscreen
+        };
+        host.apply_nav_system_corner(source, || panic!("not fullscreen"));
+        draw(2., |ui| {
+            host.scope(ui, |ui| {
+                assert_eq!(WindowInsets::nav_system_corner_radius(ui), 0.);
+            });
+        });
+    }
+}
+
+#[test]
+fn attached_corner_api_replaces_screen_fallback_even_for_a_missing_corner() {
+    let mut host = WindowInsets::default();
+    let mut source = NavSystemCornerSource {
+        has_window_insets_corner_api: true,
+        ..Default::default()
+    };
+    let radius = |host: WindowInsets, density| {
+        draw(density, |ui| {
+            host.scope(ui, |ui| {
+                NavDisplayEffects::DEFAULT
+                    .with_system_corner_radius(ui)
+                    .corner_clip_radius
+            })
+            .inner
+        })
+    };
+    host.apply_nav_system_corner(source, || 96);
+    assert_eq!(radius(host, 2.), 48.);
+    source.has_window_insets = true;
+    for (corner, expected) in [(None, 0.), (Some(132), 66.), (Some(0), 0.), (Some(-1), 0.)] {
+        source.bottom_left_radius_px = corner;
+        host.apply_nav_system_corner(source, || panic!("attached insets are authoritative"));
+        assert_eq!(radius(host, 2.), expected);
+    }
+    source.has_window_insets_corner_api = false;
+    source.bottom_left_radius_px = Some(120);
+    host.apply_nav_system_corner(source, || 84);
+    assert_eq!(radius(host, 2.), 42.);
+    assert_eq!(radius(host, 3.), 28.);
+    host.apply_nav_system_corner(source, || -1);
+    assert_eq!(radius(host, 1.), 0.);
+}
+
+#[test]
+fn resizing_updates_the_corner_even_with_a_cached_or_disabled_cutout_fix() {
+    let mut window = WindowInsets {
+        bottom_left_radius_px: 48,
+        fallback_radius_px: 72,
+        ..Default::default()
+    };
+    window.apply_cutout(DisplayCutoutSource {
+        dispatched_px: [12; 4],
+        matches_maximum_bounds: false,
+        ..Default::default()
+    });
+    draw(2., |ui| {
+        let mut window = window;
+        window.scope(ui, |ui| {
+            WindowInsets::with_display_cutout_fix(ui, false, |ui| {
+                assert_eq!(WindowInsets::nav_system_corner_radius(ui), 0.);
+            });
+        });
+        window.apply_nav_system_corner(NavSystemCornerSource::default(), || 96);
+        window.progress_cutout(|| panic!("resize should not invalidate the supplement"));
+        window.scope(ui, |ui| {
+            assert_eq!(WindowInsets::display_cutout(ui).left, 6.);
+            assert_eq!(WindowInsets::nav_system_corner_radius(ui), 48.);
+        });
+    });
+}
+
+#[test]
 fn animation_reuses_only_the_supplement_and_tracks_live_insets_and_density() {
     let mut window = WindowInsets {
         system_bars_px: [2, 12, 10, 22],

@@ -56,7 +56,9 @@ impl<'a> GlassNavigationBar<'a> {
         }
         .extension(if self.squircle { self.extension } else { 1. });
         let slot = ui.painter().add(Shape::Noop);
-        let target = if self.selected.is_none() {
+        // ActionBar also reports the effective alpha when the host has
+        // declined the material and there is no prepared texture.
+        let target = if self.selected.is_none() || (self.fade_fallback && self.backdrop.is_none()) {
             GlassTarget::ActionBar(self.shadow, rtl)
         } else {
             GlassTarget::Bar(self.shadow, rtl)

@@ -27,7 +27,7 @@ fn floating_bar_filters_only_the_padded_crop_at_the_compensated_level() {
     // sigma = 19.6875 -> 8x. Nine level texels of halo, limited to 32
     // source pixels below the bar. Round each level from the original crop.
     assert_eq!(origin, [28., 723.]);
-    assert_eq!(plan.size, [535, 188]);
+    assert_eq!(plan.size, [535., 188.]);
     assert_eq!(
         plan.images().collect::<Vec<_>>(),
         [[268, 94], [67, 24], [67, 24], [67, 24]]
@@ -39,7 +39,7 @@ fn floating_bar_filters_only_the_padded_crop_at_the_compensated_level() {
     let top = Rect::from_min_max(Pos2::ZERO, pos2(613., 97.));
     let (origin, top) = capture([613, 911], top, 1.75);
     assert_eq!(origin, [0., 0.]);
-    assert_eq!(top.size, [613, 169]);
+    assert_eq!(top.size, [613., 169.]);
 }
 
 #[test]
@@ -49,7 +49,10 @@ fn fractional_halo_and_translated_bar_keep_their_recording_phase() {
     let scale = 2.0_f32.powf(2.5);
     assert!((origin[0] - (83. - 9. * scale)).abs() < 1e-4);
     assert_eq!(origin[1], -11.);
-    assert_eq!(plan.size, [349, 118]);
+    assert!((plan.size[0] - (248. + 18. * scale)).abs() < 1e-4);
+    assert!((plan.size[1] - (68. + 9. * scale)).abs() < 1e-4);
+    // Truncating the halo first makes 118 / 5.657 fit into only 21 rows.
+    assert_eq!(plan.steps.last().unwrap().size, [62, 22]);
     assert!((plan.steps.last().unwrap().scale - scale).abs() < 1e-6);
 }
 
@@ -203,13 +206,21 @@ fn skiko_preserves_the_padded_recording_and_limits_the_final_output() {
     let (origin, size) = recording_bounds(&p, screen);
     let plan = Plan::new(p[2], size);
     let last = plan.steps.last().unwrap();
-    assert_eq!(last.size, [107, 29]);
+    assert_eq!(last.size, [108, 29]);
     let (crop, bounds) = glass_crop(last, &p, screen, origin);
     assert_eq!(crop, [6, 9, 95, 15]);
     assert_eq!(plan.weights[15], 4.);
     let horizontal = horizontal_scissor(crop, last.size, plan.weights[15] as u32);
     assert_eq!(horizontal, [5, 1, 97, 28]);
-    assert_eq!(bounds, [6.5 / 107., 9.5 / 29., 100.5 / 107., 23.5 / 29.]);
+    assert_eq!(bounds, [6.5 / 108., 9.5 / 29., 100.5 / 108., 23.5 / 29.]);
+}
+
+#[test]
+fn last_row_only_crop_keeps_the_first_inward_sample_after_clamping() {
+    // A 3px consumer with a 72px halo at 8x covers only the partial tenth
+    // row. Its fourth Gaussian pair can still read the very first row.
+    let area = horizontal_scissor([0, 9, 50, 1], [50, 10], 4);
+    assert_eq!(area, [0, 0, 50, 10]);
 }
 
 #[test]
@@ -278,7 +289,7 @@ fn translated_navigation_can_reach_outside_the_frame_without_losing_phase() {
     let moved = Rect::from_min_max(pos2(-3., 780.), pos2(610., 860.));
     let (origin, plan) = capture([613, 911], moved, 1.75);
     assert_eq!(origin[0], -3.);
-    assert_eq!(plan.size[0], 616);
+    assert_eq!(plan.size[0], 616.);
 }
 
 #[test]
@@ -340,6 +351,28 @@ fn glass_reads_nearby_color_but_never_stale_or_distant_pixels() -> crate::gpu::R
 }
 
 #[test]
+fn docked_bar_replays_the_partial_bottom_row_from_the_last_complete_convolution() {
+    // Compact 720 x 1563 at 1.75x. The bottom edge clips the lower halo.
+    let bounds = Rect::from_min_max(pos2(0., 1460.), pos2(720., 1563.));
+    let (origin, plan) = capture([720, 1563], bounds, 1.75);
+    assert_eq!(origin, [0., 1388.]);
+    assert_eq!(plan.size, [720., 175.]);
+    let [half, last] = plan.steps.as_slice() else {
+        panic!("expected 2x and 8x recordings");
+    };
+    assert_eq!(half.size, [360, 88]);
+    assert_eq!(half.bounds[3], 86.5 / 88.);
+    assert_eq!(last.size, [90, 22]);
+    assert_eq!(last.bounds[3], 20.5 / 22.);
+    let mut p = Params::default();
+    p[2] = plan.sigma;
+    p[4..8].copy_from_slice(&[0., 1460. / 1563., 1., 1.]);
+    let (crop, centers) = glass_crop(last, &p, [720., 1563.], origin);
+    assert_eq!(crop, [0, 9, 90, 13]);
+    assert_eq!(centers[3], 21.5 / 22.);
+}
+
+#[test]
 fn ordinary_consumer_keeps_the_four_to_one_sampling_phase() {
     // The remaining screen clips the lower 72px halo to 37px.
     let screen = [720., 1563.];
@@ -350,10 +383,11 @@ fn ordinary_consumer_keeps_the_four_to_one_sampling_phase() {
     navigation_bounds(&mut p, screen);
     let (origin, size) = recording_bounds(&p, screen);
     assert_eq!(origin, [13., 1363.]);
-    assert_eq!(size, [695, 200]);
+    assert_eq!(size, [695., 200.]);
     let plan = Plan::new(p[2], size);
     let last = plan.steps.last().unwrap();
     assert_eq!(last.size, [87, 25]);
+    assert_eq!(last.bounds[3], 24.5 / 25.);
     let (crop, _) = glass_crop(last, &p, screen, origin);
     assert_eq!(crop, [9, 9, 69, 12]);
 }

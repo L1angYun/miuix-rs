@@ -5,7 +5,7 @@
 use egui::{Align2, Color32, FontId, Frame, Margin, Sense, Ui, vec2};
 use miuix::{
     Badge, BreadcrumbBar, BreadcrumbItem, Button, Card, Checkbox, Palette, ProgressIndicator,
-    Switch, Symbol, TabRow, TextField,
+    SecureTextField, Switch, Symbol, TabRow, TextField,
 };
 
 mod metrics;
@@ -42,6 +42,8 @@ pub struct Home {
     item_count: usize,
     captions: metrics::Captions,
     fields: [String; 4],
+    password: String,
+    toggle_password: crate::examples::Password,
     long_dialog: bool,
 }
 
@@ -62,17 +64,21 @@ impl Default for Home {
             item_count: 0,
             captions: Default::default(),
             fields: Default::default(),
+            password: String::new(),
+            toggle_password: Default::default(),
             long_dialog: false,
         }
     }
 }
 
 impl Home {
-    /// AppPager keeps one neighbor beyond the visible pages. The search
-    /// item uses remember, so its query and expansion leave with MainPage.
+    /// AppPager keeps one neighbor beyond the visible pages. Search and
+    /// secure fields use remember, so their state leaves with MainPage.
     pub(crate) fn retain_search(&mut self, pager_position: f32) {
         if pager_position >= 2. {
             self.search = Default::default();
+            self.password = String::new();
+            self.toggle_password = Default::default();
         }
     }
 
@@ -200,6 +206,22 @@ impl Home {
                             _ => input,
                         });
                     }
+                });
+                sections.add("SecureTextField", |ui| {
+                    ui.add(
+                        SecureTextField::new(&mut self.password)
+                            .label("Password")
+                            .done(true),
+                    );
+                    ui.add_space(miuix::typography::platform_dp(ui, GAP));
+                    let (password, mode, toggle) = self.toggle_password.parts();
+                    ui.add(
+                        SecureTextField::new(password)
+                            .label("With visibility toggle")
+                            .text_obfuscation_mode(mode)
+                            .trailing_content(toggle)
+                            .done(true),
+                    );
                 });
                 sections.add("ProgressIndicator", progress);
                 sections.add("Card", |ui| cards(ui, &mut self.long_dialog));

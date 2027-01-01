@@ -117,14 +117,9 @@ impl<'a> BackdropEffectChain<'a> {
             return;
         }
         let size = vec2(image.width() as f32, image.height() as f32);
-        self.plan().apply_tile(
-            image,
-            pixels_per_point,
-            Rect::from_min_size(Pos2::ZERO, size),
-            Vec2::ZERO,
-            Vec2::ZERO,
-            true,
-        );
+        let full = Rect::from_min_size(Pos2::ZERO, size);
+        self.plan()
+            .apply_tile(image, pixels_per_point, full, full, Vec2::ZERO, true);
     }
 
     pub(super) fn plan(&self) -> Plan<'_> {
@@ -182,18 +177,20 @@ impl Plan<'_> {
         image: &mut ColorImage,
         density: f32,
         surface: Rect,
-        origin: Vec2,
+        recording: Rect,
         offset: Vec2,
         source_over: bool,
     ) {
+        let origin = recording.min.to_vec2();
+        let extent = recording.size();
         let rect = surface.translate(-origin);
         self.first
-            .apply_tile(image, density, rect, offset, source_over);
+            .apply_recording(image, density, rect, offset, source_over, extent);
         let mut scratch = Vec::new();
         for stage in self.stages {
             match stage {
                 Stage::BuiltIn(effects) => {
-                    effects.apply_tile(image, density, rect, offset, source_over)
+                    effects.apply_recording(image, density, rect, offset, source_over, extent)
                 }
                 Stage::Custom(radius, filter) => {
                     // Reuse the unclipped recording's coordinate system. Moving

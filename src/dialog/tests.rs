@@ -454,6 +454,57 @@ fn compact_entry_stays_opaque_when_resized_and_reduced_motion_stays_settled() {
 }
 
 #[test]
+fn interrupted_slide_and_centered_fade_keep_separate_progress_after_resize() {
+    for glass in [false, true] {
+        let mut m = Motion::new(glass);
+        m.update(0., true, false, 0., 180., true);
+        m.update(0.05, true, true, 0., 180., true);
+        let slide = m.position;
+        assert!(slide > 0. && slide < 1.);
+        near(m.centered_alpha(), 1.);
+
+        // Dismiss before the slide settles. The centered tween starts
+        // fully opaque even though the panel hasn't reached unit scale.
+        m.update(0.05, false, true, 0., 180., true);
+        near(m.centered_alpha(), 1.);
+        m.update(0.15, false, true, 0., 180., true);
+        near(m.centered_alpha(), 0.125);
+        near(m.position, slide * 0.125);
+
+        // A re-open starts both springs at their own current values.
+        m.update(0.15, true, true, 0., 180., true);
+        near(m.centered_alpha(), 0.125);
+        let mut reference = Motion::new(glass);
+        reference.update(0.15, true, true, 0., 180., true);
+        reference.update(0.20, true, true, 0., 180., true);
+        m.update(0.20, true, true, 0., 180., true);
+        near(m.centered_alpha(), 0.125 + 0.875 * reference.position);
+        m.update(1., true, true, 0., 180., true);
+        assert!(!m.moving());
+
+        // A compact exit never starts a new opacity animation. When
+        // centered again the last alpha of the cancelled entry is visible.
+        let mut m = Motion::new(glass);
+        m.update(0., true, true, 0., 180., true);
+        m.update(0.05, true, false, 0., 180., true);
+        let fade = m.centered_alpha();
+        m.update(0.05, false, false, 0., 180., true);
+        m.update(0.08, false, true, 0., 180., true);
+        near(m.centered_alpha(), fade);
+    }
+}
+
+#[test]
+fn disabled_scrim_does_not_start_an_invisible_dim_animation() {
+    let mut m = Motion::default();
+    m.set_preset(DialogMotion::Default, false);
+    m.update(0., true, true, 0., 180., true);
+    m.update(1., true, true, 0., 180., true);
+    near(m.dim, 0.);
+    assert!(!m.moving());
+}
+
+#[test]
 fn compact_exit_stops_one_point_from_the_edge_and_keeps_committed_back() {
     for (back, exit_ms) in [(0., 150.), (0.5, 40.)] {
         let mut m = Motion::default();
@@ -1931,17 +1982,88 @@ fn closing_a_stacked_dialog_without_focus_keeps_the_outer_ime_open() {
     assert!(frame(0.5, true, false, false, false));
     assert_eq!(ctx.memory(|m| m.focused()), Some(outer_editor));
 
-    // The nested dialog opens over a focused field in the outer dialog.
-    assert!(frame(1., true, true, false, false));
-    assert_eq!(ctx.memory(|m| m.focused()), Some(outer_editor));
+    // Keep rendering past the sizing pass and the first modal registration.
+    // The covered field must retain its session even once egui rejects input
+    // below the inner dialog.
+    for time in [1., 1.1, 1.2, 1.3] {
+        assert!(frame(time, true, true, false, false));
+        assert_eq!(ctx.memory(|m| m.focused()), Some(outer_editor));
+    }
+    assert_eq!(
+        ctx.memory(|m| m.top_modal_layer()),
+        Some(LayerId::new(Order::Foreground, Id::new("inner")))
+    );
 
     // Closing it must not surrender the outer field's focus or hide the IME.
     assert!(frame(2., true, false, false, false));
     assert_eq!(ctx.memory(|m| m.focused()), Some(outer_editor));
+    assert!(frame(2.1, true, false, false, false));
 
     // Closing the dialog that owns focus hides the IME.
     assert!(!frame(3., false, false, false, false));
     assert_eq!(ctx.memory(|m| m.focused()), None);
+
+    // On a later presentation, a real focus transfer takes priority over
+    // retaining the outer session, even with the same dialog and editor ids.
+    let _ = frame(4., true, false, true, false);
+    assert!(frame(4.5, true, false, false, false));
+    assert!(frame(5., true, true, false, false));
+    assert!(frame(5.1, true, true, false, false));
+    assert!(frame(5.2, true, true, false, false));
+    let _ = frame(5.3, true, true, false, true);
+    assert_eq!(ctx.memory(|m| m.focused()), Some(inner_editor));
+    assert!(frame(5.4, true, true, false, false));
+    assert_eq!(ctx.memory(|m| m.focused()), Some(inner_editor));
+}
+
+#[test]
+fn closing_after_editor_layout_does_not_publish_a_stale_ime_caret() {
+    for animated in [false, true] {
+        for back in [false, true] {
+            let ctx = Context::default();
+            if !animated {
+                ctx.style_mut(|style| style.animation_time = 0.);
+            }
+            let editor = Id::new("closing editor");
+            let mut text = String::from("draft");
+            let mut open = true;
+            let mut frame = |time, closing| {
+                let mut requested = false;
+                let out = ctx.run(
+                    RawInput {
+                        time: Some(time),
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, DESKTOP)),
+                        events: if closing && back {
+                            key(Key::BrowserBack)
+                        } else {
+                            vec![]
+                        },
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        let response = Dialog::new("Edit").show_open(ctx, &mut open, |ui| {
+                            let hit = ui.add(egui::TextEdit::singleline(&mut text).id(editor));
+                            if time == 0. {
+                                hit.request_focus();
+                            }
+                            if closing {
+                                assert!(hit.has_focus() && ctx.output(|o| o.ime.is_some()));
+                                if !back {
+                                    ui.close();
+                                }
+                            }
+                        });
+                        requested |= response.dismiss_requested;
+                    },
+                );
+                (requested, out.platform_output.ime.is_some())
+            };
+            frame(0., false);
+            assert_eq!(frame(1., false), (false, true));
+            assert_eq!(frame(2., true), (true, false));
+            assert_eq!(ctx.memory(|m| m.focused()), None);
+        }
+    }
 }
 
 #[test]
@@ -2342,6 +2464,72 @@ fn glass_dialog_fades_one_opaque_group_and_honors_explicit_surface_alpha() {
     near(group.unwrap(), 0.125);
     assert_eq!(surface, Some(255));
     assert_eq!(frame(1.5, false, None), (None, None));
+}
+
+#[test]
+fn recorded_exit_reads_current_scrim_for_both_the_window_and_glass_capture() {
+    for glass in [false, true] {
+        let ctx = Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, DESKTOP);
+        let frame = |time, mut open, enabled, color| {
+            let output = ctx.run(
+                RawInput {
+                    time: Some(time),
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    ctx.data_mut(|d| d.remove::<Color32>(Id::new("exit scrim")));
+                    let body = |ui: &mut Ui| ui.add_space(80.);
+                    if glass {
+                        Dialog::glass("Confirm")
+                            .backdrop_texture(egui::TextureId::User(187))
+                            .capture_backdrop(|painter, scrim| {
+                                painter
+                                    .ctx()
+                                    .data_mut(|d| d.insert_temp(Id::new("exit scrim"), scrim));
+                            })
+                            .dim_color(color)
+                            .enable_window_dim(enabled)
+                            .show(ctx, &mut open, body);
+                    } else {
+                        Dialog::new("Confirm")
+                            .dim_color(color)
+                            .enable_window_dim(enabled)
+                            .show_open(ctx, &mut open, body);
+                    }
+                },
+            );
+            let drawn = output
+                .shapes
+                .iter()
+                .filter_map(|entry| match &entry.shape {
+                    Shape::Rect(rect) if rect.rect == screen => Some(rect.fill),
+                    _ => None,
+                })
+                .max_by_key(|color| color.a())
+                .unwrap_or(Color32::TRANSPARENT);
+            if glass && time >= 1. {
+                assert_eq!(
+                    ctx.data(|d| d.get_temp::<Color32>(Id::new("exit scrim"))),
+                    Some(drawn)
+                );
+            }
+            drawn
+        };
+        frame(0., true, true, Color32::RED);
+        assert_eq!(frame(1., true, true, Color32::RED), Color32::RED);
+        assert_eq!(frame(1.1, false, true, Color32::BLUE), Color32::BLUE);
+        assert_eq!(
+            frame(1.125, false, false, Color32::BLUE),
+            Color32::TRANSPARENT
+        );
+        let dim = if glass { 0.5 } else { (6_f32 / 7.).powi(3) };
+        assert_eq!(
+            frame(1.15, false, true, Color32::BLUE),
+            Color32::BLUE.gamma_multiply(dim)
+        );
+    }
 }
 
 #[test]

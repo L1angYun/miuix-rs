@@ -22,15 +22,13 @@
 //! ```
 
 use crate::{
-    Colors, Dialog, EdgeStroke, GlassSurface, Palette,
+    Colors, Dialog, EdgeStroke, GlassSurface, MiuixIndication, Palette,
     geometry::{fill_squircle, squircle_points},
-    motion::spring,
     typography::{TextStyles, paint_galley},
 };
 use egui::{
-    Color32, Context, CursorIcon, Id, InnerResponse, Rect, Response, Sense, Shape, Stroke,
-    TextureId, Ui, Vec2, Widget, WidgetInfo, WidgetType, emath::GuiRounding, text::TextWrapping,
-    vec2,
+    Color32, Context, CursorIcon, Id, InnerResponse, Rect, Response, Shape, Stroke, TextureId, Ui,
+    Vec2, Widget, WidgetInfo, WidgetType, emath::GuiRounding, text::TextWrapping, vec2,
 };
 
 /// Visual treatment for an action on a shared glass background.
@@ -232,28 +230,29 @@ impl Widget for GlassDialogButton<'_> {
             self.width.unwrap_or(natural.x).max(minimum.x).min(limit),
             natural.y.max(minimum.y),
         );
-        let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+        let (rect, mut response) =
+            ui.allocate_exact_size(size, crate::actions::icon_button_sense(ui));
+        crate::controls::cancel_press(ui, &mut response);
         response.widget_info(|| {
             WidgetInfo::labeled(WidgetType::Button, response.enabled(), self.label)
         });
         let cropped = label.elided;
         let painter = ui.painter();
         fill_squircle(painter, rect, self.radius, fill);
+        // GlassDialogButton supplies the press alpha only. The indication's
+        // own hover and focus contributions and release hold still apply.
+        let pressed = self.pressed.unwrap_or_else(|| D::scheme_pressed(&p));
+        let tint = MiuixIndication {
+            color: pressed.to_opaque(),
+            press_alpha: f32::from(pressed.a()) / 255.,
+            ..Default::default()
+        }
+        .overlay(ui, &response, false);
+        fill_squircle(painter, rect, self.radius, tint);
         let pos = rect.center() - label.size() * 0.5 + text.galley_offset(ui, &label);
         paint_galley(&ui.painter_at(rect), pos, label, ink);
         if response.enabled() {
-            let target = if response.is_pointer_button_down_on() || response.clicked() {
-                1.
-            } else if response.hovered() {
-                0.4
-            } else {
-                0.
-            };
-            let alpha = spring(ui, response.id.with("press"), target).clamp(0., 1.);
-            if alpha > 0. {
-                let tint = self.pressed.unwrap_or_else(|| D::scheme_pressed(&p));
-                fill_squircle(painter, rect, self.radius, tint.gamma_multiply(alpha));
-            }
+            response = response.on_hover_cursor(CursorIcon::PointingHand);
             if response.has_focus() {
                 painter.add(Shape::closed_line(
                     squircle_points(rect.expand(2.), self.radius + 2.),
@@ -261,7 +260,6 @@ impl Widget for GlassDialogButton<'_> {
                 ));
             }
         }
-        let response = response.on_hover_cursor(CursorIcon::PointingHand);
         if cropped {
             response.on_hover_text(self.label)
         } else {
@@ -688,6 +686,72 @@ mod tests {
         assert!(frame(0.1, click(r.center()), true).1);
         let (_, clicked, enabled) = frame(0.2, click(r.center()), false);
         assert!(!clicked && !enabled);
+    }
+
+    #[test]
+    fn interrupted_press_cannot_dismiss_the_glass_dialog_on_release() {
+        for delayed in [false, true] {
+            let ctx = Context::default();
+            ctx.style_mut(|s| s.animation_time = 0.);
+            let mut open = true;
+            let mut frame = |time, events| {
+                let mut action = None;
+                let mut dismissed = false;
+                let _ = ctx.run(input(vec2(900., 640.), time, events), |ctx| {
+                    let result = GlassDialog::new("Confirm").show(ctx, &mut open, |ui| {
+                        let hit = ui.add(GlassDialogButton::new("Exit").destructive());
+                        action = Some(hit.rect.center());
+                        if hit.clicked() {
+                            ui.close();
+                        }
+                    });
+                    dismissed |= result.dismiss_requested;
+                });
+                (action.unwrap(), dismissed)
+            };
+            frame(0., vec![]);
+            let pos = frame(0.1, vec![]).0;
+            let mut down = click(pos);
+            let release = down.pop().unwrap();
+            assert!(!frame(0.2, down).1);
+            let mut interruption = vec![Event::WindowFocused(false), Event::WindowFocused(true)];
+            if delayed {
+                assert!(!frame(0.21, std::mem::take(&mut interruption)).1);
+            }
+            interruption.push(release);
+            assert!(!frame(0.22, interruption).1);
+            assert!(frame(0.3, click(pos)).1);
+        }
+    }
+
+    #[test]
+    fn glass_action_keeps_the_release_tint_and_uses_independent_hover_alpha() {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let frame = |time, events| {
+            let mut pos = Pos2::ZERO;
+            let out = ctx.run(input(vec2(480., 600.), time, events), |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let button = GlassDialogButton::new("Exit")
+                        .pressed_color(Color32::from_rgba_premultiplied(96, 0, 0, 96));
+                    pos = ui.add(button).rect.center();
+                });
+            });
+            let alpha = out.shapes.iter().find_map(|entry| match &entry.shape {
+                Shape::Path(path)
+                    if path.fill.r() > 0 && path.fill.g() == 0 && path.fill.b() == 0 =>
+                {
+                    Some(path.fill.a())
+                }
+                _ => None,
+            });
+            (pos, alpha)
+        };
+        let pos = frame(0., vec![]).0;
+        assert_eq!(frame(0.1, vec![Event::PointerMoved(pos)]).1, Some(20));
+        frame(0.2, click(pos));
+        assert_eq!(frame(0.3, vec![Event::PointerGone]).1, Some(96));
+        assert_eq!(frame(0.41, vec![]).1, None);
     }
 
     #[test]

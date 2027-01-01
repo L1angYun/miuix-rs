@@ -530,6 +530,65 @@ fn field_limit_counts_utf16_and_done_releases_only_the_active_editor() {
 }
 
 #[test]
+fn secure_fields_toggle_only_the_second_password_and_leave_with_the_pager() {
+    let mut scene = Scene::section("SecureTextField");
+    let first = scene.label("Password");
+    let second = scene.label("With visibility toggle");
+    assert!(scene.label("SecureTextField").y < first.y && first.y < second.y);
+    for (pos, value) in [(first, "first entry"), (second, "second entry")] {
+        scene.click(pos);
+        scene.frame(vec![Event::Paste(value.into())]);
+        scene.frame(
+            [true, false]
+                .map(|pressed| Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: Default::default(),
+                })
+                .into(),
+        );
+        assert!(scene.ctx.memory(|m| m.focused().is_none()));
+        assert!(scene.labels(value).is_empty());
+    }
+    assert_eq!(scene.home.password, "first entry");
+    assert_eq!(scene.home.toggle_password.text, "second entry");
+    // 12 dp list inset, 8 dp action padding, half of the 40 dp button.
+    let toggle = egui::pos2(420. - 12. - 8. - 20., second.y);
+    // Inspect the actual release frame. Waiting for another repaint would
+    // miss a frame of exposed text after the user requests Hide.
+    scene.pointer(toggle, true);
+    scene.pointer(toggle, false);
+    scene.label("second entry");
+    assert!(scene.labels("first entry").is_empty());
+    scene.pointer(toggle, true);
+    scene.pointer(toggle, false);
+    assert!(scene.labels("second entry").is_empty());
+    assert!(!scene.home.toggle_password.visible);
+    // A host with one pass cannot re-layout on release. It must still
+    // schedule the updated action and text for the very next frame.
+    scene
+        .ctx
+        .options_mut(|o| o.max_passes = 1.try_into().unwrap());
+    scene.pointer(toggle, true);
+    scene.pointer(toggle, false);
+    assert!(
+        scene.output.viewport_output[&egui::ViewportId::ROOT]
+            .repaint_delay
+            .is_zero()
+    );
+    scene.frame(vec![]);
+    scene.label("second entry");
+    scene.home.retain_search(1.);
+    assert!(scene.home.toggle_password.visible);
+    scene.home.retain_search(2.);
+    assert!(scene.home.password.is_empty());
+    assert!(scene.home.toggle_password.text.is_empty());
+    assert!(!scene.home.toggle_password.visible);
+}
+
+#[test]
 fn title_field_accepts_pasted_lines_while_the_placeholder_field_stays_single_line() {
     let mut scene = Scene::section("TextField");
     let last = "Placeholder & SingleLine";

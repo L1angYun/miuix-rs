@@ -106,7 +106,7 @@ fn inset_preview_clamps_to_the_recording_and_keeps_full_resolution_noise_phase()
         panic!("expected the fixed Gaussian");
     };
     assert_eq!(f.output_crop, Some(([1, 3, 28, 14], false)));
-    assert_eq!(f.plan.as_ref().unwrap().size, [201, 133]);
+    assert_eq!(f.plan.as_ref().unwrap().size, [201., 133.]);
     let n = f.plan.as_ref().unwrap().steps.len();
     // Exactly one color adjustment, blend on the vertical axis, then
     // unmasked upsampling with noise at the original output resolution.

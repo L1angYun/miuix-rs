@@ -35,6 +35,45 @@ use std::collections::HashMap;
 
 const NESTED_ROUTE: &str = "Nested Navigation Test";
 
+// PersistentGlassNavigationRail changes AppNavHost with InstantNavTransition.
+// Reconcile even a hidden settings pager now. Its next paint may be long
+// after the old detail was popped, and must not start that pop animation.
+pub(crate) fn switch_glass_destination<K: Clone + PartialEq>(
+    ctx: &Context,
+    bounds: egui::Rect,
+    nav: &mut NavController<K>,
+    display: &mut NavDisplay<K>,
+    target: Option<K>,
+) {
+    use miuix::nav::{NavGraphicsTransition, NavMotion, NavSettleSpec, NavTransition};
+    static INSTANT: NavGraphicsTransition = NavGraphicsTransition {
+        motion: NavMotion {
+            programmatic: NavSettleSpec::linear(std::time::Duration::ZERO),
+            ..NavMotion::DEFAULT
+        },
+        ..NavGraphicsTransition::new(|_| Default::default())
+    };
+    let previous = display.current_id();
+    let policy = display
+        .transition
+        .replace(NavTransition::Custom(&INSTANT).into());
+    // Reconcile the complete edit once. The root keeps its scroll position
+    // and widget IDs, and a same-depth replacement never reveals Main.
+    nav.back_stack.truncate(1);
+    if let Some(target) = target {
+        nav.push(target);
+    }
+    display.update(ctx, nav, bounds, false);
+    display.transition = policy;
+    if previous.is_some() && previous != display.current_id() {
+        ctx.memory_mut(|memory| {
+            if let Some(id) = memory.focused() {
+                memory.surrender_focus(id);
+            }
+        });
+    }
+}
+
 const GROUPS: &[(&str, &[&str])] = &[
     (
         "miuix-ui",
@@ -359,6 +398,21 @@ impl Routes {
         self.nav.pop_until(|route| *route == "Home");
     }
 
+    pub(crate) fn select_glass_destination(
+        &mut self,
+        ctx: &Context,
+        bounds: egui::Rect,
+        target: Option<&'static str>,
+    ) {
+        if self.current_route() == target.unwrap_or("Home") {
+            return;
+        }
+        self.pending = None;
+        switch_glass_destination(ctx, bounds, &mut self.nav, &mut self.display, target);
+        self.presented_len = self.nav.back_stack.len();
+        self.retain_presented_pages();
+    }
+
     pub fn open(&mut self, name: &str) -> Result<(), String> {
         // Deep-link to the settled detail with its real parent. Only a
         // pointer activation can supply a transition source for the handoff.
@@ -405,11 +459,15 @@ impl Routes {
             || previous != self.display.current_id()
             || self.display.driver().depth() < depth
         {
-            self.pages.retain(|id, _| self.display.contains(*id));
-            self.anchors.retain(|id, _| self.display.contains(*id));
-            self.lifecycle.retain(|id| self.display.contains(id));
+            self.retain_presented_pages();
         }
         self.presented_len = len;
+    }
+
+    fn retain_presented_pages(&mut self) {
+        self.pages.retain(|id, _| self.display.contains(*id));
+        self.anchors.retain(|id, _| self.display.contains(*id));
+        self.lifecycle.retain(|id| self.display.contains(id));
     }
 
     /// Lay out the shell before the entry above it, so a returning expansion

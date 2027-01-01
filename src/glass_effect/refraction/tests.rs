@@ -3,10 +3,12 @@
 use super::*;
 use crate::glass_effect::{GlassColorBlendMode, GlassMaterial, GlassMaterialLayer, GlassShape};
 
+const GRID: Vec2 = Vec2::new(64.0, 24.0);
+
 fn request() -> GlassMaterialRequest {
     GlassMaterialRequest {
         rect: Rect::from_min_size(pos2(16.0, 4.0), vec2(32.0, 16.0)),
-        screen_rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(64.0, 24.0)),
+        screen_rect: Rect::from_min_size(pos2(0.0, 0.0), GRID),
         pixels_per_point: 1.0,
         alpha: 1.0,
         shape: GlassShape::RECTANGLE,
@@ -63,6 +65,135 @@ fn check(sample: Sample, rgb: Rgb, alpha: f32) {
     close(sample.alpha, alpha);
 }
 
+fn clear_panel(rect: Rect) -> GlassMaterialRequest {
+    GlassMaterialRequest {
+        rect,
+        screen_rect: rect,
+        material: GlassMaterial::new(
+            0.0,
+            GlassMaterialLayer::from_argb(0, GlassColorBlendMode::SrcOver),
+        ),
+        ..request()
+    }
+}
+
+#[test]
+fn partial_layers_clamp_glass_taps_and_preserve_the_allocated_wide_radius() {
+    for (size, scale, allocated, covered) in [
+        (vec2(1175., 420.), 16., [74, 27], [73, 26]),
+        (vec2(1221., 421.), 8., [153, 53], [152, 52]),
+        (vec2(1220., 900.), 16., [77, 57], [76, 56]),
+        (vec2(1220., 900.), 9.513_657, [129, 95], [128, 94]),
+        (vec2(1280., 1080.), 16., [80, 68], [80, 67]),
+        (vec2(4., 2.), 16., [1, 1], [1, 1]),
+    ] {
+        let mut panel = clear_panel(Rect::from_min_size(pos2(12., 24.), size));
+        panel.pixels_per_point = 1. / scale;
+        let extent = size / scale;
+        let mut image = ColorImage::filled(allocated, Color32::RED);
+        for row in image.pixels.chunks_exact_mut(allocated[0]).take(covered[1]) {
+            row[..covered[0]].fill(Color32::BLUE);
+        }
+        let mut style = neutral();
+        style.blur.big = 10_000.;
+        let shader = Shader::new(&image, &panel, style, None, extent);
+        assert_eq!(shader.wide_radius, extent.ceil() * 0.5);
+        assert_eq!(shader.last_texel, covered.map(|n| n - 1));
+        for at in [extent, extent * 2., extent.floor() - Vec2::splat(0.25)] {
+            check(shader.backdrop(&image, at), [0., 0., 1.], 1.);
+        }
+        // The wide disc near the bottom edge reaches into the partial row.
+        let mut disc = style;
+        disc.blur.big = 1000.;
+        disc.inner.tint_strength = 0.;
+        disc.inner.color_mix = 1.;
+        let sampler = Shader::new(&image, &panel, disc, None, extent);
+        let expected = sampler.tint_from(Sample::opaque([0., 0., 1.]));
+        check(
+            sampler.glass_tint(&image, extent),
+            expected.rgb,
+            expected.alpha,
+        );
+        panel.with_style(style).apply_to_blurred(&mut image);
+        assert!(image.pixels.iter().all(|&p| p == Color32::BLUE), "{size:?}");
+    }
+}
+
+#[test]
+fn full_screen_glass_keeps_the_partial_output_corner_opaque_after_blur() {
+    // At 16x the final centers of a 4.25 x 2.25 layer lie outside even
+    // the 3px optical overspill. They still contribute to the last pixel.
+    let mut panel = clear_panel(Rect::from_min_size(pos2(0., 0.), vec2(68., 36.)));
+    panel.material.blur_radius = 100.;
+    let mut image = ColorImage::filled([68, 36], Color32::BLUE);
+    panel.with_style(neutral()).render_image(&mut image);
+    assert_eq!(image[(67, 18)], Color32::BLUE);
+    assert_eq!(image[(34, 35)], Color32::BLUE);
+    assert_eq!(image[(67, 35)], Color32::BLUE);
+}
+
+#[test]
+fn cached_and_pending_glass_preserve_fractional_recording_bounds_after_cropping() {
+    use crate::backdrop::LayerBackdrop;
+    use egui::{CentralPanel, Context, Frame, ImageData, RawInput};
+
+    for (size, scale, expected_size) in [
+        (vec2(1220., 900.), 1. / 16., [77, 57]),
+        (vec2(1221., 421.), 1. / 8., [153, 53]),
+    ] {
+        let screen = Rect::from_min_size(pos2(12., 24.), size);
+        let crop = screen.shrink(16.);
+        let mut panel = clear_panel(crop);
+        panel.screen_rect = screen;
+        let panel = panel.with_style(neutral());
+        let mut slot = None;
+        let mut deferred = None;
+        let output = Context::default().run(
+            RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.tessellation_options_mut(|o| o.feathering = false);
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    let source = LayerBackdrop::new(ui.id()).background(Color32::BLUE);
+                    source.record(ui, crop, |ui| {
+                        // Only partially covered cells can see this stripe.
+                        let mut stripe = crop;
+                        stripe.min.x = stripe.max.x - 4.;
+                        ui.painter().rect_filled(stripe, 0, Color32::RED);
+                    });
+                    let id = panel
+                        .texture_with_at_density(ui, &source, &mut slot, |_| None, scale)
+                        .unwrap();
+                    assert_eq!(
+                        panel.texture_with_at_density(ui, &source, &mut slot, |_| None, scale),
+                        Some(id)
+                    );
+                    deferred = panel.pending_at_density(ui, &source, |_| None, scale);
+                });
+            },
+        );
+        let pending = deferred.unwrap().render();
+        let id = slot.unwrap().id();
+        let (_, upload) = output
+            .textures_delta
+            .set
+            .iter()
+            .find(|(key, _)| *key == id)
+            .unwrap();
+        let ImageData::Color(cached) = &upload.image;
+        assert_eq!(pending.size, expected_size);
+        assert!(pending.pixels == cached.pixels, "{size:?}");
+        let end = ((crop.max - screen.min) * scale).ceil();
+        let x = end.x as usize - 1;
+        let y = end.y as usize - 1;
+        assert_eq!(pending[(x, y / 2)], Color32::BLUE);
+        assert_eq!(pending[(x, y)], Color32::BLUE);
+        assert_eq!(pending[(x + 1, y)], Color32::TRANSPARENT);
+    }
+}
+
 #[test]
 fn normal_integration_distinguishes_refraction_reflection_and_additive_light() {
     // GLASS_SHADER on a linear four-byte-per-pixel horizontal ramp.
@@ -79,7 +210,7 @@ fn normal_integration_distinguishes_refraction_reflection_and_additive_light() {
         style.reflect.strength = strength;
         style.reflect.lighten = lighten;
         let mut image = ramp();
-        let area = shade(&mut image, &request(), style, None).unwrap();
+        let area = shade(&mut image, &request(), style, None, GRID).unwrap();
         assert_eq!(area, Rect::from_min_max(pos2(13.0, 1.0), pos2(51.0, 23.0)));
         for (i, byte) in expected.into_iter().enumerate() {
             assert_eq!(image[(16 + i, 12)], Color32::from_gray(byte));
@@ -96,14 +227,14 @@ fn shading_dithers_after_grading_but_before_rounding_the_premultiplied_result() 
     panel.noise_coefficient = 0.1;
     let mut style = neutral();
     let mut image = ColorImage::filled([64, 24], Color32::from_gray(127));
-    shade(&mut image, &panel, style, None).unwrap();
+    shade(&mut image, &panel, style, None, GRID).unwrap();
     // HashDither(32.5, 12.5) = -0.2593994. The premultiplied gray
     // is still 63.5, so its noisy value rounds to 60. Rounding first
     // would have given 61. The shader uses coord, not coord - in_pad.
     assert_eq!(image[(32, 12)].to_array(), [60, 60, 60, 128]);
     style.background.un_shade = 1.0;
     style.inner.tint = Color32::from_gray(127);
-    shade(&mut image, &panel, style, None).unwrap();
+    shade(&mut image, &panel, style, None, GRID).unwrap();
     // The flat-style early return in GlassShader.kt bypasses inline noise.
     assert_eq!(image[(32, 12)].to_array(), [64, 64, 64, 128]);
 }
@@ -261,7 +392,7 @@ fn transparent_rays_retry_inside_and_bilinear_taps_use_premultiplied_channels() 
     let mut image = ColorImage::filled([64, 24], Color32::TRANSPARENT);
     image[(16, 12)] = Color32::from_rgba_premultiplied(80, 0, 0, 80);
     image[(17, 12)] = Color32::from_rgba_premultiplied(0, 0, 160, 160);
-    let shader = Shader::new(&image, &request(), neutral(), None);
+    let shader = Shader::new(&image, &request(), neutral(), None, GRID);
     check(
         shader.backdrop(&image, vec2(-3.5, 8.5)),
         [1.0, 0.0, 0.0],
@@ -285,7 +416,7 @@ fn wide_disc_uses_coverage_and_keeps_local_fallback_for_an_empty_disc() {
     style.inner.tint_strength = 0.0;
     style.inner.color_mix = 1.0;
     style.blur.big = 300.0;
-    let shader = Shader::new(&image, &request(), style, None);
+    let shader = Shader::new(&image, &request(), style, None, GRID);
     assert_eq!(shader.wide_radius, vec2(32.0, 12.0));
     image[(32, 12)] = Color32::RED;
     assert!(shader.constant_tint(&image).is_none());
@@ -310,7 +441,7 @@ fn partially_collapsed_disc_tracks_the_surface_point() {
     style.inner.color_mix = 1.0;
     style.blur.big = 12.0;
     let image = ramp();
-    let shader = Shader::new(&image, &request(), style, None);
+    let shader = Shader::new(&image, &request(), style, None, GRID);
     assert!(shader.constant_tint(&image).is_none());
     close(shader.collapse, 0.25);
     // On the ramp the 25-tap average equals one lookup at the disc
@@ -347,7 +478,7 @@ fn glass_tint_and_grade_keep_the_shader_order_and_separate_luma_weights() {
     s.blend.amount = 0.57;
     s.blend.saturation = 1.34;
     s.blend.brightness = 0.06;
-    let shader = Shader::new(&ramp(), &request(), s, None);
+    let shader = Shader::new(&ramp(), &request(), s, None, GRID);
     let material = Sample {
         rgb: [0.18, 0.42, 0.8],
         alpha: 0.75,
@@ -380,23 +511,23 @@ fn density_tint_and_flat_opacity_apply_once_even_to_an_empty_backdrop() {
     s.inner.alpha = 0.5;
     let mut image = ColorImage::filled([64, 24], Color32::TRANSPARENT);
     let tint = Some(Color32::from_rgba_premultiplied(0, 0, 128, 128));
-    let shader = Shader::new(&image, &panel, s, tint);
+    let shader = Shader::new(&image, &panel, s, tint, GRID);
     close(shader.style.inner.tint_strength, 128.0 / 255.0);
     close(shader.style.edge.width, 12.0);
     close(shader.style.edge.thickness, 16.0);
     close(shader.style.edge.reflect_offset, 32.0);
     assert_eq!(shader.origin, vec2(16.0, 4.0));
     assert_eq!(shader.shape.size, vec2(32.0, 16.0));
-    let area = shade(&mut image, &panel, s, tint).unwrap();
+    let area = shade(&mut image, &panel, s, tint, GRID).unwrap();
     assert_eq!(area, Rect::from_min_max(pos2(10.0, 0.0), pos2(54.0, 24.0)));
     assert_eq!(image[(25, 10)].to_array(), [0, 0, 64, 64]);
     assert_eq!(image[(5, 5)], Color32::TRANSPARENT);
     panel.shading = false;
     let before = image.pixels.clone();
-    assert!(shade(&mut image, &panel, s, None).is_none());
+    assert!(shade(&mut image, &panel, s, None, GRID).is_none());
     assert_eq!(image.pixels, before);
     panel.shading = true;
     panel.alpha = 0.0;
-    assert!(shade(&mut image, &panel, s, None).is_none());
+    assert!(shade(&mut image, &panel, s, None, GRID).is_none());
     assert!(image.pixels.iter().all(|c| c.a() == 0));
 }

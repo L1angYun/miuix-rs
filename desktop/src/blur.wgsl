@@ -21,7 +21,7 @@ struct BlurParams {
     controls: vec4f,
     // BlurSection: blend preset, dark theme, DstIn (2 = opaque input), enabled.
     demo: vec4f,
-    // First and last sample centers of the recorded demo backdrop.
+    // First and last fully covered sample centers of the input recording.
     bounds: vec4f,
     // Glass layer or ordinary navigation tint in straight sRGB.
     // Fixed horizontal pass only: premultiplied dialog scrim.
@@ -131,12 +131,7 @@ fn material(rgb: vec3f, light: bool) -> vec3f {
 
 fn sample_scene(uv: vec2f) -> vec4f {
     var at = uv;
-    if params.kernel.w < 2.0 && params.kernel.y == 0.0 {
-        // Clamp to the outer 2x2 block centers. Individual edge texels
-        // would bias the horizontal blur compared to the vertical pass.
-        let dims = vec2f(textureDimensions(source, 0));
-        at = clamp(at, 1.0 / dims, (2.0 * ceil(dims * 0.5) - 1.0) / dims);
-    } else if params.demo.w != 0.0 {
+    if params.kernel.w < 2.0 || params.demo.w != 0.0 {
         at = clamp(at, params.bounds.xy, params.bounds.zw);
     } else if params.kernel.w == 4.0 {
         // Foreground effects may not pull neighboring controls into the blur.
@@ -352,6 +347,11 @@ fn finish(color: vec4f, xy: vec2f, mask: f32, strength: f32) -> vec4f {
     return result;
 }
 
+fn sample_recording(uv: vec2f) -> vec4f {
+    let at = clamp(uv, params.bounds.xy, params.bounds.zw);
+    return textureSampleLevel(source, bilinear, at, 0.0);
+}
+
 fn reduce_scene(v: Vertex) -> vec4f {
     let kernel = params.kernel;
     let stage = kernel.w;
@@ -378,7 +378,7 @@ fn reduce_scene(v: Vertex) -> vec4f {
                   + textureSampleLevel(source, bilinear, clamp(at + d, a, b), 0.0);
             return adjust(0.25 * c);
         }
-        return adjust(textureSampleLevel(source, bilinear, clamp(at, params.bounds.xy, params.bounds.zw), 0.0));
+        return adjust(sample_recording(at));
     }
     // Shaders.kt DOWNSAMPLE_4X_SHADER uses ±1, DOWNSAMPLE_2X_SHADER
     // uses ±0.25. The latter also handles a fractional final reduction.
@@ -393,8 +393,8 @@ fn reduce_scene(v: Vertex) -> vec4f {
         let left = 7.0 - 6.0 * t;
         let right = 1.0 + 6.0 * t;
         let center = floor(uv) + 0.5;
-        let lo = (center - (1.0 - t) / left) / extent;
-        let hi = (center + 1.0 + t / right) / extent;
+        let lo = clamp((center - (1.0 - t) / left) / extent, params.bounds.xy, params.bounds.zw);
+        let hi = clamp((center + 1.0 + t / right) / extent, params.bounds.xy, params.bounds.zw);
         let w = right * 0.125;
         let a = mix(textureSampleLevel(source, bilinear, lo, 0.0),
                     textureSampleLevel(source, bilinear, vec2f(hi.x, lo.y), 0.0), w.x);
@@ -404,10 +404,8 @@ fn reduce_scene(v: Vertex) -> vec4f {
     }
     let delta = vec2f(kernel.z) / extent;
     let flip = vec2f(delta.x, -delta.y);
-    let color = textureSampleLevel(source, bilinear, at - delta, 0.0)
-              + textureSampleLevel(source, bilinear, at + flip, 0.0)
-              + textureSampleLevel(source, bilinear, at - flip, 0.0)
-              + textureSampleLevel(source, bilinear, at + delta, 0.0);
+    let color = sample_recording(at - delta) + sample_recording(at + flip)
+              + sample_recording(at - flip) + sample_recording(at + delta);
     // Only the last recording step has non-identity color controls.
     return adjust(color * 0.25);
 }
@@ -431,14 +429,16 @@ fn foreground(v: Vertex) -> @location(0) vec4f {
     if stage == 2.0 || stage == 3.0 {
         // Every pair uses the weighted centroid of two adjacent texels,
         // including the single last tap of an odd-radius kernel.
-        let at = v.position.xy / vec2f(textureDimensions(source, 0));
+        // Repeat the last complete convolution in a partial trailing cell.
+        // Clamp the center first so even the inward taps have the right phase.
+        let uv = v.position.xy / vec2f(textureDimensions(source, 0));
+        let at = clamp(uv, params.bounds.xy, params.bounds.zw);
         var color = textureSampleLevel(source, bilinear, at, 0.0) * folded[3].z;
         for (var i = 0u; i < u32(folded[3].w); i++) {
             let packed = folded[i / 2u];
             let pair = select(packed.xy, packed.zw, (i & 1u) != 0u);
             let delta = kernel.xy * pair.x;
-            color += (textureSampleLevel(source, bilinear, at + delta, 0.0) +
-                      textureSampleLevel(source, bilinear, at - delta, 0.0)) * pair.y;
+            color += (sample_recording(at + delta) + sample_recording(at - delta)) * pair.y;
         }
         if stage == 2.0 && params.tint.a > 0.0 {
             // Constant SrcAtop commutes with the linear reduction and blur.
@@ -516,12 +516,9 @@ fn over_band(base: vec4f, layer: texture_2d<f32>, xy: vec2f, origin: vec2f, scal
 // the integer sum once and use the same nearest-byte rule as the scalar path.
 fn progressive_box_2x(position: vec2f) -> vec4f {
     let size = textureDimensions(source, 0);
-    var lo = vec2i(0);
-    var hi = vec2i(size) - vec2i(1);
-    if params.kernel.w == 0.0 {
-        lo = clamp(vec2i(floor(params.bounds.xy * vec2f(size))), lo, hi);
-        hi = clamp(vec2i(floor(params.bounds.zw * vec2f(size))), lo, hi);
-    }
+    let last = vec2i(size) - vec2i(1);
+    let lo = clamp(vec2i(floor(params.bounds.xy * vec2f(size))), vec2i(0), last);
+    let hi = clamp(vec2i(floor(params.bounds.zw * vec2f(size))), lo, last);
     let origin = vec2i(params.tint.xy) + vec2i(position) * 2;
     let a = clamp(origin, lo, hi);
     let b = clamp(origin + vec2i(1), lo, hi);
@@ -570,7 +567,9 @@ fn progressive_level(v: Vertex) -> @location(0) vec4f {
             if opacity <= 0.004 { return vec4f(0.0); }
         }
     }
-    let uv = (v.position.xy + params.tint.xy) / size;
+    // Keep the ramp in physical coordinates while starting both tap axes
+    // from the last fully covered input center at a partial trailing edge.
+    let uv = clamp((v.position.xy + params.tint.xy) / size, params.bounds.xy, params.bounds.zw);
     var color: vec4f;
     if stage == 4.0 {
         // A small 1x handoff uses a single sharp sample and an alpha ramp.
@@ -612,8 +611,13 @@ fn gaussian(v: Vertex) -> @location(0) vec4f {
     // Average each 2x2 source block with one bilinear fetch. Normalized
     // screen UVs would drift by half a texel at the center of odd extents.
     var uv = v.uv;
-    if kernel.w < 2.0 && kernel.y == 0.0 {
-        uv = v.position.xy * (2.0 / vec2f(textureDimensions(source, 0)));
+    if kernel.w < 2.0 {
+        if kernel.y == 0.0 {
+            uv = v.position.xy * (2.0 / vec2f(textureDimensions(source, 0)));
+        }
+        // Clamp the center before adding offsets in both shared passes.
+        // At an odd edge the final cell repeats a complete convolution.
+        uv = clamp(uv, params.bounds.xy, params.bounds.zw);
     }
     // The second pass for a non-glass effect writes a cropped output texture.
     if kernel.w >= 2.0 && kernel.y != 0.0 {

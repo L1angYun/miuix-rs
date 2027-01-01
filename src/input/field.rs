@@ -14,6 +14,21 @@ pub use output::TextFieldOutput;
 #[cfg(test)]
 mod tests;
 
+/// How a single-line password editor renders its value. Copy, Cut and
+/// accessibility events remain protected even while the value is visible.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextObfuscationMode {
+    /// Follow the platform policy. Desktop defaults to fully hidden text.
+    #[default]
+    System,
+    /// Draw the obfuscation character for every Unicode scalar.
+    Hidden,
+    /// Show a single newly typed character for up to 1.5 seconds.
+    RevealLastTyped,
+    /// Show the whole value, for example while a visibility button is on.
+    Visible,
+}
+
 /// The displayed text and its placement after the editor handled this pass.
 /// Positions use the widget's egui layer, including scrolling and floating
 /// label offsets. The galley is shared with the painter, with no edit history.
@@ -99,6 +114,8 @@ impl<'a> TextField<'a> {
     pub const CORNER_RADIUS: f32 = 16.;
     /// Default horizontal and vertical margins in points.
     pub const INSIDE_MARGIN: [i8; 2] = [16, 16];
+    /// Default replacement glyph in a secure text field.
+    pub const OBFUSCATION_CHARACTER: char = '\u{2022}';
 
     pub fn new(text: &'a mut String) -> Self {
         Self {
@@ -213,6 +230,20 @@ impl<'a> TextField<'a> {
     /// switches back to a regular editor instead.
     pub fn password_with_visibility(mut self, visible: bool) -> Self {
         self.editor = self.editor.password_with_visibility(visible);
+        self
+    }
+
+    /// Use single-line password editing with the selected visibility policy.
+    /// The layout callback receives the displayed text, including any reveal.
+    pub fn text_obfuscation_mode(mut self, mode: TextObfuscationMode) -> Self {
+        self.editor = self.editor.text_obfuscation_mode(mode);
+        self
+    }
+
+    /// Use single-line password editing with a custom replacement character.
+    /// The default mode is [TextObfuscationMode::System].
+    pub fn text_obfuscation_character(mut self, ch: char) -> Self {
+        self.editor = self.editor.text_obfuscation_character(ch);
         self
     }
 

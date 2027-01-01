@@ -383,6 +383,118 @@ fn read_only_preserves_focus_with_capacity_and_disabled_clears_focus() {
 }
 
 #[test]
+fn glass_fill_texture_and_focus_ring_follow_the_scope_behind_edge_actions() {
+    let texture = TextureId::User(38);
+    let fill = Color32::from_white_alpha(27);
+    let id = Id::new("scoped-field");
+    for secure in [false, true] {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        ctx.set_pixels_per_point(1.75);
+        let mut text = "123".to_owned();
+        for smooth in [true, false, true] {
+            let corners = Squircle::new(smooth);
+            let mut rect = Rect::NOTHING;
+            let output = frame(&ctx, vec![], |ui| {
+                corners.scope(ui, |ui| {
+                    ui.memory_mut(|m| m.request_focus(id));
+                    let action = |ui: &mut Ui| {
+                        let (area, _) = ui.allocate_exact_size(vec2(40., 32.), Sense::click());
+                        ui.painter().rect_filled(area, 0., Color32::RED);
+                    };
+                    let field = if secure {
+                        ui.add(
+                            crate::GlassSecureTextField::new(&mut text)
+                                .id(id)
+                                .width(164.)
+                                .backdrop_texture(texture)
+                                .background_color(fill)
+                                .trailing_content(action),
+                        )
+                    } else {
+                        ui.add(
+                            GlassTextField::new(&mut text)
+                                .id(id)
+                                .width(164.)
+                                .backdrop_texture(texture)
+                                .background_color(fill)
+                                .trailing_content(action),
+                        )
+                    };
+                    assert!(field.has_focus());
+                    rect = field.rect;
+                });
+            });
+            let path = corners.points(rect, GlassTextField::CORNER_RADIUS);
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            let expected = crate::material::backdrop(&painter, &path, texture, 1.).unwrap();
+            let mut order = Vec::new();
+            for entry in &output.shapes {
+                match &entry.shape {
+                    Shape::Mesh(mesh) if mesh.texture_id == texture => {
+                        assert_eq!(mesh.vertices, expected.vertices);
+                        assert_eq!(mesh.indices, expected.indices);
+                        order.push("texture");
+                    }
+                    Shape::Path(p) if p.fill == fill => {
+                        assert_eq!(p.points, path);
+                        order.push("tint");
+                    }
+                    Shape::Path(p) if p.stroke.width == 2. => {
+                        if smooth {
+                            assert_eq!(p.stroke.kind, egui::StrokeKind::Inside);
+                            assert_eq!(p.points, path);
+                        } else {
+                            assert_eq!(p.stroke.kind, egui::StrokeKind::Middle);
+                            assert_eq!(
+                                p.points,
+                                corners.points(rect.shrink(1.), GlassTextField::CORNER_RADIUS - 1.)
+                            );
+                        }
+                        order.push("focus");
+                    }
+                    Shape::Rect(r) if r.fill == Color32::RED => {
+                        assert_eq!(r.rect.right(), rect.right());
+                        order.push("action");
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(order, ["texture", "tint", "focus", "action"]);
+        }
+    }
+}
+
+#[test]
+fn empty_conditional_slots_still_replace_padding_on_their_logical_side() {
+    for rtl in [false, true] {
+        let ctx = Context::default();
+        for leading in [false, true] {
+            let _ = frame(&ctx, vec![], |ui| {
+                let builder = UiBuilder::new().ui_stack_info(crate::menus::direction_info(rtl));
+                ui.scope_builder(builder, |ui| {
+                    let mut text = "7".to_owned();
+                    let mut viewport = Rect::NOTHING;
+                    let field = crate::GlassSecureTextField::new(&mut text)
+                        .inside_margin(15, 16)
+                        .on_text_layout(|layout| viewport = layout.text_clip_rect);
+                    let rect = ui
+                        .add(if leading {
+                            field.leading_content(|_| {})
+                        } else {
+                            field.trailing_content(|_| {})
+                        })
+                        .rect;
+                    let left = leading != rtl;
+                    assert_eq!(viewport.left() - rect.left(), if left { 0. } else { 15. });
+                    assert_eq!(rect.right() - viewport.right(), if left { 15. } else { 0. });
+                });
+            });
+        }
+    }
+}
+
+#[test]
 fn actions_claim_only_measured_width_and_get_their_own_clicks() {
     let ctx = Context::default();
     let id = Id::new("action");

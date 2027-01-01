@@ -3,14 +3,13 @@
 //
 // Rust adaptation of GlassTextField.kt and basic/TextField.kt.
 
-use super::{available_width, outline};
+use super::available_width;
 use crate::controls::reading_rtl;
 use crate::glass_search::hint;
 use crate::input::transform::{self, EditCheck};
 use crate::input::{TextField, TextFieldLayout, TextFieldOutput};
 use crate::{
-    Colors, GlassSurface, Palette, Symbol,
-    geometry::squircle_shape,
+    Colors, Squircle, Symbol, TextObfuscationMode,
     motion::target_spring,
     typography::{TextStyle, TextStyles, paint_galley, uses_platform_metrics},
 };
@@ -20,10 +19,7 @@ use egui::{
     Stroke, TextBuffer, TextEdit, TextureId, Ui, UiBuilder, Vec2, Widget, cache::FramePublisher,
     pos2, scroll_area::ScrollBarVisibility, text::CCursorRange, text_edit::TextEditState, vec2,
 };
-use std::{
-    hash::{BuildHasher, RandomState},
-    sync::Arc,
-};
+use std::sync::Arc;
 
 mod formatted;
 
@@ -60,8 +56,8 @@ pub struct GlassTextField<'a> {
     formatter: Option<Formatter<'a>>,
     done: bool,
     action: Option<Box<dyn FnOnce() + 'a>>,
-    password: bool,
-    reveal_password: bool,
+    obfuscation: Option<TextObfuscationMode>,
+    mask: char,
     read_only: bool,
     limit: usize,
     reject_limit: Option<usize>,
@@ -106,8 +102,8 @@ impl<'a> GlassTextField<'a> {
             formatter: None,
             done: false,
             action: None,
-            password: false,
-            reveal_password: false,
+            obfuscation: None,
+            mask: TextField::OBFUSCATION_CHARACTER,
             read_only: false,
             limit: usize::MAX,
             reject_limit: None,
@@ -179,6 +175,12 @@ impl<'a> GlassTextField<'a> {
     pub fn label(mut self, label: &'a str) -> Self {
         self.label = label;
         self.placeholder = false;
+        self
+    }
+
+    /// Keep the label in the empty field instead of floating it above input.
+    pub fn use_label_as_placeholder(mut self, placeholder: bool) -> Self {
+        self.placeholder = placeholder;
         self
     }
 
@@ -270,17 +272,31 @@ impl<'a> GlassTextField<'a> {
 
     /// Mask the text and use the single-line editor's password protections.
     pub fn password(mut self, enabled: bool) -> Self {
-        self.password = enabled;
-        self.reveal_password = false;
+        self.obfuscation = enabled.then_some(TextObfuscationMode::Hidden);
         self
     }
 
     /// Enable password editing with a separate visibility toggle. The
     /// layout callback sees the displayed characters while revealed.
     /// See [TextField::password_with_visibility].
-    pub fn password_with_visibility(mut self, visible: bool) -> Self {
-        self.password = true;
-        self.reveal_password = visible;
+    pub fn password_with_visibility(self, visible: bool) -> Self {
+        self.text_obfuscation_mode(if visible {
+            TextObfuscationMode::Visible
+        } else {
+            TextObfuscationMode::Hidden
+        })
+    }
+
+    /// Use single-line password editing with the selected visibility policy.
+    pub fn text_obfuscation_mode(mut self, mode: TextObfuscationMode) -> Self {
+        self.obfuscation = Some(mode);
+        self
+    }
+
+    /// Use single-line password editing with a custom replacement character.
+    pub fn text_obfuscation_character(mut self, ch: char) -> Self {
+        self.obfuscation.get_or_insert(TextObfuscationMode::System);
+        self.mask = ch;
         self
     }
 
@@ -711,77 +727,6 @@ fn paint_title(
     });
 }
 
-// TextEdit records the source text even in password mode. Cloning its
-// state shares the undo stack, so a later ordinary field using the same id
-// or the caller's state could otherwise restore a password with Undo.
-struct PasswordSession {
-    editor: TextEditState,
-    value: PasswordValueKey,
-}
-
-// The native undoer already owns the history. Its public getter clones all
-// snapshots, so use a short-lived cache key to detect model replacements
-// without retaining another plaintext copy. This is only for cache identity.
-#[derive(Clone)]
-struct PasswordValueKey {
-    bytes: usize,
-    tags: [(RandomState, u64); 2],
-}
-
-impl PasswordValueKey {
-    fn new(value: &str) -> Self {
-        Self {
-            bytes: value.len(),
-            tags: std::array::from_fn(|_| {
-                let state = RandomState::new();
-                let tag = state.hash_one(value);
-                (state, tag)
-            }),
-        }
-    }
-
-    fn matches(&self, value: &str) -> bool {
-        self.bytes == value.len()
-            && self
-                .tags
-                .iter()
-                .all(|(state, tag)| state.hash_one(value) == *tag)
-    }
-}
-
-type PasswordSessions = FramePublisher<Id, PasswordSession>;
-
-fn open_password_session(
-    ui: &Ui,
-    id: Id,
-    scope: Id,
-    external: Option<&TextEditState>,
-    value: &str,
-) -> (TextEditState, Option<PasswordValueKey>) {
-    let public = external
-        .cloned()
-        .or_else(|| TextEdit::load_state(ui.ctx(), id))
-        .unwrap_or_default();
-    // A native blur and refocus can arrive together, leaving both the
-    // viewport and the same editor focused by the time we handle events.
-    let blurred = ui.input(|i| !i.focused || i.events.contains(&egui::Event::WindowFocused(false)));
-    let (mut editor, previous) = ui
-        .memory_mut(|m| {
-            if blurred || !m.has_focus(id) {
-                return None;
-            }
-            m.caches
-                .cache::<PasswordSessions>()
-                .get(&scope)
-                .filter(|session| session.value.matches(value))
-                .map(|session| (session.editor.clone(), Some(session.value.clone())))
-        })
-        .unwrap_or_default();
-    editor.cursor = public.cursor;
-    TextEdit::store_state(ui.ctx(), id, editor);
-    (public, previous)
-}
-
 impl Widget for GlassTextField<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         let c = Colors::of(ui);
@@ -799,7 +744,8 @@ impl Widget for GlassTextField<'_> {
         // and the editor may wrap differently and map the entire text twice.
         let requested = self.width.filter(|_| !ui.layout().horizontal_justify());
         let width = available_width(ui, requested).round_ui();
-        let single = self.single || self.password;
+        let password = self.obfuscation.is_some();
+        let single = self.single || password;
         let max_lines = if single { 1 } else { self.lines[1] };
         let min_lines = self.lines[0].min(max_lines);
         let bounded = !single && max_lines < usize::MAX;
@@ -818,7 +764,7 @@ impl Widget for GlassTextField<'_> {
         };
         // Passwords and transformed buffers retain their own glyph mapping.
         let paragraph = desktop_style
-            .filter(|_| !self.password && self.display.is_none() && self.formatter.is_none());
+            .filter(|_| !password && self.display.is_none() && self.formatter.is_none());
         let font_height = ui.fonts(|fonts| fonts.row_height(&font));
         // epaint rounds each row individually to the physical pixel grid.
         let line_height = custom_height
@@ -831,9 +777,12 @@ impl Widget for GlassTextField<'_> {
             .unwrap_or_else(|| ui.next_auto_id().with("glass_edit"));
         // Only custom slots can paint before we know the outer height.
         // Ordinary fields need no empty draw commands in a clipped list.
-        let custom = self.leading_slot.is_some() || self.trailing_slot.is_some();
-        let layer = custom.then(|| ui.painter().add(Shape::Noop));
+        let leading_slot = self.leading_slot.is_some();
+        let trailing_slot = self.trailing_slot.is_some();
+        let custom = leading_slot || trailing_slot;
         let backdrop = (custom && self.texture.is_some()).then(|| ui.painter().add(Shape::Noop));
+        let fill = custom.then(|| ui.painter().add(Shape::Noop));
+        let border = custom.then(|| ui.painter().add(Shape::Noop));
         let suffix = self.suffix.map(|text| {
             ui.painter()
                 .layout_no_wrap(text.into(), font.clone(), c.on_surface_variant_actions)
@@ -864,7 +813,7 @@ impl Widget for GlassTextField<'_> {
             .align_size_within_rect(vec2(width, previous), available);
         let room = (width - EDITOR_MIN).max(0.);
         let rtl = reading_rtl(ui);
-        let has_start = self.leading.is_some() || self.leading_slot.is_some();
+        let has_start = self.leading.is_some() || leading_slot;
         let reserve = if has_start && room >= ICON * 2. {
             ICON
         } else {
@@ -903,24 +852,36 @@ impl Widget for GlassTextField<'_> {
             start = Vec2::splat(ICON);
         }
         let (left, right) = if rtl { (end, start) } else { (start, end) };
-        let sides = i8::from(left.x == 0.) + i8::from(right.x == 0.);
+        // TextFieldChrome removes padding for a supplied composable, even
+        // when its conditional action emits nothing on the current pass.
+        let pad_start = !leading_slot && start.x == 0.;
+        let pad_end = !trailing_slot && end.x == 0.;
+        let sides = i8::from(pad_start) + i8::from(pad_end);
         let pad = horizontal.min(((remaining - start.x).max(0.) / f32::from(sides.max(1))) as i8);
+        let (pad_left, pad_right) = if rtl {
+            (pad_end, pad_start)
+        } else {
+            (pad_start, pad_end)
+        };
         let mut margin = Margin {
-            left: if left.x == 0. { pad } else { 0 },
-            right: if right.x == 0. { pad } else { 0 },
+            left: if pad_left { pad } else { 0 },
+            right: if pad_right { pad } else { 0 },
             top: 0,
             bottom: 0,
         };
         let text_width = (width - left.x - right.x - margin.sum().x).max(EDITOR_MIN);
         transform::activate_editor(ui.ctx(), id);
         let scope = crate::list_popup::viewport_key(ui.ctx(), id);
-        let public_state = if self.password {
-            Some(open_password_session(
+        let can_edit = enabled && !self.read_only;
+        let session = if let Some(mode) = self.obfuscation {
+            Some(transform::PasswordSession::open(
                 ui,
                 id,
-                scope,
                 self.state.as_deref(),
                 self.text,
+                mode,
+                self.mask,
+                can_edit,
             ))
         } else {
             if let Some(state) = self.state.as_deref() {
@@ -928,14 +889,13 @@ impl Widget for GlassTextField<'_> {
             }
             None
         };
-        let can_edit = enabled && !self.read_only;
         let mut preview =
-            transform::preview_with_mode(ui, id, self.text, can_edit, single, self.password);
+            transform::preview_with_mode(ui, id, self.text, can_edit, single, password);
         let visible = preview
             .as_ref()
             .map_or(self.text.as_str(), |p| p.text.as_str());
-        let map = self.display.as_deref().filter(|_| !self.password);
-        let formatter = self.formatter.as_deref().filter(|_| !self.password);
+        let map = self.display.as_deref().filter(|_| !password);
+        let formatter = self.formatter.as_deref().filter(|_| !password);
         let layout = |ui: &Ui, value: &str, width: f32| {
             if let Some(style) = paragraph {
                 // Reuse the paragraph advances and soft breaks for both
@@ -967,13 +927,8 @@ impl Widget for GlassTextField<'_> {
             });
             let (text, offsets) = if let Some((text, offsets)) = formatted {
                 (text, Some(offsets))
-            } else if self.password && !self.reveal_password {
-                let mask = std::iter::repeat_n(
-                    egui::epaint::text::PASSWORD_REPLACEMENT_CHAR,
-                    value.chars().count(),
-                )
-                .collect();
-                (mask, None)
+            } else if let Some(session) = &session {
+                (session.display(value), None)
             } else {
                 (displayed(value, map), None)
             };
@@ -1048,7 +1003,7 @@ impl Widget for GlassTextField<'_> {
         if !enabled {
             ui.memory_mut(|m| m.surrender_focus(id));
         }
-        if paint {
+        let chrome = paint.then(|| {
             let add = |slot, shape| {
                 if let Some(index) = slot {
                     ui.painter().set(index, shape);
@@ -1056,22 +1011,23 @@ impl Widget for GlassTextField<'_> {
                     ui.painter().add(shape);
                 }
             };
-            if let Some(texture) = self.texture {
-                add(
-                    layer,
-                    GlassSurface::new()
-                        .backdrop_texture(texture)
-                        .corner_radius(self.radius)
-                        .shadow(false)
-                        .stroke(false)
-                        .popup_face(ui.painter(), Palette::of(ui), rect),
-                );
+            let corners = Squircle::of(ui);
+            let path = corners.points(rect, self.radius);
+            if path.len() >= 3 {
+                if let Some(texture) = self.texture
+                    && let Some(mesh) = crate::material::backdrop(ui.painter(), &path, texture, 1.)
+                {
+                    add(backdrop, Shape::mesh(mesh));
+                }
+                add(fill, Shape::convex_polygon(path, background, Stroke::NONE));
             }
-            add(
-                backdrop.or(layer),
-                squircle_shape(rect, self.radius, background),
-            );
-        }
+            // The deferred border draws before drawContent(), including
+            // edge actions. Its focus target is only known after editing.
+            (
+                corners,
+                border.unwrap_or_else(|| ui.painter().add(Shape::Noop)),
+            )
+        });
         let painter = ui.painter_at(rect);
         if paint
             && let Some(galley) = suffix
@@ -1160,7 +1116,7 @@ impl Widget for GlassTextField<'_> {
                 self.text,
                 transform::Rules {
                     read_only: self.read_only,
-                    password: self.password,
+                    password,
                     pending: preview.is_some(),
                     margin,
                     single,
@@ -1184,6 +1140,10 @@ impl Widget for GlassTextField<'_> {
             None
         };
         let composing = preview.is_some();
+        let submit = batch.as_ref().is_some_and(|b| b.submit);
+        if let Some(session) = &session {
+            session.prepare(ui, id, self.text, composing, submit);
+        }
         let mut borrowed;
         let mut editable;
         let buffer: &mut dyn TextBuffer = if self.read_only {
@@ -1196,6 +1156,7 @@ impl Widget for GlassTextField<'_> {
             &mut editable
         };
         let mut display = None;
+        let mut password_layout = None;
         let mut layouter = |ui: &Ui, text: &dyn TextBuffer, width: f32| {
             // TextEdit lays out the initial buffer first and invokes us again
             // for every accepted edit. A scroll area can change the wrap width.
@@ -1204,7 +1165,14 @@ impl Widget for GlassTextField<'_> {
                 .filter(|_| single || width == text_width)
                 .unwrap_or_else(|| layout(ui, text.as_str(), width));
             display = result.display;
-            result.editor
+            if let Some(session) = &session {
+                if self.on_layout.is_some() {
+                    password_layout = Some(result.editor.clone());
+                }
+                session.for_editor(result.editor)
+            } else {
+                result.editor
+            }
         };
         let mut edit = if single {
             TextEdit::singleline(buffer)
@@ -1217,7 +1185,7 @@ impl Widget for GlassTextField<'_> {
         .frame(false)
         .horizontal_align(if rtl { Align::Max } else { Align::Min })
         .interactive(enabled)
-        .password(self.password)
+        .password(password)
         .font(font.clone())
         .margin(margin)
         .text_color(ink)
@@ -1281,7 +1249,7 @@ impl Widget for GlassTextField<'_> {
         // masked widget events. Only the rendered glyphs change on reveal.
         if !single
             || paragraph.is_some()
-            || self.reveal_password
+            || password
             || map.is_some()
             || formatter.is_some()
             || custom_height.is_some()
@@ -1359,7 +1327,6 @@ impl Widget for GlassTextField<'_> {
         if !composing {
             transform::remember_offset(ui, id, out.galley_pos.x - out.text_clip_rect.left());
         }
-        let submit = batch.as_ref().is_some_and(|b| b.submit);
         if let Some(batch) = batch {
             ui.input_mut(|input| input.events = batch.original);
         }
@@ -1370,13 +1337,9 @@ impl Widget for GlassTextField<'_> {
             hint::hide(&child, decoration);
         }
         let mut state = preview.map_or(out.state, |preview| preview.state);
-        let mut private = None;
-        if let Some((mut public, previous)) = public_state {
-            public.cursor = state.cursor;
-            private = Some((state, previous));
-            state = public;
-        }
-        if composing || self.password {
+        if let Some(session) = session {
+            state = session.finish(ui, id, self.text, state, out.response.has_focus());
+        } else if composing {
             TextEdit::store_state(ui.ctx(), id, state.clone());
         }
         if let Some(external) = self.state {
@@ -1464,22 +1427,27 @@ impl Widget for GlassTextField<'_> {
                 response.surrender_focus();
             }
             if !response.has_focus() {
+                if password {
+                    // A custom keyboard action can also move focus.
+                    transform::PasswordSession::forget(ui, id);
+                }
                 ui.output_mut(|o| o.ime = None);
                 ui.ctx().request_repaint();
             }
         }
-        // Done and custom keyboard actions can release focus. Only publish
-        // history after those actions, even if the same id reopens next frame.
-        if let Some((editor, previous)) = private
-            && can_edit
-            && response.has_focus()
-        {
-            let value = previous
-                .filter(|_| !response.changed())
-                .unwrap_or_else(|| PasswordValueKey::new(self.text));
-            let session = PasswordSession { editor, value };
-            ui.memory_mut(|m| m.caches.cache::<PasswordSessions>().set(scope, session));
-        }
+        crate::input::autofill::paint(
+            ui,
+            &response,
+            rect,
+            out.text_clip_rect
+                .intersect(edit_rect)
+                .translate(translation),
+            (self.text.as_str(), &out.galley),
+            out.galley_pos + delta,
+            crate::input::autofill::Field::Boxed {
+                floating: has_label && filled,
+            },
+        );
         if let Some(callback) = self.on_layout {
             let galley_pos = out.galley_pos + delta;
             let cursor_range = out.cursor_range.filter(|_| response.has_focus());
@@ -1492,7 +1460,7 @@ impl Widget for GlassTextField<'_> {
                 .translate(galley_pos.to_vec2())
             });
             callback(TextFieldLayout {
-                galley: out.galley,
+                galley: password_layout.unwrap_or(out.galley),
                 galley_pos,
                 text_clip_rect: out
                     .text_clip_rect
@@ -1507,9 +1475,9 @@ impl Widget for GlassTextField<'_> {
         }
         // Keep TextEdit and its IME output alive while scrolled away. Hidden
         // decoration must not paint a label or run its focus/label springs.
-        if !paint {
+        let Some((corners, border)) = chrome else {
             return response;
-        }
+        };
         if let Some(title) = title {
             let up = decoration_progress(ui, id.with("label"), filled);
             let scale = egui::lerp(1.0..=FLOATING / FONT, up);
@@ -1535,13 +1503,22 @@ impl Widget for GlassTextField<'_> {
             id.with("focus"),
             enabled && !awaiting_tap && response.has_focus(),
         );
-        if focus > 0. {
-            outline(
-                &painter,
-                rect,
-                self.radius,
-                Stroke::new(2. * focus, crate::nav::mix_oklab(background, accent, focus)),
-            );
+        let width = 2. * focus;
+        if width > 0. && width < rect.size().min_elem() {
+            let color = crate::nav::mix_oklab(background, accent, focus);
+            // SquircleBorder masks the stroke to the same outer contour
+            // as the fill. Its circular fallback uses an inset centreline.
+            let mut stroke = egui::epaint::PathStroke::new(width, color);
+            let path = if corners.enabled() && self.radius > 0. {
+                stroke = stroke.inside();
+                corners.points(rect, self.radius)
+            } else {
+                let inset = width * 0.5;
+                corners.points(rect.shrink(inset), (self.radius - inset).max(0.))
+            };
+            if path.len() >= 3 && color.a() > 0 {
+                painter.set(border, Shape::closed_line(path, stroke));
+            }
         }
         response
     }

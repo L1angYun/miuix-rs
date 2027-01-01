@@ -11,6 +11,8 @@ use egui::{
 };
 use std::time::Duration;
 
+mod wheel;
+
 pub const PAGER_STIFFNESS: f32 = 322.2;
 const DECAY: f32 = 32.31 / 2.;
 const FLING_THRESHOLD: f32 = 400.; // logical points / second
@@ -36,6 +38,7 @@ struct Wheel {
     last: f64,
     history: GestureVelocity,
     single_velocity: f32,
+    smooth: bool,
     from: f32,
     to: f32,
     duration: f64,
@@ -53,7 +56,7 @@ pub struct PagerState {
     drag: Option<Drag>,
     cross_axis_starts: usize,
     wheel: Option<Wheel>,
-    wheel_tail: bool,
+    wheel_tail: [bool; 2],
     viewport: Option<(Vec2, f32, usize)>,
     frame: Option<u64>,
     requested: Option<usize>,
@@ -73,7 +76,7 @@ impl PagerState {
             drag: None,
             cross_axis_starts: 0,
             wheel: None,
-            wheel_tail: false,
+            wheel_tail: [false; 2],
             viewport: None,
             frame: None,
             requested: None,
@@ -393,8 +396,18 @@ impl PagerState {
         true
     }
 
-    fn scroll(&mut self, input: &mut InputState, viewport: Rect, last: usize) {
-        let width = viewport.width();
+    fn scroll(
+        &mut self,
+        input: &mut InputState,
+        viewport: Rect,
+        last: usize,
+        os: egui::os::OperatingSystem,
+        options: &egui::InputOptions,
+    ) {
+        let density = input.pixels_per_point();
+        // Compose supplies the pager's measured IntSize, not the host window.
+        let bounds = (viewport.size() * density).round();
+        let width = bounds.x.max(1.) / density;
         let now = input.time;
         // The desktop adapter forwards precise PixelDelta as Point and
         // notched LineDelta as Line. Neither egui event includes PanEnd.
@@ -404,18 +417,18 @@ impl PagerState {
                 self.position = egui::lerp(wheel.from..=wheel.to, t);
             }
             if now >= wheel.last + WHEEL_TIMEOUT.max(wheel.duration) {
-                let speed = wheel.history.velocity().unwrap_or(wheel.single_velocity);
+                let speed = wheel
+                    .history
+                    .velocity()
+                    .filter(|v| *v != 0.)
+                    .unwrap_or(wheel.single_velocity);
                 self.wheel = None;
                 self.release(speed, width);
             }
         }
-        // egui already normalizes units and projects Shift+wheel onto x.
-        let delta = input.raw_scroll_delta;
-        if delta.x.abs() <= delta.y.abs()
-            // PagerNonTouchScroll.isLowScrollingDelta tests the summed
-            // physical displacement. Noise must not restart the wheel timer.
-            || delta.x.abs() * input.pixels_per_point() < 0.5
-            || !delta.is_finite()
+        // Never replay events after another pager has claimed this axis.
+        if input.raw_scroll_delta.x == 0.
+            || !input.raw_scroll_delta.is_finite()
             || input.pointer.any_down()
             || !input
                 .pointer
@@ -424,23 +437,12 @@ impl PagerState {
         {
             return;
         }
-        let mut smooth = false;
-        let mut notch = false;
-        for event in &input.events {
-            if let Event::MouseWheel {
-                unit,
-                modifiers,
-                delta,
-            } = event
-            {
-                if modifiers.command || modifiers.ctrl {
-                    return;
-                }
-                smooth |= *unit != MouseWheelUnit::Point;
-                notch |= *unit == MouseWheelUnit::Line && delta.abs().max_elem() >= 1.;
-            }
-        }
+        let Some(delta) = wheel::project(input, bounds, os, options) else {
+            return;
+        };
         let dx = self.direction() * delta.x;
+        // A wheel animation keeps the first packet's precision classification.
+        let smooth = self.wheel.as_ref().map_or(delta.smooth, |w| w.smooth);
         let base = self.wheel.as_ref().map_or(self.position, |w| w.to);
         let next = (base + dx / width).clamp(0., last as f32);
         if next == self.position && self.wheel.is_none() {
@@ -462,6 +464,7 @@ impl PagerState {
             last: now,
             history: GestureVelocity::default(),
             single_velocity: 0.,
+            smooth,
             from: self.position,
             to: next,
             duration,
@@ -471,36 +474,42 @@ impl PagerState {
         wheel.to = next;
         wheel.duration = duration;
         wheel.history.add(now, next * width);
-        // A single wheel tick has no inter-event velocity. Model a 100ms
-        // scroll, allowing a full line notch to advance even on small screens.
-        wheel.single_velocity = dx.signum()
-            * if notch {
-                1000.
-            } else {
-                (delta.x.abs() / 0.1).min(1000.)
-            };
-        // The pager has already applied the full horizontal distance. egui
-        // can keep emitting part of it after the wheel gesture has settled.
-        self.wheel_tail = smooth || input.smooth_scroll_delta.x != delta.x;
-        input.raw_scroll_delta.x = 0.;
-        input.smooth_scroll_delta.x = 0.;
+        // PagerNonTouchScroll uses the projected travel over 100 ms, capped
+        // at 1 dp/ms. A single line need not reach the fling threshold.
+        wheel.single_velocity = (dx / WHEEL_MAX_DURATION as f32).clamp(-1000., 1000.);
+        // A diagonal event belongs to one axis only. Keep independent
+        // vertical input for the child even if it arrived in the same batch.
+        for axis in 0..=usize::from(delta.diagonal) {
+            self.wheel_tail[axis] =
+                delta.smooth || input.smooth_scroll_delta[axis] != input.raw_scroll_delta[axis];
+            input.raw_scroll_delta[axis] = 0.;
+            input.smooth_scroll_delta[axis] = 0.;
+        }
     }
 
     fn consume_wheel_tail(&mut self, ctx: &Context) {
-        self.wheel_tail = ctx.input_mut(|input| {
-            // Give fresh input to the normal hit test, even if another pager
-            // already took its raw delta. Leave vertical scrolling alone.
-            if input.raw_scroll_delta.x != 0.
-                || input.events.iter().any(|event| {
-                    matches!(event, Event::MouseWheel { delta, modifiers, .. }
-                        if delta.x != 0. || modifiers.shift)
-                })
-            {
-                return false;
+        let options = ctx.options(|o| o.input_options);
+        ctx.input_mut(|input| {
+            for (axis, tail) in self.wheel_tail.iter_mut().enumerate() {
+                if !*tail {
+                    continue;
+                }
+                // Fresh input must pass through normal hit testing, even if
+                // another pager has already consumed its raw delta.
+                if input.raw_scroll_delta[axis] != 0.
+                    || input.events.iter().any(|event| {
+                        matches!(event, Event::MouseWheel { delta, modifiers, .. }
+                            if wheel::axes(*delta, *modifiers, &options)[axis] != 0.)
+                    })
+                {
+                    *tail = false;
+                    continue;
+                }
+                // A discarded layout can have a zero sample before another
+                // residual arrives on the next frame.
+                *tail = std::mem::take(&mut input.smooth_scroll_delta[axis]) != 0.
+                    || input.stable_dt == 0.;
             }
-            // A discarded pass with no elapsed time can have a zero sample
-            // even though a remainder will still arrive on the next frame.
-            std::mem::take(&mut input.smooth_scroll_delta.x) != 0. || input.stable_dt == 0.
         });
     }
 
@@ -591,7 +600,9 @@ impl PagerState {
             self.cancel_input(viewport.width());
             return;
         }
-        let slop = ctx.options(|o| o.input_options.max_click_dist).max(0.);
+        let options = ctx.options(|o| o.input_options);
+        let slop = options.max_click_dist.max(0.);
+        let os = ctx.os();
         // Raw touch events have no consumed flag in egui. Share ownership
         // only for this viewport and frame, so an outer pager updated first
         // can take over a contact without stealing unrelated touches.
@@ -640,7 +651,7 @@ impl PagerState {
                 }
             }
             if self.drag.is_none() {
-                self.scroll(i, viewport, last);
+                self.scroll(i, viewport, last, os, &options);
             }
         });
         if !consumed.is_empty() {
@@ -744,9 +755,11 @@ impl PagerState {
         self.select(selected.min(last));
         self.position = self.position.min(last as f32);
         let frame = ctx.cumulative_frame_nr();
-        if self.wheel_tail && (self.frame != Some(frame) || ctx.current_pass_index() > 0) {
+        if self.wheel_tail != [false; 2]
+            && (self.frame != Some(frame) || ctx.current_pass_index() > 0)
+        {
             if self.frame.is_some_and(|last| frame.wrapping_sub(last) > 1) {
-                self.wheel_tail = false;
+                self.wheel_tail = [false; 2];
             } else {
                 self.consume_wheel_tail(ctx);
             }
@@ -815,6 +828,7 @@ mod tests {
     use egui::{Id, Modifiers, RawInput, Sense, Vec2, pos2, vec2};
 
     mod contracts;
+    mod projection;
     mod selection;
 
     struct Scene {
@@ -947,6 +961,7 @@ mod tests {
     #[test]
     fn trackpad_and_shift_wheel_settle_once_and_leave_vertical_scroll_alone() {
         let mut scene = Scene::new();
+        scene.ctx.set_os(egui::os::OperatingSystem::Windows);
         let pad = |x, y| wheel(vec2(x, y), MouseWheelUnit::Point, Modifiers::NONE);
         scene.frame(0., pad(-2., -70.));
         assert_eq!(scene.pager.position(), 1.);
@@ -960,7 +975,8 @@ mod tests {
         assert_eq!(scene.frame(1., vec![]), 2);
         scene.frame(
             1.1,
-            wheel(vec2(0., 1.), MouseWheelUnit::Line, Modifiers::SHIFT),
+            // A three-line Windows notch travels 60 points on this page.
+            wheel(vec2(0., 3.), MouseWheelUnit::Line, Modifiers::SHIFT),
         );
         assert_eq!(scene.frame(1.2, vec![]), 1);
     }

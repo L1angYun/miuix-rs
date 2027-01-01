@@ -11,6 +11,9 @@ use egui::{
 };
 use std::cell::Cell;
 
+mod options;
+mod secure;
+
 // Inspect the event pass and final painting. A layout retry must not repeat edits.
 fn frame<const N: usize>(
     ctx: &Context,
@@ -376,6 +379,7 @@ fn keyboard_hints_follow_reverse_next_and_only_the_final_pass_reaches_the_host()
         let first = ui.add(
             TextFieldPreference::new("Prefix", &mut value)
                 .id(prefix)
+                .auto_correct_enabled(true)
                 .keyboard_options(options),
         );
         let second = ui.add(
@@ -386,10 +390,27 @@ fn keyboard_hints_follow_reverse_next_and_only_the_final_pass_reaches_the_host()
         );
         assert!(first.has_focus() && !second.has_focus());
         assert_eq!(PreferenceKeyboardOptions::focused(ui.ctx()), Some(options));
+        assert_eq!(
+            PreferenceKeyboardOptions::focused_auto_correct_enabled(ui.ctx()),
+            Some(true)
+        );
+        assert_eq!(
+            PreferenceKeyboardOptions::focused_is_password(ui.ctx()),
+            Some(false)
+        );
         [first, second]
     });
     assert!(out.platform_output.ime.is_some());
     assert_eq!(host(), Some(options));
+    let viewport = egui::ViewportId::ROOT;
+    assert_eq!(
+        PreferenceKeyboardOptions::auto_correct_enabled_after_run(&ctx, viewport),
+        Some(true)
+    );
+    assert_eq!(
+        PreferenceKeyboardOptions::is_password_after_run(&ctx, viewport),
+        Some(false)
+    );
 
     // A retry may replace an editable field with selectable, read-only text.
     // The first pass's keyboard request must not escape with the final layout.
@@ -410,6 +431,14 @@ fn keyboard_hints_follow_reverse_next_and_only_the_final_pass_reaches_the_host()
     assert_eq!(value, "2a");
     assert_eq!(ctx.memory(|m| m.focused()), Some(prefix));
     assert_eq!(host(), None);
+    assert_eq!(
+        PreferenceKeyboardOptions::auto_correct_enabled_after_run(&ctx, viewport),
+        None
+    );
+    assert_eq!(
+        PreferenceKeyboardOptions::is_password_after_run(&ctx, viewport),
+        None
+    );
 }
 
 #[test]

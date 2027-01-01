@@ -1814,8 +1814,7 @@ mod tests {
         ctx.set_visuals(egui::Visuals::light());
         ctx.style_mut(|style| style.animation_time = 0.);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(320., 240.));
-        let mut open = true;
-        let mut render = |color, dim| -> Result<Vec<u8>> {
+        let mut render = |color, dim, mut open| -> Result<Vec<u8>> {
             let output = ctx.run(
                 egui::RawInput {
                     screen_rect: Some(screen),
@@ -1840,10 +1839,16 @@ mod tests {
             gpu.readback([320, 240], &ctx, output)
         };
         let base = Color32::from_rgb(160, 120, 80);
-        render(base, false)?;
-        let clear = render(base, false)?;
-        let dimmed = render(base, true)?;
-        let expected = render(Color32::from_rgb(96, 72, 48), false)?;
+        // DialogContentLayout starts dimProgress only on a show transition
+        // that enabled dimming. A later flag change cannot launch that job.
+        render(base, false, true)?;
+        let clear = render(base, false, true)?;
+        let late = render(base, true, true)?;
+        assert_eq!(clear, late);
+        render(base, true, false)?;
+        render(base, true, true)?;
+        let dimmed = render(base, true, true)?;
+        let expected = render(Color32::from_rgb(96, 72, 48), false, true)?;
         let center = (120 * 320 + 160) * 4;
         assert_ne!(dimmed[center], clear[center]);
         for i in center..center + 4 {
@@ -1901,8 +1906,9 @@ mod tests {
             );
             gpu.readback([320, 240], &ctx, output)
         };
-        // The first pass sizes the modal.
-        render(false, false)?;
+        // Start with the dim job enabled when sizing the modal. Its
+        // progress remains at rest while the scrim is temporarily hidden.
+        render(true, false)?;
         let clear = render(false, false)?;
         let dim = render(true, false)?;
         render(true, true)?;

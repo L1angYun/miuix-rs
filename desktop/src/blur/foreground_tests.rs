@@ -48,10 +48,10 @@ fn quarter_octaves_compensate_prefilter_variance_before_pairing() {
 
 #[test]
 fn cascade_rounds_from_the_original_extent_and_filters_the_remainder() {
-    let plan = Plan::new(78.75, [679, 491]);
+    let plan = Plan::new(78.75, [679., 491.]);
     assert_eq!(
         plan.images().collect::<Vec<_>>(),
-        [[340, 246], [85, 61], [42, 31], [42, 31], [42, 31]]
+        [[340, 246], [85, 62], [43, 31], [43, 31], [43, 31]]
     );
     assert_eq!(
         plan.steps
@@ -60,29 +60,29 @@ fn cascade_rounds_from_the_original_extent_and_filters_the_remainder() {
             .collect::<Vec<_>>(),
         [(2., 0.), (8., 1.), (16., 0.25)]
     );
-    let fractional = Plan::new(15.75, [679, 491]);
+    let fractional = Plan::new(15.75, [679., 491.]);
     assert_eq!(fractional.steps[1].scale, 4.);
     assert_eq!(fractional.steps[1].offset, 0.25);
     assert_eq!(fractional.steps[2].offset, 0.25);
     assert_eq!(fractional.steps[2].size, [101, 73]);
-    assert_eq!(Plan::new(0.5, [30, 30]).images().count(), 0);
-    assert!(Plan::new(90., [1, 1]).images().all(|size| size == [1, 1]));
+    assert_eq!(Plan::new(0.5, [30., 30.]).images().count(), 0);
+    assert!(Plan::new(90., [1., 1.]).images().all(|size| size == [1, 1]));
 }
 
 #[test]
 fn popup_at_double_density_prefilters_only_within_the_half_size_budget() {
     let sigma = super::super::GlassMaterial::Popup(false).sigma() * 2.;
-    let plan = Plan::new(sigma, [576, 96]);
+    let plan = Plan::new(sigma, [576., 96.]);
     assert_eq!(
         plan.images().collect::<Vec<_>>(),
         [[288, 48], [72, 12], [36, 6], [36, 6], [36, 6]]
     );
     // DrawBackdropModifier records directly at the final level if the
     // half-size recording would exceed the offscreen limit along either axis.
-    for size in [[8192, 96], [96, 8192]] {
+    for size in [[8192., 96.], [96., 8192.]] {
         let within = Plan::new(sigma, size);
         assert_eq!(within.steps[0].scale, 2.);
-        let beyond = Plan::new(sigma, size.map(|n| n + u32::from(n == 8192)));
+        let beyond = Plan::new(sigma, size.map(|n| if n == 8192. { n + 0.25 } else { n }));
         assert_eq!(beyond.steps.len(), 1);
         assert_eq!(beyond.steps[0].scale, 16.);
     }
@@ -166,7 +166,7 @@ fn capture_halo_is_limited_to_the_recorded_backdrop() {
     params[20..24].copy_from_slice(&[16.5 / 256., 12.5 / 256., 247.5 / 256., 231.5 / 256.]);
     assert_eq!(
         recording_bounds(&params, [256.; 2]),
-        ([16., 12.], [232, 220])
+        ([16., 12.], [232., 220.])
     );
     let mut scrolled = params;
     for index in [5, 7, 21, 23] {
@@ -174,12 +174,12 @@ fn capture_halo_is_limited_to_the_recorded_backdrop() {
     }
     assert_eq!(
         recording_bounds(&scrolled, [256.; 2]),
-        ([16., -20.], [232, 220])
+        ([16., -20.], [232., 220.])
     );
     params[2] = 1.;
     assert_eq!(
         recording_bounds(&params, [256.; 2]),
-        ([55., 55.], [146, 146])
+        ([55., 55.], [146., 146.])
     );
 }
 
@@ -248,6 +248,7 @@ fn clipped_mask_keeps_faint_texels_and_fractional_resolve_neighbours() {
         scale: 3.5,
         offset: 0.25,
         size: [40, 30],
+        bounds: [0.5 / 40., 0.5 / 30., 39.5 / 40., 29.5 / 30.],
     };
     let ink = Rect::from_min_max(pos2(23.7, 36.2), pos2(52.8, 64.4));
     // Screen bounds [23,36]..[53,65] map to texels [4,6]..[13,15)
@@ -395,6 +396,35 @@ fn wide_foreground_rejects_five_pixel_aliases_without_bleeding() -> crate::gpu::
         }
     }
     assert_eq!(&pixels[..4], &Color32::RED.to_array());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a wgpu adapter"]
+fn partial_trailing_texels_do_not_tint_fixed_or_progressive_blur() -> crate::gpu::Result<()> {
+    use super::super::PROGRESSIVE;
+    let mut gpu = pollster::block_on(Gpu::new(None))?;
+    // 123 x 67 after the 4px frame. Only the incomplete 2x cells touch
+    // red. The progressive ramp is at full strength along the bottom.
+    for (texture, radius) in [
+        (FOREGROUND, 11.),
+        (FOREGROUND, 22.),
+        (PROGRESSIVE, 12.),
+        (PROGRESSIVE, 30.),
+    ] {
+        let pixels = frame(&mut gpu, [131, 75], 1., texture, radius, |mesh, area| {
+            let blue = Rect::from_min_max(area.min, area.max - vec2(1., 1.));
+            mesh.add_colored_rect(blue, Color32::BLUE);
+        })?;
+        for (x, y) in [(126, 55), (65, 70), (126, 70)] {
+            let i = 4 * (y * 131 + x);
+            let rgba = &pixels[i..i + 4];
+            assert!(
+                rgba[0] <= 1 && rgba[2] >= 254 && rgba[3] == 255,
+                "{texture:?} radius={radius} ({x}, {y}) {rgba:?}"
+            );
+        }
+    }
     Ok(())
 }
 

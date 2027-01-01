@@ -10,10 +10,12 @@ use crate::{
 };
 use egui::{
     Align, Color32, Context, Id, Layout, Margin, Rect, Response, Sense, TextBuffer, TextEdit, Ui,
-    UiBuilder, Widget, text_edit::TextEditState, vec2,
+    UiBuilder, Widget, text::CCursorRange, text_edit::TextEditState, vec2,
 };
 
 mod editor;
+mod secure;
+pub use secure::SecureTextFieldPreference;
 
 /// Separate text and placeholder roles, including when disabled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +67,10 @@ pub enum PreferenceKeyboardType {
     #[default]
     Text,
     Number,
+    /// A secret text value. The host should disable learning and correction.
+    Password,
+    /// A PIN or other numeric secret. This does not filter hardware input.
+    NumberPassword,
 }
 
 /// Default and Done finish editing. Next advances to the next editable
@@ -83,36 +89,126 @@ pub struct PreferenceKeyboardOptions {
     pub ime_action: PreferenceImeAction,
 }
 
+// Correction and password semantics are independent of keyboard type.
+// Keep existing two-field options literals source-compatible.
+#[derive(Clone, Copy)]
+struct KeyboardHint {
+    pass: u64,
+    options: PreferenceKeyboardOptions,
+    auto_correct_enabled: bool,
+    is_password: bool,
+}
+
 // A later row's Next action can focus an editor that has already run.
 // Resolve the owner when the host reads the hints. Bound the entries to
 // the current and preceding pass, including on forms with changing IDs.
-type KeyboardHints =
-    egui::cache::FramePublisher<(egui::ViewportId, Id), (u64, PreferenceKeyboardOptions)>;
+type KeyboardHints = egui::cache::FramePublisher<(egui::ViewportId, Id), KeyboardHint>;
 
 impl PreferenceKeyboardOptions {
+    /// Defaults for the single-line secure editors.
+    pub const fn secure() -> Self {
+        Self {
+            keyboard_type: PreferenceKeyboardType::Password,
+            ime_action: PreferenceImeAction::Default,
+        }
+    }
+
+    /// An options literal that sets only the action inherits the password
+    /// keyboard. Use the widget's explicit keyboard_type setter to opt out.
+    pub const fn for_secure(mut self) -> Self {
+        if matches!(self.keyboard_type, PreferenceKeyboardType::Text) {
+            self.keyboard_type = PreferenceKeyboardType::Password;
+        }
+        self
+    }
+
+    /// Default correction hint for an ordinary editor with this keyboard.
+    /// Use [Self::focused_auto_correct_enabled] or
+    /// [Self::auto_correct_enabled_after_run] for the editor's actual setting.
+    pub const fn auto_correct_enabled(self) -> bool {
+        matches!(self.keyboard_type, PreferenceKeyboardType::Text)
+    }
+
+    pub(crate) fn publish(self, ctx: &Context, id: Id) {
+        self.publish_with_correction(ctx, id, self.auto_correct_enabled(), false);
+    }
+
+    pub(crate) fn publish_with_correction(
+        self,
+        ctx: &Context,
+        id: Id,
+        auto_correct_enabled: bool,
+        is_password: bool,
+    ) {
+        let viewport = ctx.viewport_id();
+        let hint = KeyboardHint {
+            pass: ctx.cumulative_pass_nr_for(viewport),
+            options: self,
+            auto_correct_enabled,
+            is_password,
+        };
+        ctx.memory_mut(|m| m.caches.cache::<KeyboardHints>().set((viewport, id), hint));
+    }
+
+    pub(crate) fn next_key(ui: &Ui) -> Id {
+        Id::new(("preference-next", ui.ctx().viewport_id(), ui.layer_id()))
+    }
+
     /// Read the focused editor's keyboard hints during the UI pass,
     /// after drawing the form. Read-only fields do not publish a hint.
     pub fn focused(ctx: &Context) -> Option<Self> {
-        let viewport = ctx.viewport_id();
-        Self::at_pass(ctx, viewport, ctx.cumulative_pass_nr_for(viewport))
+        Self::focused_hint(ctx).map(|hint| hint.options)
+    }
+
+    /// Read the resolved software keyboard correction hint with [Self::focused].
+    /// Secure editors default to false even with an ordinary text keyboard.
+    pub fn focused_auto_correct_enabled(ctx: &Context) -> Option<bool> {
+        Self::focused_hint(ctx).map(|hint| hint.auto_correct_enabled)
+    }
+
+    /// Whether the focused editable field is secure, including while revealed.
+    pub fn focused_is_password(ctx: &Context) -> Option<bool> {
+        Self::focused_hint(ctx).map(|hint| hint.is_password)
     }
 
     /// Read the final pass immediately after a top-level [Context::run].
     /// Pass the viewport from that run's input, normally [egui::ViewportId::ROOT].
     /// Use the same output's `platform_output.ime` for the native caret.
     pub fn after_run(ctx: &Context, viewport: egui::ViewportId) -> Option<Self> {
+        Self::final_hint(ctx, viewport).map(|hint| hint.options)
+    }
+
+    /// Read the resolved correction hint from the same final pass as [Self::after_run].
+    pub fn auto_correct_enabled_after_run(
+        ctx: &Context,
+        viewport: egui::ViewportId,
+    ) -> Option<bool> {
+        Self::final_hint(ctx, viewport).map(|hint| hint.auto_correct_enabled)
+    }
+
+    /// Read password semantics from the same final pass as [Self::after_run].
+    pub fn is_password_after_run(ctx: &Context, viewport: egui::ViewportId) -> Option<bool> {
+        Self::final_hint(ctx, viewport).map(|hint| hint.is_password)
+    }
+
+    fn focused_hint(ctx: &Context) -> Option<KeyboardHint> {
+        let viewport = ctx.viewport_id();
+        Self::at_pass(ctx, viewport, ctx.cumulative_pass_nr_for(viewport))
+    }
+
+    fn final_hint(ctx: &Context, viewport: egui::ViewportId) -> Option<KeyboardHint> {
         let pass = ctx.cumulative_pass_nr_for(viewport).checked_sub(1)?;
         Self::at_pass(ctx, viewport, pass)
     }
 
-    fn at_pass(ctx: &Context, viewport: egui::ViewportId, pass: u64) -> Option<Self> {
+    fn at_pass(ctx: &Context, viewport: egui::ViewportId, pass: u64) -> Option<KeyboardHint> {
         if !ctx.input_for(viewport, |i| i.focused) {
             return None;
         }
         ctx.memory_mut(|m| {
             let id = m.focused()?;
-            let &(recorded, options) = m.caches.cache::<KeyboardHints>().get(&(viewport, id))?;
-            (recorded == pass).then_some(options)
+            let &hint = m.caches.cache::<KeyboardHints>().get(&(viewport, id))?;
+            (hint.pass == pass).then_some(hint)
         })
     }
 }
@@ -121,6 +217,7 @@ type InputTransform<'a> = dyn Fn(&str) -> String + 'a;
 
 /// A settings row with a wrapping title and an end-aligned single-line
 /// editor. The response belongs to the editor even for a tap on the title.
+/// Use [SecureTextFieldPreference] for passwords and PINs.
 ///
 /// ```
 /// # fn row(ui: &mut miuix::egui::Ui, address: &mut String) {
@@ -145,7 +242,10 @@ pub struct TextFieldPreference<'a> {
     enabled: bool,
     read_only: bool,
     transform: Option<Box<InputTransform<'a>>>,
+    reject_limit: Option<usize>,
+    edit_check: Option<Box<super::transform::EditCheck<'a>>>,
     keyboard: PreferenceKeyboardOptions,
+    auto_correct_enabled: Option<bool>,
     action: Option<Box<dyn FnOnce() + 'a>>,
     next: Option<Id>,
 }
@@ -170,7 +270,10 @@ impl<'a> TextFieldPreference<'a> {
             enabled: true,
             read_only: false,
             transform: None,
+            reject_limit: None,
+            edit_check: None,
             keyboard: Default::default(),
+            auto_correct_enabled: None,
             action: None,
             next: None,
         }
@@ -232,6 +335,24 @@ impl<'a> TextFieldPreference<'a> {
         self
     }
 
+    /// Reject an entire insertion or replacement over the UTF-16 limit,
+    /// preserving the selection. Programmatic assignments are left intact.
+    pub fn max_length_reject(mut self, limit: usize) -> Self {
+        self.reject_limit = Some(limit);
+        self
+    }
+
+    /// Validate the full proposed value and selection after transforming an
+    /// insertion, including paste and IME commits. Deletions and undo also
+    /// pass through this predicate. Selection offsets count Unicode scalars.
+    pub fn accept_edit(
+        mut self,
+        predicate: impl Fn(&str, CCursorRange, &str, CCursorRange) -> bool + 'a,
+    ) -> Self {
+        self.edit_check = Some(Box::new(predicate));
+        self
+    }
+
     pub fn keyboard_options(mut self, value: PreferenceKeyboardOptions) -> Self {
         self.keyboard = value;
         self
@@ -239,6 +360,12 @@ impl<'a> TextFieldPreference<'a> {
 
     pub fn keyboard_type(mut self, value: PreferenceKeyboardType) -> Self {
         self.keyboard.keyboard_type = value;
+        self
+    }
+
+    /// Override the correction hint independently of keyboard type and IME action.
+    pub fn auto_correct_enabled(mut self, enabled: bool) -> Self {
+        self.auto_correct_enabled = Some(enabled);
         self
     }
 
@@ -261,7 +388,25 @@ impl<'a> TextFieldPreference<'a> {
 }
 
 impl Widget for TextFieldPreference<'_> {
-    fn ui(mut self, ui: &mut Ui) -> Response {
+    fn ui(self, ui: &mut Ui) -> Response {
+        self.show_row(ui, None, None)
+    }
+}
+
+struct FieldStyle {
+    style: TextStyle,
+    colors: TextFieldPreferenceColors,
+    painted: bool,
+    rtl: bool,
+}
+
+impl TextFieldPreference<'_> {
+    fn show_row(
+        mut self,
+        ui: &mut Ui,
+        password: Option<secure::Password>,
+        trailing: Option<secure::Trailing<'_>>,
+    ) -> Response {
         let rtl = reading_rtl(ui);
         let enabled = ui.is_enabled() && self.enabled;
         let painted = self.enabled && crate::nav::paint_enabled(ui);
@@ -291,13 +436,29 @@ impl Widget for TextFieldPreference<'_> {
         let scale = ui.pixels_per_point();
         let px = |dp: f32| (dp * scale).round();
         let inset = |dp: i8| px(f32::from(dp.max(0)));
-        let left = inset(self.margin.left);
-        let right = inset(self.margin.right);
+        // The action is a sibling of the weighted preference row. It
+        // replaces just the end inset, outside the title's width cap.
+        let id = self.id.unwrap_or_else(|| ui.next_auto_id());
+        let slot = trailing
+            .as_ref()
+            .map_or(egui::Vec2::ZERO, |_| secure::slot_size(ui, id));
+        let left = if trailing.is_some() && rtl {
+            0.
+        } else {
+            inset(self.margin.left)
+        };
+        let right = if trailing.is_some() && !rtl {
+            0.
+        } else {
+            inset(self.margin.right)
+        };
         let top = inset(self.margin.top);
         let bottom = inset(self.margin.bottom);
         let padding = left + right;
         let gap = px(Self::SPACING);
-        let available = px(ui.available_width().max(0.));
+        let full_width = px(ui.available_width().max(0.));
+        let slot_width = px(slot.x).min(full_width);
+        let available = full_width - slot_width;
         let title_max = (available * 0.5).floor().min((available - padding).max(0.));
         // Align each line to the logical start, including short wrapped rows.
         let title = if rtl {
@@ -313,6 +474,10 @@ impl Widget for TextFieldPreference<'_> {
         } else {
             let sample = if self.text.is_empty() {
                 self.placeholder.into()
+            } else if let Some(password) = password {
+                // Unbounded layout also populates the host's galley cache.
+                // Measure hidden fields without shaping the original value.
+                password.measurement_text(self.text)
             } else {
                 single_line_value(self.text)
             };
@@ -327,12 +492,19 @@ impl Widget for TextFieldPreference<'_> {
         let body = title_height
             .max(line)
             .max(px(Self::MIN_HEIGHT) - top - bottom);
-        let (auto, row) = ui.allocate_space(vec2(width, top + body + bottom) / scale);
-        let id = self.id.unwrap_or(auto);
+        let inner_height = top + body + bottom;
+        let height = inner_height.max(px(slot.y));
+        let (_, row) = ui.allocate_space(vec2(width + slot_width, height) / scale);
+        let origin = row.min
+            + vec2(
+                if rtl { slot_width } else { 0. },
+                ((height - inner_height) * 0.5).floor(),
+            ) / scale;
+        let inner = Rect::from_min_size(origin, vec2(width, inner_height) / scale);
         let place = |w: f32, h: f32, at_right: bool| {
             let x = if at_right { width - right - w } else { left };
             let y = top + ((body - h) * 0.5).floor();
-            Rect::from_min_size(row.min + vec2(x, y) / scale, vec2(w, h) / scale)
+            Rect::from_min_size(origin + vec2(x, y) / scale, vec2(w, h) / scale)
         };
         let label = place(title_width, title_height, rtl);
         let editor = place(editor_width, line, !rtl);
@@ -344,7 +516,7 @@ impl Widget for TextFieldPreference<'_> {
             };
             let origin = anchor + heading.galley_offset(ui, &title);
             paint_galley(
-                &ui.painter_at(label.intersect(row)),
+                &ui.painter_at(label.intersect(inner)),
                 origin,
                 title,
                 title_color,
@@ -357,7 +529,7 @@ impl Widget for TextFieldPreference<'_> {
             group.set_opacity(opacity);
         }
         let pad = group.interact(
-            row,
+            Rect::from_x_y_ranges(inner.x_range(), row.y_range()),
             id.with("pad"),
             Sense::click().difference(Sense::focusable_noninteractive()),
         );
@@ -368,16 +540,17 @@ impl Widget for TextFieldPreference<'_> {
                 // inside the original clip even when the actual slot is narrower.
                 .layout(Layout::top_down(if rtl { Align::Min } else { Align::Max })),
         );
-        field.shrink_clip_rect(row.intersect(editor));
+        field.shrink_clip_rect(inner.intersect(editor));
         let viewport = ui.ctx().viewport_id();
-        let next = Id::new(("preference-next", viewport, ui.layer_id()));
+        let next = PreferenceKeyboardOptions::next_key(ui);
         let pass = ui.ctx().cumulative_pass_nr_for(viewport);
         if enabled && !self.read_only {
-            ui.memory_mut(|m| {
-                m.caches
-                    .cache::<KeyboardHints>()
-                    .set((viewport, id), (pass, self.keyboard))
-            });
+            if let Some(correct) = self.auto_correct_enabled {
+                self.keyboard
+                    .publish_with_correction(ui.ctx(), id, correct, password.is_some());
+            } else {
+                self.keyboard.publish(ui.ctx(), id);
+            }
         }
         if !enabled {
             ui.memory_mut(|m| m.surrender_focus(id));
@@ -386,7 +559,13 @@ impl Widget for TextFieldPreference<'_> {
         {
             ui.memory_mut(|m| m.request_focus(id));
         }
-        let (mut response, submitted) = self.edit(&mut field, id, style, colors, painted, rtl);
+        let appearance = FieldStyle {
+            style,
+            colors,
+            painted,
+            rtl,
+        };
+        let (mut response, submitted) = self.edit(&mut field, id, appearance, password, ui, row);
         if enabled && pad.clicked() && !response.has_focus() {
             response.request_focus();
         }
@@ -410,6 +589,9 @@ impl Widget for TextFieldPreference<'_> {
         response |= pad;
         response.rect = row;
         response.interact_rect = row.intersect(ui.clip_rect());
+        if let Some(content) = trailing {
+            secure::show_slot(&mut group, id, row, rtl, slot, content);
+        }
         response
     }
 }

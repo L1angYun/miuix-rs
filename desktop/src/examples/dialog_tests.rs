@@ -295,6 +295,17 @@ fn nested_glass_keeps_the_edited_text_until_the_outer_dialog_finishes() {
     scene.click("Input something...", 0);
     scene.frame(vec![Event::Text("Miuix".into())]);
     assert_eq!(scene.examples.dialog.text, "Miuix");
+    let password = scene.label("Password", 0);
+    assert!(password.y < scene.label("Show Another Dialog", 0).y);
+    scene.click_at(password);
+    scene.frame(vec![Event::Text("sample".into())]);
+    assert_eq!(scene.examples.dialog.password.text, "sample");
+    assert!(!scene.examples.dialog.password.visible);
+    let right =
+        scene.size.x - GlassDialogDefaults::OUTSIDE_MARGIN.x - GlassDialogDefaults::INSIDE_MARGIN.x;
+    scene.click_at(egui::pos2(right - 8. - 20., password.y));
+    assert!(scene.examples.dialog.password.visible);
+    scene.label("sample", 0);
     scene.click("Show Another Dialog", 0);
     scene.settle();
     assert!(scene.examples.dialog.nested);
@@ -316,9 +327,13 @@ fn nested_glass_keeps_the_edited_text_until_the_outer_dialog_finishes() {
     assert!(scene.examples.dialog.open);
     assert!(!scene.examples.dialog.nested);
     assert_eq!(scene.examples.dialog.text, "Miuix");
+    assert_eq!(scene.examples.dialog.password.text, "sample");
+    assert!(scene.examples.dialog.password.visible);
     scene.click("Cancel", 0);
     scene.assert_closed();
     assert!(scene.examples.dialog.text.is_empty());
+    assert!(scene.examples.dialog.password.text.is_empty());
+    assert!(!scene.examples.dialog.password.visible);
 }
 
 #[test]

@@ -11,7 +11,9 @@ use super::{
     NOISE_GRAIN_THRESHOLD, ProgressiveBlur, Ramp, SIGMA, apply_colors, center, dither, filter,
     inline_tint, progressive_reach,
 };
-use crate::backdrop::{BlendColorEntry, BlurBlendMode, software::bilinear_at};
+use crate::backdrop::{
+    BlendColorEntry, BlurBlendMode, level::RecordingSize, software::bilinear_at,
+};
 use egui::{Color32, ColorImage, Pos2, Rect, Vec2, pos2, vec2};
 
 // The variance contributed by each power-of-two prefilter, in source texels.
@@ -120,6 +122,7 @@ pub(super) struct Stack<'a> {
     pub noise: f32,
     pub source_over: bool,
     pub offset: Vec2,
+    pub extent: Vec2,
 }
 
 impl Stack<'_> {
@@ -154,7 +157,7 @@ impl Stack<'_> {
         let tint = self.post.and_then(inline_tint);
         let fold = progressive_reach(level.sigma.max_elem()) > 0.
             && (matches!(self.post, Some([])) || tint.is_some());
-        let primary = |layer: &mut ColorImage| {
+        let primary = |layer: &mut ColorImage, covered| {
             let weight = |p: Pos2| ramp((p.to_vec2() * scale as f32).to_pos2());
             apply_colors(layer, self.pre);
             let blend = colors.as_ref().filter(|_| !fold).map(BlendPass::new);
@@ -169,6 +172,7 @@ impl Stack<'_> {
             };
             filter(
                 layer,
+                covered,
                 level.sigma,
                 Some(Ramp {
                     weight,
@@ -184,15 +188,16 @@ impl Stack<'_> {
             }
         };
         if scale == 1 {
-            primary(image);
+            let recording = RecordingSize::new(self.extent, Vec2::splat(1.), Vec2::ZERO);
+            primary(image, recording.covered);
             if !fold {
                 dither(image, (-self.offset).to_pos2(), noise);
             }
             return;
         }
 
-        let mut coarse = Patch::capture(image, [0, 0], image.size, scale);
-        primary(&mut coarse.image);
+        let mut coarse = Patch::capture(image, [0, 0], self.extent, scale);
+        primary(&mut coarse.image, coarse.covered);
         // A single SrcOver travels with the overlay. Other blend stacks
         // stay on the coarse layer. An arbitrary post chain disables overlays.
         let overlays = self
@@ -234,11 +239,8 @@ impl Stack<'_> {
         let bounds = self.band_bounds(image, band.threshold, margin)?;
         let left = bounds.left() as usize / scale * scale;
         let top = bounds.top() as usize / scale * scale;
-        let size = [
-            bounds.right().ceil() as usize - left,
-            bounds.bottom().ceil() as usize - top,
-        ];
-        let mut patch = Patch::capture(image, [left, top], size, scale);
+        let extent = bounds.max.to_vec2() - vec2(left as f32, top as f32);
+        let mut patch = Patch::capture(image, [left, top], extent, scale);
         apply_colors(&mut patch.image, self.pre);
         let ramp = self.gradient.ramp(self.rect);
         let origin = pos2(left as f32, top as f32);
@@ -250,6 +252,7 @@ impl Stack<'_> {
             let sigma = (band.reach + Vec2::splat(1.)) * 0.5;
             filter(
                 &mut patch.image,
+                patch.covered,
                 sigma,
                 Some(Ramp {
                     weight: &weight,
@@ -287,10 +290,10 @@ impl Stack<'_> {
     // Intersect the four component edges with the onset of this smoothstep
     // band. Only allocate the visible portion, expanded by the kernel reach.
     fn band_bounds(&self, image: &ColorImage, threshold: f32, margin: f32) -> Option<Rect> {
-        let area = self.rect.intersect(Rect::from_min_size(
-            Pos2::ZERO,
-            vec2(image.width() as f32, image.height() as f32),
-        ));
+        let size = vec2(image.width() as f32, image.height() as f32);
+        let area = self
+            .rect
+            .intersect(Rect::from_min_size(Pos2::ZERO, self.extent.min(size)));
         if !area.is_positive() {
             return None;
         }
@@ -320,14 +323,14 @@ impl Stack<'_> {
 struct Patch {
     origin: [usize; 2],
     scale: usize,
+    covered: [usize; 2],
     image: ColorImage,
 }
 
 impl Patch {
-    fn capture(source: &ColorImage, origin: [usize; 2], size: [usize; 2], scale: usize) -> Self {
-        // The primary rounds to the closest level size. For the 2× band
-        // this is also the required outward rounding of its far edge.
-        let [width, height] = size.map(|n| ((n + scale / 2) / scale).max(1));
+    fn capture(source: &ColorImage, origin: [usize; 2], extent: Vec2, scale: usize) -> Self {
+        let recording = RecordingSize::new(extent, Vec2::splat(scale as f32), Vec2::ZERO);
+        let [width, height] = recording.size;
         let mut pixels = Vec::with_capacity(width * height);
         let [left, top] = origin;
         for y in 0..height {
@@ -358,6 +361,7 @@ impl Patch {
         Self {
             origin,
             scale,
+            covered: recording.covered,
             image: ColorImage::new([width, height], pixels),
         }
     }

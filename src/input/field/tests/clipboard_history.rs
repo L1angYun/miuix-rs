@@ -631,3 +631,125 @@ fn reusing_a_password_id_cannot_display_the_previous_preedit_as_plain_text() {
     assert!(response.has_focus() && !plain.composing);
     assert!(plain.galley.text().is_empty());
 }
+
+#[test]
+fn switching_a_password_id_discards_late_ime_updates_and_commit_only() {
+    for glass in [false, true] {
+        let ctx = Context::default();
+        let id = Id::new("reused password");
+        let run = |text: &mut String, events, password| {
+            let mut layout = None;
+            let (response, out) = retried(&ctx, events, |ui| {
+                let report = |result| layout = Some(result);
+                if glass {
+                    ui.add(
+                        GlassTextField::new(text)
+                            .id(id)
+                            .password(password)
+                            .on_text_layout(report),
+                    )
+                } else {
+                    ui.add(
+                        TextField::new(text)
+                            .id(id)
+                            .password(password)
+                            .on_text_layout(report),
+                    )
+                }
+            });
+            assert!(out.platform_output.commands.iter().all(|cmd| {
+                !matches!(cmd, OutputCommand::CopyText(value) if value.contains('密'))
+            }));
+            (response, layout.unwrap())
+        };
+        let mut secret = "A".to_owned();
+        let mut plain = String::new();
+        run(&mut secret, vec![], true).0.request_focus();
+        let mark = |text: &str| Event::Ime(ImeEvent::Preedit(text.into()));
+        assert!(run(&mut secret, vec![mark("m")], true).1.composing);
+        let (field, layout) = run(&mut plain, vec![mark("mi")], false);
+        assert!(!field.changed() && !layout.composing);
+        assert_eq!(layout.galley.text(), "");
+        run(&mut plain, vec![], false);
+        run(&mut plain, vec![Event::Text("x".into())], false);
+        assert_eq!(plain, "x");
+        // The Win32 bridge emits Enabled even for an existing candidate.
+        let mut events = vec![
+            Event::Ime(ImeEvent::Enabled),
+            Event::Ime(ImeEvent::Commit("密".into())),
+        ];
+        events.extend(key(Key::A, Modifiers::COMMAND));
+        events.push(Event::Copy);
+        events.extend(key(Key::End, Modifiers::NONE));
+        events.push(Event::Text("ok".into()));
+        let (field, _) = run(&mut plain, events, false);
+        assert!(field.changed());
+        assert_eq!(plain, "xok");
+        assert_eq!(secret, "A");
+        assert!(run(&mut plain, vec![mark("xin")], false).1.composing);
+        run(
+            &mut plain,
+            vec![Event::Ime(ImeEvent::Commit("新".into()))],
+            false,
+        );
+        assert_eq!(plain, "xok新");
+    }
+}
+
+#[test]
+fn password_handoff_drops_plain_history_without_clearing_other_clones() {
+    for external in [false, true] {
+        let ctx = Context::default();
+        let id = Id::new("private history");
+        let mut state = TextEditState::default();
+        let run = |state: &mut TextEditState, text: &mut String, events, password| {
+            frame(&ctx, events, |ui| {
+                let field = TextField::new(text).id(id).password(password);
+                ui.add(if external { field.state(state) } else { field })
+            })
+            .0
+        };
+        let mut text = "previous".to_owned();
+        run(&mut state, &mut text, vec![], false).request_focus();
+        run(&mut state, &mut text, vec![], false);
+        let old = TextEdit::load_state(&ctx, id).unwrap();
+        let probe = (CCursorRange::default(), String::new());
+        assert!(old.undoer().has_undo(&probe));
+        run(&mut state, &mut text, vec![Event::Text("!".into())], true);
+        assert_eq!(text, "previous!");
+        let public = TextEdit::load_state(&ctx, id).unwrap();
+        assert!(!public.undoer().has_undo(&probe));
+        assert!(!state.undoer().has_undo(&probe));
+        assert!(old.undoer().has_undo(&probe));
+        text.clear();
+        let undo = key(Key::Z, Modifiers::COMMAND);
+        assert!(!run(&mut state, &mut text, undo, false).changed());
+        assert!(text.is_empty());
+    }
+}
+
+#[test]
+fn password_shortcut_and_typing_in_one_batch_cannot_reveal_the_old_suffix() {
+    let ctx = Context::default();
+    ctx.set_os(egui::os::OperatingSystem::Mac);
+    let mut text = "AB".to_owned();
+    let mut run = |events| {
+        let mut shown = String::new();
+        let (response, _) = frame(&ctx, events, |ui| {
+            ui.add(
+                TextField::new(&mut text)
+                    .text_obfuscation_mode(TextObfuscationMode::RevealLastTyped)
+                    .on_text_layout(|layout| shown = layout.galley.text().to_owned()),
+            )
+        });
+        (response, shown)
+    };
+    run(vec![]).0.request_focus();
+    let mut events = key(Key::B, Modifiers::CTRL);
+    events.push(Event::Text("x".into()));
+    // Ctrl+B moves the native caret left before insertion. Using the
+    // old caret here would show B even though it was not typed.
+    assert_eq!(run(events).1, "•••");
+    assert_eq!(run(vec![Event::Text("y".into())]).1, "••y•");
+    assert_eq!(text, "AxyB");
+}

@@ -159,6 +159,7 @@ pub struct GlassNavigationBar<'a> {
     squircle: bool,
     inherit_squircle: bool,
     surface_alpha: f32,
+    fade_fallback: bool,
     pub(crate) stroke: BarStroke,
     pub(crate) shadow: Option<GlassShadow>,
     dynamic: Option<bool>,
@@ -205,6 +206,7 @@ impl<'a> GlassNavigationBar<'a> {
             squircle: true,
             inherit_squircle: true,
             surface_alpha: 1.0,
+            fade_fallback: false,
             stroke: BarStroke::Width(0.8),
             shadow: Some(GlassShadow::FLOAT),
             dynamic: None,
@@ -356,6 +358,20 @@ impl<'a> GlassNavigationBar<'a> {
     pub fn surface_alpha(mut self, alpha: f32) -> Self {
         if alpha.is_finite() {
             self.surface_alpha = alpha.clamp(0.0, 1.0);
+            self.fade_fallback = false;
+        }
+        self
+    }
+
+    /// Fade the material over a backdrop, or the entire capsule on a flat
+    /// fallback. The last valid call to this or [Self::surface_alpha] wins.
+    /// A known flat fallback can use [crate::set_glass_popup_filter] to
+    /// fade the group once. Without a compositor, or if the host declines a
+    /// material at draw time, the surface and foreground fade separately.
+    pub fn alpha(mut self, alpha: f32) -> Self {
+        if alpha.is_finite() {
+            self.surface_alpha = alpha.clamp(0., 1.);
+            self.fade_fallback = true;
         }
         self
     }
@@ -1107,7 +1123,6 @@ impl GlassNavigationBar<'_> {
         if let Some(fired) = action.as_deref_mut() {
             *fired = None;
         }
-        let actions = action.is_some();
         let n = self.labels.len();
         if n == 0 {
             // GlassNavigationBar.kt returns before measuring the row.
@@ -1122,11 +1137,81 @@ impl GlassNavigationBar<'_> {
             response.intrinsic_size = Some(Vec2::ZERO);
             return (response, Rect::NOTHING);
         }
+        let layout = self.measure(ui);
+        let size = vec2(layout.width, layout.height + layout.gap);
+        let allocation = ui.allocate_exact_size(size, Sense::hover());
+        let rect = allocation.0;
+        let top = if layout.platform {
+            let density = ui.pixels_per_point();
+            (rect.top() * density).round() / density
+        } else {
+            rect.top()
+        };
+        let bar = Rect::from_center_size(
+            pos2(
+                rect.center().x + layout.center_shift,
+                top + layout.height / 2.,
+            ),
+            vec2(layout.capsule_width, layout.height),
+        );
+        if self.fade_fallback
+            && self.backdrop.is_none()
+            && self.backdrop_texture.is_none()
+            && layout.slot > 0.
+            && ui.is_visible()
+            && ui.opacity() > 0.
+        {
+            // A renderer might supply glass, even at alpha zero. In that case
+            // let effect_surface decide what fades after resolving its texture.
+            let alpha = if let Some(effect) = self.effect.as_deref_mut() {
+                *effect = std::mem::take(effect).bar_defaults(
+                    None,
+                    Palette::of(ui).surface_container,
+                    self.surface_alpha,
+                );
+                self.surface_alpha = 1.;
+                effect.fallback_opacity()
+            } else {
+                self.surface_alpha
+            };
+            if alpha > 0. && alpha < 1. {
+                let mut bounds = bar;
+                if let Some(shadow) = self.shadow {
+                    let reach = (shadow.radius / 3.).max(1. / ui.pixels_per_point());
+                    bounds = bounds.union(bar.translate(shadow.offset / 3.).expand(reach));
+                }
+                let mut output = None;
+                crate::glass_popup::paint_layer(
+                    &ui.painter().clone(),
+                    None,
+                    bounds,
+                    alpha,
+                    0.,
+                    |layer| {
+                        if let Some(effect) = self.effect.as_deref_mut() {
+                            *effect = std::mem::take(effect).alpha(layer.opacity());
+                        } else {
+                            self.surface_alpha = layer.opacity();
+                        }
+                        output = Some(self.render_row(ui, action, layout, allocation, bar));
+                    },
+                );
+                return output.expect("a nonzero layer always draws its contents");
+            }
+        }
+        self.render_row(ui, action, layout, allocation, bar)
+    }
+
+    fn render_row(
+        mut self,
+        ui: &mut Ui,
+        action: Option<&mut Option<usize>>,
+        layout: BarLayout,
+        (rect, mut response): (Rect, Response),
+        bar: Rect,
+    ) -> (Response, Rect) {
         let BarLayout {
             rtl,
-            width,
-            center_shift,
-            gap,
             capsule_width: w,
             slot,
             height,
@@ -1134,21 +1219,13 @@ impl GlassNavigationBar<'_> {
             measured_icon,
             row,
             platform,
-        } = self.measure(ui);
+            ..
+        } = layout;
+        let actions = action.is_some();
+        let n = self.labels.len();
         let visual_index = |i: usize| if rtl { n - 1 - i } else { i };
         let ppp = ui.pixels_per_point();
         let pixels = |value: f32| (value * ppp).round() / ppp;
-        let (rect, mut response) =
-            ui.allocate_exact_size(vec2(width, height + gap), Sense::hover());
-        let top = if platform {
-            pixels(rect.top())
-        } else {
-            rect.top()
-        };
-        let bar = Rect::from_center_size(
-            pos2(rect.center().x + center_shift, top + height / 2.),
-            vec2(w, height),
-        );
         let id = response.id.with(("glass", n, actions, rtl));
         let mut active = self.selected.as_deref().copied().unwrap_or(0).min(n - 1);
         let viewport = ui.ctx().viewport_id();
@@ -1232,10 +1309,14 @@ impl GlassNavigationBar<'_> {
             cancel || !ui.is_enabled() || !ui.memory(|m| m.allows_interaction(ui.layer_id()));
         let p = Palette::of(ui);
         let theme = crate::Colors::of(ui);
+        // GlassNavigationBarDefaults keys the material, rim and indicator
+        // to the background's linear luminance, including in custom schemes.
+        let [r, g, b, _] = egui::Rgba::from(theme.background).to_rgba_unmultiplied();
+        let dark = 0.2126 * r + 0.7152 * g + 0.0722 * b < 0.5;
         let body = self.backdrop.map_or(p.surface_container, |c| {
             material(
                 c,
-                p.dark,
+                dark,
                 theme.is_dynamic().then_some(theme.surface_container_high),
             )
         });
@@ -1252,14 +1333,17 @@ impl GlassNavigationBar<'_> {
         let (clip, front) = if slot <= 0. {
             Default::default()
         } else if let Some(effect) = self.effect.take() {
-            self.effect_surface(ui, surface_rect, *effect, body, p.dark, rtl)
+            self.effect_surface(ui, surface_rect, *effect, body, dark, rtl)
         } else {
             let mut front = crate::glass_effect::GlassFront::default();
-            if actions && self.surface_alpha < 1. && self.backdrop_texture.is_none() {
+            if (actions || (self.fade_fallback && self.backdrop.is_none()))
+                && self.surface_alpha < 1.
+                && self.backdrop_texture.is_none()
+            {
                 front.action_fallback_alpha = Some(self.surface_alpha);
             }
             (
-                surface(ui.painter(), surface_rect, body, p.dark, &self, rtl),
+                surface(ui.painter(), surface_rect, body, dark, &self, rtl),
                 front,
             )
         };
@@ -1565,13 +1649,15 @@ impl GlassNavigationBar<'_> {
         }
         let dynamic = self.dynamic.unwrap_or_else(|| theme.is_dynamic());
         let tint = if dynamic {
-            p.primary
-        } else if p.dark {
+            // copy(alpha = ...) replaces the primary alpha for the
+            // indicator only. Selected icons and captions keep it.
+            p.primary.to_opaque()
+        } else if dark {
             Color32::WHITE
         } else {
             Color32::BLACK
         };
-        let alpha = if p.dark { 0.12..=0.26 } else { 0.06..=0.16 };
+        let alpha = if dark { 0.12..=0.26 } else { 0.06..=0.16 };
         let rest = self
             .indicator_color
             .unwrap_or_else(|| tint.gamma_multiply(*alpha.start()));
@@ -1587,13 +1673,13 @@ impl GlassNavigationBar<'_> {
             };
         let mut content = state.animate(ui, self.min_height, active, slot, frame, ppp);
 
-        // glassPanel's flat fallback fades the whole action row. The body
-        // and edge already include surface alpha, so fade only the buttons.
+        // Without an isolated layer, the body and edge already include
+        // surface alpha. Fade only the remaining foreground.
         let parent_opacity = ui.opacity();
         if let Some(alpha) = front.action_fallback_alpha {
             ui.multiply_opacity(alpha);
         }
-        let clip = clip.map(|clip| {
+        let mut clip = clip.map(|clip| {
             let first = ui.ctx().graphics_mut(|g| g.entry(ui.layer_id()).next_idx());
             (clip, first)
         });
@@ -1675,7 +1761,7 @@ impl GlassNavigationBar<'_> {
             } else {
                 state.gesture.is_some_and(|g| g.pressed == i)
             };
-            let (mut color, strength) = if actions {
+            let (color, strength) = if actions {
                 let (fill, strength) = content.action(&mut session.content[i], held, pressed);
                 if fill != Color32::TRANSPARENT {
                     // GlassActionBar rounds each modifier separately while
@@ -1699,7 +1785,6 @@ impl GlassNavigationBar<'_> {
                 continue;
             }
             let press_alpha = 1. - 0.4 * strength;
-            color = color.gamma_multiply(press_alpha);
             let painter = ui.painter_at(item.rect);
             // Compose measures the weighted row in physical pixels, then
             // rounds each child's center within those measured slot edges.
@@ -1734,58 +1819,89 @@ impl GlassNavigationBar<'_> {
                     .map_or(0., |g| label_size * 1.12 * g.rows.len() as f32);
                 pos2(x, bar.center().y - text_h / 2.)
             };
-            // Icon uses ContentScale.Fit, but BadgedBox retains the full height.
-            if side > 0. {
-                if let Some(draw) = &self.paint_icon {
-                    let icon = Rect::from_center_size(center, Vec2::splat(side));
-                    let paint = || draw(&painter, i, icon, color, selected);
-                    if let Some(mask) = uniform.filter(|m| !m.contains(painter.clip_rect())) {
-                        mask.icon(ui, paint);
+            let paint = |press_alpha| {
+                let color = color.gamma_multiply(press_alpha);
+                // Icon uses ContentScale.Fit, but BadgedBox retains the full height.
+                if side > 0. {
+                    if let Some(draw) = &self.paint_icon {
+                        let icon = Rect::from_center_size(center, Vec2::splat(side));
+                        let paint = || draw(&painter, i, icon, color, selected);
+                        if let Some(mask) = uniform.filter(|m| !m.contains(painter.clip_rect())) {
+                            mask.icon(ui, paint);
+                        } else {
+                            paint();
+                        }
+                    } else {
+                        let glyph = self.glyph(i);
+                        if !glyph.is_empty() {
+                            let size = ICON * (side / measured_icon);
+                            measured.paint_glyph(&painter, glyph, center, color, size);
+                        }
+                    }
+                }
+                if icon_height > 0.
+                    && let Some(badge) = self.badges.get(i)
+                {
+                    // GlassActionBar shares the content but supplies no rulers.
+                    // Keep clipping at the capsule, independent of placement.
+                    let badge = if actions { badge } else { badge.within(bounds) };
+                    let icon = Rect::from_center_size(center, vec2(side, icon_height));
+                    let paint = || {
+                        badge.overlay(ui, icon, self.font_scale, press_alpha, self.squircle, None);
+                    };
+                    if let Some(mask) = uniform {
+                        mask.badge(ui, paint);
                     } else {
                         paint();
                     }
-                } else {
-                    let glyph = self.glyph(i);
-                    if !glyph.is_empty() {
-                        let size = ICON * (side / measured_icon);
-                        measured.paint_glyph(&painter, glyph, center, color, size);
+                }
+                let caption = caption.as_ref().filter(|_| available > 0.);
+                if !tracked_caption && let Some(g) = caption {
+                    let bounds = Rect::from_min_size(
+                        pos2(column, center.y + icon_height * 0.5),
+                        vec2(column_width, g.size().y),
+                    );
+                    layout::label(&painter, g, measured, bounds, color);
+                } else if let Some(g) = caption {
+                    let center = pos2(
+                        // Snap within the same measured column as the icon.
+                        // The column and the weighted slot can have opposite parity.
+                        column + centered(column_width, ppp),
+                        bar.center().y + icon_height / 2.,
+                    );
+                    let optical_center = pos2(column + column_width * 0.5, center.y);
+                    if !caption::paint(&painter, g, optical_center, label_size, color) {
+                        painter.galley(center - g.rect.center().to_vec2(), g.clone(), color);
                     }
                 }
-            }
-            if icon_height > 0.
-                && let Some(badge) = self.badges.get(i)
+            };
+            // Press alpha belongs to the graphicsLayer around BadgedBox and
+            // the label. Fading the two opaque fills separately would let
+            // the icon show through the badge where their contours overlap.
+            if press_alpha < 1.
+                && icon_height > 0.
+                && self.badges.get(i).is_some()
+                && ui.opacity() > 0.
             {
-                // GlassActionBar shares the content but supplies no rulers.
-                // Keep clipping at the capsule, independent of placement.
-                let badge = if actions { badge } else { badge.within(bounds) };
-                let icon = Rect::from_center_size(center, vec2(side, icon_height));
-                let paint = || {
-                    badge.overlay(ui, icon, self.font_scale, press_alpha, self.squircle, None);
-                };
-                if let Some(mask) = uniform {
-                    mask.badge(ui, paint);
-                } else {
-                    paint();
-                }
-            }
-            let caption = caption.as_ref().filter(|_| available > 0.);
-            if !tracked_caption && let Some(g) = caption {
-                let bounds = Rect::from_min_size(
-                    pos2(column, center.y + icon_height * 0.5),
-                    vec2(column_width, g.size().y),
+                crate::glass_popup::paint_layer(
+                    ui.painter(),
+                    None,
+                    surface_rect,
+                    press_alpha,
+                    0.,
+                    |layer| {
+                        paint(layer.opacity());
+                        // Clip source shapes before the host inserts layer markers.
+                        if let Some((path, first)) = &clip {
+                            path.children(ui, *first, surface_rect);
+                        }
+                    },
                 );
-                layout::label(&painter, g, measured, bounds, color);
-            } else if let Some(g) = caption {
-                let center = pos2(
-                    // Snap within the same measured column as the icon.
-                    // The column and the weighted slot can have opposite parity.
-                    column + centered(column_width, ppp),
-                    bar.center().y + icon_height / 2.,
-                );
-                let optical_center = pos2(column + column_width * 0.5, center.y);
-                if !caption::paint(&painter, g, optical_center, label_size, color) {
-                    painter.galley(center - g.rect.center().to_vec2(), g.clone(), color);
+                if let Some((_, first)) = &mut clip {
+                    *first = ui.ctx().graphics_mut(|g| g.entry(ui.layer_id()).next_idx());
                 }
+            } else {
+                paint(press_alpha);
             }
             if focus_ring == Some(item.id) && !item.hovered() {
                 let r = Rect::from_center_size(pos2(x, bar.center().y), vec2(slot, height - 10.));

@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 TARGET = ROOT / "target"
-REVISION = "3834c4f779a2009968786870632f47cd2d7748b3"
+REVISION = "132b6d3571920e4207403f388d6c2a823ba7cc8f"
 HARNESS = ("DesktopReference.kt", "ReferenceClock.kt", "GestureProbe.kt", "ControlProbe.kt", "runtime.gradle.kts")
 FINGERPRINT = hashlib.sha256(b"\0".join((HERE / path).read_bytes() for path in HARNESS))
 BUILD = TARGET / ("kotlin-" + REVISION[:8] + "-" + FINGERPRINT.hexdigest()[:8])

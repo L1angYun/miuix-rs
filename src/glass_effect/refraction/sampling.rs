@@ -39,8 +39,7 @@ impl Shader {
     // Sample the child shader in premultiplied space. The center of the
     // first texel is at 0.5, even when the panel has a fractional origin.
     fn tap(&self, image: &ColorImage, local: Vec2) -> Sample {
-        let max_x = image.width() - 1;
-        let max_y = image.height() - 1;
+        let [max_x, max_y] = self.last_texel;
         let p = (local + self.origin - Vec2::splat(0.5))
             .max(Vec2::ZERO)
             .min(vec2(max_x as f32, max_y as f32));

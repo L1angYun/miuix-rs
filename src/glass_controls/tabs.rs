@@ -629,6 +629,21 @@ fn intrinsic_widths(ui: &Ui, labels: &[&str], previous: Option<&Arc<Widths>>) ->
     })
 }
 
+// All three rows use key(label). Keep the same focus and color animation
+// through reordering and RTL changes. Duplicate labels follow source order.
+fn tab_keys(id: Id, labels: &[&str]) -> Vec<Id> {
+    let mut occurrences = std::collections::HashMap::new();
+    labels
+        .iter()
+        .map(|&label| {
+            let rank = occurrences.entry(label).or_insert(0_usize);
+            let key = id.with((label, *rank));
+            *rank += 1;
+            key
+        })
+        .collect()
+}
+
 // Like Row.horizontalScroll, keep all tabs in the focus and accessibility
 // order. Their logical positions only depend on measured text and spacing,
 // not on the scroll position, selection or viewport.
@@ -649,16 +664,8 @@ impl ScrollSlots {
             .unwrap_or_else(|| {
                 let [gap, padding, min_width, height] = metrics;
                 let mut rows = Vec::with_capacity(widths.values.len());
-                // GlassScrollableTabRow uses key(label) around each selectable.
-                // Keep focus with its label when reordered. Equal labels use
-                // their occurrence in source order, even in RTL.
-                let mut occurrences = std::collections::HashMap::new();
-                let mut keys = Vec::with_capacity(labels.len());
                 let mut total = 0.;
-                for (&intrinsic, &label) in widths.values.iter().zip(labels) {
-                    let rank = occurrences.entry(label).or_insert(0_usize);
-                    keys.push(id.with((label, *rank)));
-                    *rank += 1;
+                for &intrinsic in &widths.values {
                     let width = min_width.max(intrinsic + padding);
                     if !rows.is_empty() {
                         total += gap;
@@ -669,7 +676,7 @@ impl ScrollSlots {
                 Arc::new(Self {
                     widths,
                     metrics,
-                    keys,
+                    keys: tab_keys(id, labels),
                     rows,
                     total,
                 })
@@ -892,6 +899,7 @@ impl Widget for GlassTabRow<'_> {
         let rtl = crate::controls::reading_rtl(ui);
         let id = response.id.with(("glass_tabs", self.mode, n, rtl));
         let scroll_id = response.id.with("glass_scroll");
+        let fixed_id = response.id.with(("glass_tabs.labels", self.mode));
         let outset = if self.shadow { SHADOW_PADDING } else { 0. };
         // A clipped row has fixed layout bounds. Skip the two font measures
         // per caption, nested scroll area and all per-tab hit records when
@@ -909,7 +917,8 @@ impl Widget for GlassTabRow<'_> {
                     previous_frame::<Arc<ScrollSlots>>(ui, scroll_id)
                         .is_some_and(|s| s.keys.contains(&focus))
                 } else {
-                    (0..n).any(|i| focus == id.with(i))
+                    previous_frame::<Arc<Vec<Id>>>(ui, fixed_id.with(self.labels))
+                        .is_some_and(|keys| keys.contains(&focus))
                 }
             })
         {
@@ -964,11 +973,17 @@ impl Widget for GlassTabRow<'_> {
             // on the first pass and give ScrollArea its private inertia
             // only while the same row remains mounted.
             let strip = child.make_persistent_id(Id::new(scroll_id));
-            if max_scroll > 0. {
+            if max_scroll > 0. && child.is_enabled() {
                 if let Some(state) = previous_frame::<ScrollState>(ui, id) {
                     state.store(ui.ctx(), strip);
-                } else if child.is_enabled() {
-                    child.interact(rect, strip.with("area"), Sense::drag());
+                } else {
+                    // The drag owner outlives the ScrollArea. A remount or
+                    // direction change must not resume the old physical drag.
+                    let area = strip.with("area");
+                    if child.ctx().is_being_dragged(area) {
+                        child.ctx().stop_dragging();
+                    }
+                    child.interact(rect, area, Sense::drag());
                 }
             }
             let scroll = ScrollArea::horizontal()
@@ -991,7 +1006,7 @@ impl Widget for GlassTabRow<'_> {
                 let track = Track::new(&slots.rows, rtl, shift);
                 self.draw(
                     ui,
-                    (id, Some(&slots.keys)),
+                    (id, &slots.keys),
                     rect,
                     &slots.rows,
                     track,
@@ -999,7 +1014,7 @@ impl Widget for GlassTabRow<'_> {
                 );
             });
             ui.data_mut(|d| d.remove::<ScrollState>(out.id));
-            if max_scroll > 0. {
+            if max_scroll > 0. && child.is_enabled() {
                 publish(ui, id, out.state);
             }
             // When the content overflows, egui inserts its own focusable
@@ -1038,7 +1053,11 @@ impl Widget for GlassTabRow<'_> {
                 })
                 .collect();
             let track = Track::new(&rows, rtl, Vec2::ZERO);
-            self.draw(ui, (id, None), rect, &rows, track, &mut response);
+            let cache = fixed_id.with(self.labels);
+            let keys = previous_frame::<Arc<Vec<Id>>>(ui, cache)
+                .unwrap_or_else(|| Arc::new(tab_keys(fixed_id, self.labels)));
+            self.draw(ui, (id, &keys), rect, &rows, track, &mut response);
+            publish(ui, cache, keys);
         }
         response.rect = rect;
         response.interact_rect = rect.intersect(ui.clip_rect());
@@ -1318,7 +1337,7 @@ impl GlassTabRow<'_> {
     fn draw(
         &mut self,
         ui: &mut Ui,
-        (id, keys): (Id, Option<&[Id]>),
+        (id, keys): (Id, &[Id]),
         rect: Rect,
         rows: &[Rect],
         track: Track,
@@ -1400,8 +1419,7 @@ impl GlassTabRow<'_> {
             if segmented && i + 1 < count {
                 area.max.x = rows[i + 1].left();
             }
-            let item = keys.map_or_else(|| id.with(i), |keys| keys[i]);
-            let mut hit = ui.interact(track.place(area), item, sense);
+            let mut hit = ui.interact(track.place(area), keys[i], sense);
             if hit
                 .hover_pos()
                 .is_some_and(|pos| !hit.interact_rect.contains(pos))
@@ -1436,11 +1454,11 @@ impl GlassTabRow<'_> {
         }
         if scroll {
             ui.set_clip_rect(paint_clip);
-            // egui may retain a click candidate across a missing widget.
-            // Re-inserting the same key must not revive an old press.
-            if fresh && held && !hits.iter().any(Response::is_pointer_button_down_on) {
-                gesture.cancelled = true;
-            }
+        }
+        // egui may retain a click candidate across a missing widget.
+        // Re-inserting the same key must not revive an old press.
+        if !draggable && fresh && held && !hits.iter().any(Response::is_pointer_button_down_on) {
+            gesture.cancelled = true;
         }
         if cancel {
             gesture.cancelled = true;
@@ -1604,7 +1622,7 @@ impl GlassTabRow<'_> {
                 *response |= hit;
                 continue;
             }
-            let motion_id = hit.id.with(self.labels[i]);
+            let motion_id = hit.id;
             let held = hit.enabled()
                 && !gesture.cancelled
                 && (gesture.drag.is_some_and(|d| d.preview == i)

@@ -134,9 +134,10 @@ pub use egui;
 pub use glass_actions::*;
 pub use glass_dialog::*;
 pub use input::{
-    PreferenceImeAction, PreferenceKeyboardOptions, PreferenceKeyboardType, SearchBar,
-    SearchBarResponse, SearchClearButton, SearchInput, TextField, TextFieldColors, TextFieldLayout,
-    TextFieldOutput, TextFieldPreference, TextFieldPreferenceColors,
+    AutofillHighlightBrush, PreferenceImeAction, PreferenceKeyboardOptions, PreferenceKeyboardType,
+    SearchBar, SearchBarResponse, SearchClearButton, SearchInput, SecureTextField,
+    SecureTextFieldPreference, TextField, TextFieldColors, TextFieldLayout, TextFieldOutput,
+    TextFieldPreference, TextFieldPreferenceColors, TextObfuscationMode, set_autofilled,
 };
 pub use list_popup::{ListPopup, ListPopupAlign, OverlayListPopup, PopupLayout};
 pub use material::*;

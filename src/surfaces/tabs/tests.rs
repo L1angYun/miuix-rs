@@ -139,6 +139,51 @@ fn custom_tab_tint_respects_the_visibility_switch_on_both_layouts() {
 }
 
 #[test]
+fn an_indication_clips_an_interior_label_to_its_own_tab_corners() {
+    for plain in [false, true] {
+        for indication in [false, true] {
+            let ctx = Context::default();
+            let mut selected = 1;
+            let mut origin = egui::Pos2::ZERO;
+            let output = ctx.run(RawInput::default(), |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    let colors = TabRowColors {
+                        selected_content_color: Color32::RED,
+                        ..TabRowColors::of(ui)
+                    };
+                    let tabs = TabRow::new(&mut selected, &["A", "HEADER", "C"])
+                        .width(380.)
+                        .height(120.)
+                        .corner_radius(50.)
+                        .content_alignment(Align2::LEFT_TOP)
+                        .indication(indication)
+                        .colors(colors);
+                    let row = ui.add(if plain { tabs.plain() } else { tabs });
+                    origin = ctx.read_response(row.id.with(1_usize)).unwrap().rect.min;
+                });
+            });
+            // The middle tab is fully inside the row's mask. For its own
+            // 50pt corner, the 45-degree tangent is x + y = 29.29pt.
+            let mut nearest = f32::INFINITY;
+            for job in ctx.tessellate(output.shapes, output.pixels_per_point) {
+                if let egui::epaint::Primitive::Mesh(mesh) = job.primitive {
+                    for vertex in mesh.vertices.iter().filter(|v| v.color == Color32::RED) {
+                        let delta = vertex.pos - origin;
+                        nearest = nearest.min(delta.x + delta.y);
+                    }
+                }
+            }
+            assert!(nearest.is_finite(), "interior text was lost");
+            assert_eq!(
+                nearest < 27.,
+                !indication,
+                "plain={plain}, nearest={nearest}"
+            );
+        }
+    }
+}
+
+#[test]
 fn minimum_width_makes_the_contour_row_scroll_and_resize_recenters() {
     let mut scene = Scene {
         selected: 4,
@@ -156,12 +201,86 @@ fn minimum_width_makes_the_contour_row_scroll_and_resize_recenters() {
     assert_eq!(hit.rect.width(), 420.);
     scene.width = 260.;
     scene.selected = 2;
-    let (hit, narrow) = scene.frame(0.2, vec![]);
+    let (_, resizing) = scene.frame(0.2, vec![]);
+    assert_eq!(resizing.offset, resizing.layout.centered(4));
+    assert!(resizing.travel.is_some());
+    let (hit, narrow) = scene.frame(1.2, vec![]);
     assert_eq!(narrow.offset, 40.);
     assert_eq!(
         scene.selected_hit.as_ref().unwrap().rect.center().x,
         hit.rect.center().x
     );
+}
+
+#[test]
+fn resizing_and_selecting_in_one_frame_starts_at_the_last_settled_tab() {
+    // TabRowResizeTest.selectionChangedWithAResizeStillAnimates.
+    for contour in [false, true] {
+        for rtl in [false, true] {
+            let mut scene = Scene {
+                width: 180.,
+                selected: 2,
+                contour,
+                rtl,
+                ..Default::default()
+            };
+            scene.frame(0., vec![]);
+            scene.width = 206.;
+            scene.selected = 4;
+            let (row, start) = scene.frame(1., vec![]);
+            let settled = scene
+                .output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    Shape::Text(t) if t.galley.text() == "Three" => Some(shape.clip_rect),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(settled.center().x, row.rect.center().x);
+            assert_eq!(start.indicator, if contour { 2. } else { 4. });
+            let (_, moving) = scene.frame(1.04, vec![]);
+            let (row, end) = scene.frame(2., vec![]);
+            assert_ne!(moving.offset, start.offset);
+            assert_ne!(moving.offset, end.offset);
+            assert_eq!(end.indicator, 4.);
+            assert_eq!(
+                scene.selected_hit.as_ref().unwrap().rect.center().x,
+                row.rect.center().x
+            );
+        }
+    }
+}
+
+#[test]
+fn direction_switch_mirrors_live_scroll_and_keeps_the_indicator_timeline() {
+    for contour in [false, true] {
+        for external in [false, true] {
+            let mut scene = Scene {
+                contour,
+                view: external.then(TabRowState::default),
+                ..Default::default()
+            };
+            scene.frame(0., vec![]);
+            scene.selected = 4;
+            scene.frame(1., vec![]);
+            let (_, before) = scene.frame(1.06, vec![]);
+            scene.rtl = true;
+            let (row, after) = scene.frame(1.06, vec![]);
+            assert!(!row.changed());
+            assert!(after.travel.is_some());
+            assert!((after.layout.reflect(after.offset) - before.offset).abs() < 0.01);
+            assert_eq!(after.indicator, before.indicator);
+            let (_, half) = scene.frame(1.1, vec![]);
+            assert_eq!(half.indicator, if contour { 2. } else { 4. });
+            assert!(half.offset < after.offset);
+            scene.rtl = false;
+            let (_, end) = scene.frame(2., vec![]);
+            assert_eq!(end.offset, end.layout.centered(4));
+            assert_eq!(end.indicator, 4.);
+            assert!(end.travel.is_none() && end.slide.is_none());
+        }
+    }
 }
 
 #[test]
@@ -1135,45 +1254,131 @@ fn squircle_clip_keeps_a_scrolled_indicator_inside_the_rounded_viewport() {
         selected_background_color: Color32::RED,
         selected_content_color: Color32::TRANSPARENT,
     };
-    for contour in [true, false] {
-        for radius in [None, Some(0.)] {
+    for (contour, radius) in [
+        (true, None),
+        (true, Some(14.)),
+        (true, Some(0.)),
+        (false, None),
+        (false, Some(0.)),
+    ] {
+        for rtl in [false, true] {
             let mut view = TabRowState::default();
             view.scroll_to(30.);
             let mut scene = Scene {
                 contour,
+                rtl,
                 colors: Some(colors),
                 radius,
                 view: Some(view),
                 ..Default::default()
             };
             let (hit, state) = scene.frame(0., vec![]);
-            assert!((state.offset - 30.).abs() < 0.01);
+            assert!((scene.view.unwrap().offset() - 30.).abs() < 0.01);
             let view = hit.rect.shrink(state.layout.inset);
             let layout_radius = state.layout.radius;
+            assert_eq!(
+                layout_radius,
+                radius.unwrap_or(if contour { 8. } else { 12. })
+            );
             let painted = |point| {
                 scene.output.shapes.iter().any(|shape| {
                     shape.clip_rect.contains(point) && covers(&shape.shape, Color32::RED, point)
                 })
             };
-            let corner = view.left_top() + vec2(0.5, 0.5);
-            if contour && radius.is_none() {
-                assert!(
-                    !painted(corner),
-                    "the scrolled indicator escaped the rounded corner (radius={layout_radius})"
+            let start = |x| {
+                if rtl {
+                    view.right() - x
+                } else {
+                    view.left() + x
+                }
+            };
+            for y in [view.top() + 0.5, view.bottom() - 0.5] {
+                // The plain row and a zero-radius contour have no rounded mask.
+                assert_eq!(
+                    painted(pos2(start(0.5), y)),
+                    !contour || layout_radius == 0.,
+                    "rtl={rtl}, contour={contour}, radius={layout_radius}, y={y}"
                 );
-            } else {
-                // Upstream applies squircleClip only to TabRowWithContour,
-                // and a zero user radius opts out of the contour clip.
-                assert!(painted(corner));
+                assert!(painted(pos2(start(layout_radius + 1.), y)));
             }
-            assert!(painted(egui::pos2(
-                view.left() + layout_radius + 1.,
-                view.center().y
-            )));
-            assert!(painted(egui::pos2(
-                view.left() + 1.,
-                view.top() + layout_radius + 1.
-            )));
+            assert!(painted(pos2(start(1.), view.center().y)));
+        }
+    }
+}
+
+#[test]
+fn desktop_contour_clip_shares_pixel_edges_with_the_scrolled_indicator_and_hover() {
+    for rtl in [false, true] {
+        let ctx = crate::typography::test_metrics_context(true);
+        let scale = 1.5;
+        ctx.set_pixels_per_point(scale);
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut view = TabRowState::default();
+        view.scroll_to(30.);
+        let mut selected = 0;
+        let mut bounds = Rect::NOTHING;
+        let mut draw = |events| {
+            let output = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        // Both axes start a quarter pixel beyond a physical edge.
+                        let slot = Rect::from_min_size(pos2(13.5, 15.5), vec2(240., 64.));
+                        let dir = if rtl {
+                            Layout::right_to_left(Align::Min)
+                        } else {
+                            Layout::left_to_right(Align::Min)
+                        };
+                        let mut ui = ui.new_child(UiBuilder::new().max_rect(slot).layout(dir));
+                        let colors = TabRowColors {
+                            selected_background_color: Color32::RED,
+                            ..TabRowColors::of(&ui)
+                        };
+                        bounds = ui
+                            .add(
+                                TabRow::new(&mut selected, &LABELS)
+                                    .list_state(&mut view)
+                                    .colors(colors)
+                                    .indication(true)
+                                    .indication_style(crate::MiuixIndication {
+                                        color: Color32::GREEN,
+                                        hover_alpha: 1.,
+                                        ..Default::default()
+                                    }),
+                            )
+                            .rect;
+                    });
+                },
+            );
+            (output, bounds)
+        };
+        let (_, row) = draw(vec![]);
+        let logical = row.shrink(CONTOUR_PADDING.round_to_pixels(scale));
+        let viewport = logical.round_to_pixels(scale);
+        assert_ne!(viewport, logical);
+        let start = |rect: Rect| if rtl { rect.right() } else { rect.left() };
+        let hover = pos2(
+            start(viewport) + if rtl { -12. } else { 12. },
+            viewport.center().y,
+        );
+        let (output, _) = draw(vec![Event::PointerMoved(hover)]);
+        for color in [Color32::RED, Color32::GREEN] {
+            let painted = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    Shape::Path(path) if path.fill == color => {
+                        Some(Rect::from_points(&path.points))
+                    }
+                    _ => None,
+                })
+                .expect("missing selected or hover fill");
+            assert!((start(painted) - start(viewport)).abs() < 0.001);
+            assert!((painted.top() - viewport.top()).abs() < 0.001);
+            assert!((painted.bottom() - viewport.bottom()).abs() < 0.001);
         }
     }
 }

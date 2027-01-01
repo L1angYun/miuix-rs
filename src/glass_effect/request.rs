@@ -9,7 +9,7 @@ use super::{
 use crate::{
     backdrop::{
         BackdropEffects, BackdropSample, LayerBackdrop, MAX_OFFSCREEN_PX, NOISE_GRAIN_THRESHOLD,
-        blur_image_with, map_runs,
+        blur_image_with, map_runs, screen_extent_px,
     },
     glass_style::{GlassDefaults, GlassStyle},
 };
@@ -60,6 +60,15 @@ impl GlassMaterialRequest {
 
     pub fn blur_radius_px(&self) -> f32 {
         self.material.blur_radius_px(self.pixels_per_point)
+    }
+
+    // A full-screen host image may already be on a reduced grid. Preserve
+    // a fractional final cell only when the supplied texture matches that
+    // grid. Otherwise the actual dimensions define the capture as before.
+    fn screen_extent(&self, image: &ColorImage) -> Vec2 {
+        let extent = screen_extent_px(self.screen_rect, self.pixels_per_point);
+        let size = Vec2::new(image.width() as f32, image.height() as f32);
+        if extent.ceil() == size { extent } else { size }
     }
 
     /// Blur a full-resolution capture, apply the material, then shade with
@@ -170,10 +179,11 @@ impl StyledGlassMaterialRequest {
 
     /// Apply this style to an unfiltered full-screen capture.
     pub fn render_image(&self, image: &mut ColorImage) {
-        self.render_region(image, Vec2::ZERO);
+        let extent = self.request.screen_extent(image);
+        self.render_region(image, Vec2::ZERO, extent);
     }
 
-    fn render_region(&self, image: &mut ColorImage, crop: Vec2) {
+    fn render_region(&self, image: &mut ColorImage, crop: Vec2, extent: Vec2) {
         let panel = &self.request;
         let radius = Vec2::splat(panel.blur_radius_px());
         // GlassEffect represents a style-only blur with a transparent
@@ -184,7 +194,7 @@ impl StyledGlassMaterialRequest {
         let noise = panel.noise_coefficient;
         let inline_noise = if blur_only { noise } else { 0.0 };
         let mut grain = false;
-        blur_image_with(image, radius, inline_noise, |level, scale| {
+        blur_image_with(image, radius, inline_noise, extent, |level, scale| {
             // Fine dither would turn into blotches on upscale. Visible
             // grain stays inline only for oversized offscreen surfaces.
             let density = panel.pixels_per_point;
@@ -207,7 +217,7 @@ impl StyledGlassMaterialRequest {
                 }
                 layer.request.pixels_per_point /= scale;
             }
-            layer.apply_to_blurred(level);
+            layer.apply_layer(level, extent / scale);
         });
         if grain {
             self.request.apply_grain(image, crop);
@@ -227,27 +237,16 @@ impl StyledGlassMaterialRequest {
         texture: impl FnMut(TextureId) -> Option<&'t ColorImage>,
     ) -> Option<ColorImage> {
         source.sample(ui, self.request.rect, &BackdropEffects::new(), |sample| {
-            self.render_sample(sample, texture)
+            self.capture_sample(sample, texture)
+                .map(PendingGlass::render)
         })
-    }
-
-    fn render_sample<'t>(
-        &self,
-        sample: BackdropSample<'_>,
-        texture: impl FnMut(TextureId) -> Option<&'t ColorImage>,
-    ) -> Option<ColorImage> {
-        let panel = *self;
-        Some(
-            self.capture_sample(sample, texture)?
-                .finish(|region, origin| panel.render_region(region, origin.to_vec2())),
-        )
     }
 
     fn capture_sample<'t>(
         &self,
         sample: BackdropSample<'_>,
         texture: impl FnMut(TextureId) -> Option<&'t ColorImage>,
-    ) -> Option<crate::backdrop::PendingBackdrop> {
+    ) -> Option<PendingGlass> {
         let panel = &self.request;
         let effects = BackdropEffects::new().blur(Vec2::splat(panel.material.blur_radius_px(1.0)));
         // Test visibility against the panel first. Only shading needs the
@@ -257,12 +256,16 @@ impl StyledGlassMaterialRequest {
         } else {
             sample.rect
         };
-        BackdropSample {
+        let pending = BackdropSample {
             effects: &effects,
             rect,
             ..sample
         }
-        .pending_image_with(texture)
+        .pending_image_with(texture)?;
+        Some(PendingGlass {
+            panel: *self,
+            pending,
+        })
     }
 
     /// Render into a dedicated, caller-retained texture slot. Pass the same
@@ -326,7 +329,7 @@ impl StyledGlassMaterialRequest {
             let key = Id::new("miuix.glass.software");
             let old = output.as_ref().map(TextureHandle::id);
             let valid = old.filter(|&id| {
-                let size = (sample.screen_rect.size() * sample.pixels_per_point).round();
+                let size = screen_extent_px(sample.screen_rect, sample.pixels_per_point).ceil();
                 ctx.tex_manager()
                     .read()
                     .meta(id)
@@ -385,7 +388,7 @@ impl StyledGlassMaterialRequest {
                 return Some(id);
             }
             let shapes = sample.shapes;
-            let image = panel.render_sample(sample, texture)?;
+            let image = panel.capture_sample(sample, texture)?.render();
             // A retained copy of the old handle (e.g. an exiting menu) must
             // keep its own pixels when the source or optics have changed.
             // Keep the CPU copy too: a glass surface painted behind another
@@ -427,6 +430,11 @@ impl StyledGlassMaterialRequest {
     /// Apply glass directly on an already blurred grid. The final shader
     /// adds dither before quantization and keeps it out of refraction taps.
     pub fn apply_to_blurred(&self, image: &mut ColorImage) {
+        let extent = self.request.screen_extent(image);
+        self.apply_layer(image, extent);
+    }
+
+    fn apply_layer(&self, image: &mut ColorImage, extent: Vec2) {
         if image.pixels.is_empty()
             || image.width().checked_mul(image.height()) != Some(image.pixels.len())
         {
@@ -435,7 +443,7 @@ impl StyledGlassMaterialRequest {
         let panel = &self.request;
         if panel.shading {
             panel.apply_colors(image, 0.);
-            let _ = super::refraction::shade(image, panel, self.style, self.tint);
+            let _ = super::refraction::shade(image, panel, self.style, self.tint, extent);
         } else {
             panel.apply_colors(image, panel.noise_coefficient);
         }
@@ -464,8 +472,7 @@ impl StyledGlassMaterialRequest {
                 pixels_per_point: sample.pixels_per_point * scale,
                 ..sample
             };
-            let pending = panel.capture_sample(sample, texture)?;
-            Some(PendingGlass { panel, pending })
+            panel.capture_sample(sample, texture)
         })
     }
 }
@@ -483,7 +490,7 @@ impl PendingGlass {
     pub fn render(self) -> ColorImage {
         let panel = self.panel;
         self.pending
-            .finish(|region, origin| panel.render_region(region, origin.to_vec2()))
+            .finish(|region, origin, extent| panel.render_region(region, origin.to_vec2(), extent))
     }
 }
 
@@ -656,6 +663,41 @@ mod tests {
     }
 
     #[test]
+    fn host_glass_and_cached_capture_keep_integer_screen_pixels_at_fractional_density() {
+        // At 1.2 px/pt, f32 division followed by multiplication produces
+        // 390.00003 and 479.99997. Both represent whole-pixel viewports.
+        let density = 1.2;
+        for width in [390, 480] {
+            let screen = Rect::from_min_size(pos2(0., 0.), vec2(width as f32 / density, 20.));
+            let mut panel = request(screen);
+            panel.material.blur_radius = 0.;
+            panel.pixels_per_point = density;
+            let image = ColorImage::filled([width, 24], Color32::BLUE);
+            assert_eq!(panel.screen_extent(&image), vec2(width as f32, 24.));
+            let panel = panel.with_style(GlassDefaults::STYLE);
+            let mut input = RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(density);
+            let _ = Context::default().run(input, |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    let source = LayerBackdrop::new(ui.id()).background(Color32::BLUE);
+                    source.record(ui, screen, |_| {});
+                    let mut slot = None;
+                    let id = panel.texture(ui, &source, &mut slot).unwrap();
+                    assert_eq!(slot.as_ref().unwrap().size(), image.size);
+                    assert_eq!(panel.texture(ui, &source, &mut slot), Some(id));
+                });
+            });
+        }
+    }
+
+    #[test]
     fn software_cache_is_bounded_and_rechecks_replaced_recordings_in_one_pass() {
         let screen = Rect::from_min_size(pos2(0., 0.), vec2(32., 16.));
         let mut panel = request(screen);
@@ -797,9 +839,14 @@ mod tests {
         panel.apply_to_blurred(&mut no_noise);
         assert_ne!(flat, no_noise[(48, 24)]);
         panel.noise_coefficient = 0.1;
-        let area =
-            super::super::refraction::shade(&mut expected, &panel, GlassDefaults::STYLE, None)
-                .unwrap();
+        let area = super::super::refraction::shade(
+            &mut expected,
+            &panel,
+            GlassDefaults::STYLE,
+            None,
+            screen.size(),
+        )
+        .unwrap();
         let mut image = raw;
         panel.apply_to_blurred(&mut image);
         assert_ne!(image[(48, 24)], no_noise[(48, 24)]);

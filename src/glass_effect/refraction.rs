@@ -12,6 +12,7 @@ mod sampling;
 mod tests;
 
 use super::{GlassMaterialRequest, dither};
+use crate::backdrop::covered_texels;
 use crate::glass_style::{GlassDefaults, GlassStyle};
 use color::{Rgb, Sample};
 pub use contour::GlassSilhouette;
@@ -24,6 +25,7 @@ const TINT_GRID_STEP: f32 = 8.0;
 struct Shader {
     shape: GlassSilhouette,
     origin: Vec2,
+    last_texel: [usize; 2],
     style: GlassStyle,
     tint: Rgb,
     wide_radius: Vec2,
@@ -38,6 +40,7 @@ impl Shader {
         request: &GlassMaterialRequest,
         mut style: GlassStyle,
         tint: Option<Color32>,
+        extent: Vec2,
     ) -> Self {
         let density = request.pixels_per_point;
         let scale = density / GlassDefaults::SOURCE_DENSITY;
@@ -66,6 +69,13 @@ impl Shader {
         Self {
             shape,
             origin: (request.rect.min - request.screen_rect.min) * density,
+            // GlassUniforms keeps the allocated size for the wide radius
+            // but in_maxCoord stops at the last fully covered texel. The
+            // supplied extent is already in this layer's texels.
+            last_texel: [
+                covered_texels(extent.x, 1.0, image.width()) - 1,
+                covered_texels(extent.y, 1.0, image.height()) - 1,
+            ],
             style,
             tint: [r, g, b].map(|c| f32::from(c) / 255.0),
             wide_radius: Vec2::splat(reach).min(half),
@@ -172,6 +182,7 @@ pub(super) fn shade(
     request: &GlassMaterialRequest,
     style: GlassStyle,
     tint: Option<Color32>,
+    extent: Vec2,
 ) -> Option<Rect> {
     if !request.shading
         || !request.rect.is_positive()
@@ -184,7 +195,7 @@ pub(super) fn shade(
     {
         return None;
     }
-    let shader = Shader::new(image, request, style, tint);
+    let shader = Shader::new(image, request, style, tint, extent);
     if !shader.origin.is_finite() || !shader.shape.size.is_finite() || !shader.overspill.is_finite()
     {
         return None;
@@ -201,7 +212,17 @@ pub(super) fn shade(
         pos2(x.end as f32, y.end as f32),
     );
     let width = image.width();
-    let coord = |x: usize, y: usize| vec2(x as f32 + 0.5, y as f32 + 0.5);
+    // At reduced density a partial output cell's center may lie beyond
+    // even the overspill of a full-width panel. Evaluate it at the input
+    // boundary so bilinear reconstruction cannot fade to transparent.
+    let last_center = vec2(width as f32, image.height() as f32) - Vec2::splat(0.5);
+    let excess = (last_center - extent).max(Vec2::ZERO);
+    let limit = if excess.length_sq() >= shader.overspill * shader.overspill {
+        extent
+    } else {
+        last_center
+    };
+    let coord = |x: usize, y: usize| vec2(x as f32 + 0.5, y as f32 + 0.5).min(limit);
     let alpha = shader.style.inner.alpha;
     let unshaded = 1.0 - shader.style.background.un_shade <= 1e-6;
     if unshaded || alpha <= 0.0 || !alpha.is_finite() {

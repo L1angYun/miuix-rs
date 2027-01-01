@@ -470,15 +470,51 @@ mod tests {
         round_trip(Color32::from_rgba_unmultiplied(1, 61, 255, 191));
     }
 
+    // OkHsvTransformsTest checks exact packed bytes, including the normalized
+    // channel representation used by OkHsvColorPicker.
+    fn exact_ok_hsv_round_trip(color: Color32) -> OkHsv {
+        let hsv = OkHsv::from(color);
+        assert!(
+            [hsv.h, hsv.s, hsv.v].into_iter().all(f32::is_finite),
+            "{color:?} -> {hsv:?}"
+        );
+        assert_eq!(hsv.to_color(), color, "{hsv:?}");
+        let [h, s, v] = hsv.to_normalized();
+        assert_eq!(OkHsv::from_normalized(h, s, v).to_color(), color, "{hsv:?}");
+        hsv
+    }
+
     #[test]
     fn all_grays_are_achromatic_and_finite() {
         for gray in 0..=255 {
             let color = Color32::from_gray(gray);
-            let hsv = OkHsv::from(color);
+            let hsv = exact_ok_hsv_round_trip(color);
             assert_eq!((hsv.h, hsv.s), (0.0, 0.0));
-            assert!(hsv.v.is_finite());
+            assert!((0.0..=100.0).contains(&hsv.v));
             assert_eq!(OkLch::from(color).c, 0.0);
             round_trip(color);
+        }
+    }
+
+    #[test]
+    fn ok_hsv_preserves_blue_and_near_gray_exactly() {
+        for color in [
+            Color32::from_rgb(0x34, 0x82, 0xff),
+            Color32::from_rgb(0xeb, 0xea, 0xea),
+        ] {
+            assert!(exact_ok_hsv_round_trip(color).s > 0.0);
+        }
+    }
+
+    #[test]
+    fn ok_hsv_zero_value_is_black_before_byte_conversion() {
+        for saturation in [0.0, 0.5, 1.0] {
+            let hsv = OkHsv::from_normalized(0.3, saturation, 0.0).with_alpha(0.4);
+            assert_eq!(
+                Rgb::from(hsv),
+                Rgb::new(0.0, 0.0, 0.0).with_alpha(0.4),
+                "{hsv:?}"
+            );
         }
     }
 

@@ -281,7 +281,6 @@ impl Metrics {
             && self.inset == other.inset
             && self.density == other.density
             && self.platform == other.platform
-            && self.rtl == other.rtl
     }
 
     fn extent(self) -> f32 {
@@ -426,16 +425,21 @@ impl State {
         }
     }
 
-    fn resize(&mut self, layout: Metrics, selected: usize) {
-        if self.layout.width != layout.width {
-            // Width is measured on every layout. Changing it must not restart
-            // a contour slide, whose progress is expressed in tab positions.
-            self.offset = if self.travel.is_some() {
-                self.offset.min(layout.max_scroll())
+    fn resize(&mut self, layout: Metrics) {
+        let resized = self.layout.width != layout.width;
+        if resized || self.layout.rtl != layout.rtl {
+            // LazyListState measures from logical start. Mirror both the
+            // viewport and spring origin without restarting the indicator.
+            let rebase = |offset| layout.reflect(self.layout.reflect(offset));
+            if let Some(travel) = &mut self.travel {
+                travel.from = rebase(travel.from);
+            }
+            self.offset = if resized && self.travel.is_none() {
+                // availableWidthModifier centers the last settled tab.
+                // A simultaneous selection change still animates from it.
+                layout.centered(self.settled)
             } else {
-                // A responsive layout may change the selection and width
-                // together. Center the current input on the first resized pass.
-                layout.centered(selected)
+                rebase(self.offset)
             };
             self.scroll = None;
         }
@@ -635,7 +639,7 @@ impl Widget for TabRow<'_> {
             // Preserve a manually scrolled position while a parent list
             // clips the row, without running hidden animation or layout.
             if let Some(mut state) = old {
-                state.resize(layout, *self.selected);
+                state.resize(layout);
                 if state.selected != *self.selected
                     || state.travel.is_some()
                     || state.slide.is_some()
@@ -677,12 +681,24 @@ impl Widget for TabRow<'_> {
             ui.painter()
                 .rect_filled(surface, 0., colors.background_color);
         }
-        let clip_first = ui.painter().add(egui::Shape::Noop);
-        let draw_indicator = |list: &Ui, area: Rect, strip: Rect, position: f32| {
+        // TabRowWithContour clips after padding, outside the scrolling content.
+        // Use the indicator's stationary pixel edges for the mask too. Clipping
+        // to the logical hit box would shave off a fractional row or column.
+        let viewport = surface_bounds(view, density, platform);
+        let clip_first = (self.contour && layout.radius > 0. && view.is_positive())
+            .then(|| ui.ctx().graphics_mut(|g| g.entry(ui.layer_id()).next_idx()));
+        let clip_content = |ui: &Ui| {
+            if let Some(first) = clip_first {
+                let path = corners.points(viewport, layout.radius);
+                crate::material::clip::PreparedClip::new(&path)
+                    .children_preserving_contained(ui, first, viewport);
+            }
+        };
+        let draw_indicator = |list: &Ui, area: Rect, position: f32| {
             let left = layout.indicator_left(area, view, position);
             let indicator = Rect::from_min_size(
-                egui::pos2(left, strip.top()),
-                vec2(layout.item, strip.height()),
+                egui::pos2(left, viewport.top()),
+                vec2(layout.item, viewport.height()),
             );
             if indicator.intersects(list.clip_rect()) {
                 corners.fill(
@@ -702,24 +718,14 @@ impl Widget for TabRow<'_> {
                 if layout.rtl {
                     area.min.x = view.right() - layout.item;
                 }
-                draw_indicator(
-                    ui,
-                    area,
-                    surface_bounds(view, density, platform),
-                    *self.selected as f32,
-                );
+                draw_indicator(ui, area, *self.selected as f32);
             }
-            let clip = (self.contour && layout.radius > 0. && view.is_positive())
-                .then(|| corners.points(view, layout.radius));
-            if let Some(clip) = clip {
-                crate::material::clip::PreparedClip::new(&clip)
-                    .children_preserving_contained(ui, clip_first, view);
-            }
+            clip_content(ui);
             return response;
         }
         let now = ui.input(|i| i.time);
         let mut state = old.unwrap_or_else(|| State::new(layout, *self.selected));
-        state.resize(layout, *self.selected);
+        state.resize(layout);
         let request = self
             .list_state
             .as_deref_mut()
@@ -761,13 +767,13 @@ impl Widget for TabRow<'_> {
             };
             // Align the stationary edges before adding the indicator's fractional
             // travel. A scrolling row owns its horizontal position throughout.
-            let strip = surface_bounds(area, density, platform);
+            let strip_left = surface_bounds(area, density, platform).left();
             let painted = |mut bounds: Rect| {
                 if platform {
-                    bounds.min.y = strip.top();
-                    bounds.max.y = strip.bottom();
+                    bounds.min.y = viewport.top();
+                    bounds.max.y = viewport.bottom();
                     if !scrollable {
-                        bounds = bounds.translate(vec2(strip.left() - area.left(), 0.));
+                        bounds = bounds.translate(vec2(strip_left - area.left(), 0.));
                     }
                 }
                 bounds
@@ -850,7 +856,7 @@ impl Widget for TabRow<'_> {
                 list.ctx().request_repaint();
             }
             if *self.selected < layout.count {
-                draw_indicator(list, area, strip, state.indicator);
+                draw_indicator(list, area, state.indicator);
             }
             let styles = TextStyles::of(list);
             let size = if self.contour {
@@ -922,13 +928,25 @@ impl Widget for TabRow<'_> {
                 let style = TextStyle::new(size);
                 let style = if selected { style.bold() } else { style };
                 let content = tab.rect.shrink2(vec2(padding, 0.));
-                let elided = if !content.intersect(clip).is_positive() {
+                let visible = content.intersect(clip).is_positive();
+                // With an indication, TabItem and TabItemWithContour clip the
+                // label as well as the already rounded tint. This mask moves
+                // with the item, independently of the stationary row contour.
+                let label_first = (visible && self.indication && layout.radius > 0.).then(|| {
+                    list.ctx()
+                        .graphics_mut(|g| g.entry(list.layer_id()).next_idx())
+                });
+                let elided = if !visible {
                     !content.is_positive()
                 } else if platform {
                     aligned_label(list, content, label, style, color, alignment)
                 } else {
                     line(list, content, label, style.font_id(list), color, alignment)
                 };
+                if let Some(first) = label_first {
+                    let path = corners.points(bounds, layout.radius);
+                    crate::material::clip::PreparedClip::new(&path).children(list, first, bounds);
+                }
                 if elided {
                     tab = tab.on_hover_text(label);
                 }
@@ -973,12 +991,7 @@ impl Widget for TabRow<'_> {
         } else {
             draw(&mut row);
         }
-        let clip = (self.contour && layout.radius > 0. && view.is_positive())
-            .then(|| corners.points(view, layout.radius));
-        if let Some(clip) = clip {
-            crate::material::clip::PreparedClip::new(&clip)
-                .children_preserving_contained(ui, clip_first, view);
-        }
+        clip_content(ui);
         if let Some(list) = self.list_state {
             list.record(&state);
         }

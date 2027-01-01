@@ -10,11 +10,17 @@ impl TextFieldPreference<'_> {
         &mut self,
         ui: &mut Ui,
         id: Id,
-        style: TextStyle,
-        colors: TextFieldPreferenceColors,
-        painted: bool,
-        rtl: bool,
+        appearance: FieldStyle,
+        password: Option<secure::Password>,
+        outer: &Ui,
+        row: egui::Rect,
     ) -> (Response, bool) {
+        let FieldStyle {
+            style,
+            colors,
+            painted,
+            rtl,
+        } = appearance;
         let enabled = ui.is_enabled();
 
         let bounds = ui.max_rect();
@@ -33,10 +39,24 @@ impl TextFieldPreference<'_> {
             cursor
         };
         transform::activate_editor(ui.ctx(), id);
-        if let Some(state) = self.state.as_deref() {
-            TextEdit::store_state(ui.ctx(), id, state.clone());
-        }
-        let mut preview = transform::preview_with_mode(ui, id, self.text, writable, true, false);
+        let session = if let Some(password) = password {
+            Some(transform::PasswordSession::open(
+                ui,
+                id,
+                self.state.as_deref(),
+                self.text,
+                password.mode,
+                password.character,
+                writable,
+            ))
+        } else {
+            if let Some(state) = self.state.as_deref() {
+                TextEdit::store_state(ui.ctx(), id, state.clone());
+            }
+            None
+        };
+        let mut preview =
+            transform::preview_with_mode(ui, id, self.text, writable, true, session.is_some());
         let composing = preview.is_some();
         let font = style.font_id(ui);
         let layout = |ui: &Ui, text: &str| {
@@ -45,7 +65,11 @@ impl TextFieldPreference<'_> {
             let mut job = if text.is_empty() {
                 egui::text::LayoutJob::simple_singleline(String::new(), font.clone(), ink)
             } else {
-                style.layout_job(ui, &single_line_value(text), ink, f32::INFINITY)
+                let display = match &session {
+                    Some(session) => session.display(text).into(),
+                    None => single_line_value(text),
+                };
+                style.layout_job(ui, &display, ink, f32::INFINITY)
             };
             job.break_on_newline = false;
             for section in &mut job.sections {
@@ -60,15 +84,15 @@ impl TextFieldPreference<'_> {
                 self.text,
                 transform::Rules {
                     read_only: self.read_only,
-                    password: false,
+                    password: session.is_some(),
                     pending: composing,
                     margin: Margin::ZERO,
                     single: true,
                     enter_inserts: false,
                     char_limit: usize::MAX,
-                    limit: None,
+                    limit: self.reject_limit,
                     accept: None,
-                    edit: None,
+                    edit: self.edit_check.as_deref(),
                     transform: self.transform.as_deref(),
                 },
                 |s| layout(ui, s),
@@ -76,6 +100,10 @@ impl TextFieldPreference<'_> {
         } else {
             None
         };
+        let submitted = batch.as_ref().is_some_and(|b| b.submit);
+        if let Some(session) = &session {
+            session.prepare(ui, id, self.text, composing, submitted);
+        }
 
         // Keep the placeholder out of the editor's selection, undo and IME
         // buffers. Paint below the caret and hide it on a first insertion.
@@ -136,7 +164,13 @@ impl TextFieldPreference<'_> {
         } else {
             self.title
         };
-        let mut layouter = |ui: &Ui, buf: &dyn TextBuffer, _: f32| layout(ui, buf.as_str());
+        let mut layouter = |ui: &Ui, buf: &dyn TextBuffer, _: f32| {
+            let galley = layout(ui, buf.as_str());
+            match &session {
+                Some(session) => session.for_editor(galley),
+                None => galley,
+            }
+        };
         let editor = TextEdit::singleline(buffer)
             .id(id)
             .frame(false)
@@ -149,6 +183,7 @@ impl TextFieldPreference<'_> {
             .min_size(vec2(0., bounds.height()))
             .return_key(None)
             .interactive(enabled)
+            .password(session.is_some())
             .hint_text(hint::semantics(ui, accessible_hint))
             .layouter(&mut layouter);
         let out = transform::show_editor(ui, id, editor);
@@ -161,7 +196,6 @@ impl TextFieldPreference<'_> {
                 crate::typography::mask::editor_line(ui, first, &out, style, ink, align);
             }
         }
-        let submitted = batch.as_ref().is_some_and(|b| b.submit);
         if let Some(batch) = batch {
             ui.input_mut(|input| input.events = batch.original);
         }
@@ -172,14 +206,30 @@ impl TextFieldPreference<'_> {
         if self.read_only {
             response.flags.remove(egui::response::Flags::CHANGED);
         }
+        crate::input::autofill::paint(
+            outer,
+            &response,
+            row,
+            bounds.intersect(out.text_clip_rect),
+            (self.text.as_str(), &out.galley),
+            out.galley_pos,
+            crate::input::autofill::Field::Preference,
+        );
         let state = if let Some(preview) = preview {
-            TextEdit::store_state(ui.ctx(), id, preview.state.clone());
+            if session.is_none() {
+                TextEdit::store_state(ui.ctx(), id, preview.state.clone());
+            }
             preview.state
         } else {
             // A first pointer press can share its input batch with Delete.
             // Match the offset TextEdit saved while the row was unfocused.
             transform::remember_offset(ui, id, out.galley_pos.x - out.text_clip_rect.left());
             out.state
+        };
+        let state = if let Some(session) = session {
+            session.finish(ui, id, self.text, state, response.has_focus() && !submitted)
+        } else {
+            state
         };
         if let Some(external) = self.state.as_deref_mut() {
             *external = state;

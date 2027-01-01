@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Rust adaptation of the Apache-2.0 basic/ColorPalette.kt.
 
-use super::{Hsv, sliders, with_alpha};
+use super::{ColorBinding, Hsv, sliders, with_alpha};
 use crate::Palette;
 use egui::{
     Color32, ColorImage, CursorIcon, EventFilter, Key, PointerButton, Rect, Response, Sense,
@@ -48,7 +48,8 @@ impl egui::cache::ComputerMut<Dimensions, PaletteSlot> for Palettes {
 struct GridState {
     dimensions: Dimensions,
     selected: usize,
-    last: Color32,
+    // Input RGB may differ from the nearest swatch until the first edit.
+    rgb: Color32,
     press: Option<GridPress>,
 }
 
@@ -183,7 +184,7 @@ impl Grid {
     pub fn show(
         self,
         ui: &mut Ui,
-        color: &mut Color32,
+        binding: ColorBinding<'_>,
         width: Option<f32>,
         preview: bool,
         alpha: bool,
@@ -208,10 +209,10 @@ impl Grid {
                 .max(1.),
         ];
         let size = vec2(pixels[0], pixels[1]) / density;
-        let pitch = sliders::pitch(ui);
-        let extra = pitch * (f32::from(preview) + f32::from(alpha));
-        let (rect, mut response) = ui.allocate_exact_size(size + vec2(0., extra), Sense::hover());
-        let origin = rect.min + vec2(0., pitch * f32::from(preview));
+        let id = ui.auto_id_with("miuix_palette");
+        let (sections, mut response) =
+            super::visibility::Sections::allocate(ui, id, size, preview, alpha);
+        let origin = sections.origin;
         let area = Rect::from_min_size(
             pos2(
                 (origin.x * density).round() / density,
@@ -219,22 +220,23 @@ impl Grid {
             ),
             size,
         );
-        let id = response.id.with("miuix_palette");
         let dimensions = (self.rows, self.hues, self.gray);
-        let old = *color;
+        let mut color = *binding.packed;
         let slot = crate::presented::get::<PaletteSlot, Palettes, _>(ui.ctx(), dimensions);
         let colors = slot.get_or_init(|| self.swatches());
-        let mut state = ui
-            .data(|d| d.get_temp::<GridState>(id))
+        let previous = ui.data(|d| d.get_temp::<GridState>(id));
+        let rgb = binding.base(previous.map(|s| s.rgb));
+        let mut state = previous
             .filter(|s| s.dimensions == dimensions)
             .unwrap_or_else(|| GridState {
                 dimensions,
-                selected: self.nearest(old, colors),
-                last: old,
+                selected: self.nearest(rgb, colors),
+                rgb,
                 press: None,
             });
-        if state.last != old && with_alpha(colors[state.selected], old.a()) != old {
-            state.selected = self.nearest(old, colors);
+        if state.rgb != rgb {
+            state.selected = self.nearest(rgb, colors);
+            state.rgb = rgb;
         }
         let rtl = crate::controls::reading_rtl(ui);
         let mirror = |column: usize| if rtl { cols - 1 - column } else { column };
@@ -292,7 +294,7 @@ impl Grid {
         state.selected = index;
         let base = colors[index];
         if pick {
-            *color = with_alpha(base, old.a());
+            color = with_alpha(base, color.a());
         }
         grid.widget_info(|| {
             WidgetInfo::labeled(
@@ -337,25 +339,19 @@ impl Grid {
             }
         }
         response |= grid;
-        if alpha {
-            response |= sliders::alpha_slider(
-                ui,
-                id.with("alpha"),
-                sliders::bottom(rect),
-                base,
-                color,
-                crate::controls::SliderHapticEffect::default(),
-                extension,
-            );
+        sections.draw(
+            ui,
+            &mut response,
+            base,
+            &mut color,
+            crate::controls::SliderHapticEffect::default(),
+            extension,
+        );
+        if pick || *binding.packed != color {
+            state.rgb = base;
         }
-        if preview {
-            sliders::preview(ui, rect, *color, extension);
-        }
-        state.last = *color;
         ui.data_mut(|d| d.insert_temp(id, state));
-        if old != *color {
-            response.mark_changed();
-        }
+        binding.finish(&mut response, color, base, pick);
         response
     }
 }

@@ -582,6 +582,9 @@ fn a_page_uploads_once_then_merges_glyphs_by_shelf_and_expires() {
     assert_eq!(pixels[(1, 1)], Color32::RED);
     assert_eq!(pixels[(4, 2)], Color32::TRANSPARENT);
     assert_eq!(pixels[(5, 3)], Color32::GREEN);
+    let snapshot = pixels;
+    let atlas = shared(&ctx);
+    assert!(Arc::ptr_eq(&snapshot, &atlas.lock().unwrap().pages[0].cpu));
     let blank = ctx.run(Default::default(), |_| {});
     assert!(!blank.textures_delta.free.contains(&page));
     let (next, delta) = append(&[Color32::BLUE, Color32::WHITE]);
@@ -592,12 +595,73 @@ fn a_page_uploads_once_then_merges_glyphs_by_shelf_and_expires() {
     assert_eq!(pixels[(0, 0)], Color32::BLUE);
     assert_eq!(pixels[(2, 1)], Color32::TRANSPARENT);
     assert_eq!(pixels[(5, 2)], Color32::WHITE);
+    assert_eq!(snapshot[(9, 1)], Color32::TRANSPARENT);
+    assert_eq!(snapshot[(14, 3)], Color32::TRANSPARENT);
+    {
+        let atlas = atlas.lock().unwrap();
+        let cpu = &atlas.pages[0].cpu;
+        assert!(!Arc::ptr_eq(cpu, &snapshot));
+        assert_eq!(cpu[(1, 1)], Color32::RED);
+        assert_eq!(cpu[(9, 1)], Color32::BLUE);
+        assert_eq!(cpu[(14, 3)], Color32::WHITE);
+    }
+    drop(atlas);
     let mut expired = false;
     for _ in 0..GRACE_PASSES {
         let out = ctx.run(Default::default(), |_| {});
         expired |= out.textures_delta.free.contains(&page);
     }
     assert!(expired);
+}
+
+#[test]
+fn merged_uploads_stop_at_a_new_shelf_and_keep_the_tallest_glyph() {
+    let ctx = Context::default();
+    let defs = egui::FontDefinitions::default();
+    let face = &defs.font_data["Hack"];
+    let append = |tiles: &[([usize; 2], Color32)]| {
+        let mut id = TextureId::default();
+        let out = ctx.run(Default::default(), |ctx| {
+            let request = Request::new(ctx, face, 16., 0);
+            let atlas = shared(ctx);
+            let mut atlas = atlas.lock().unwrap();
+            for &(size, color) in tiles {
+                let (page, pos) = atlas.place(&request, size).unwrap();
+                assert_eq!(page, 0);
+                id = atlas.pages[page].image.id();
+                atlas.pages[page].pending.push(Upload {
+                    pos,
+                    bitmap: ColorImage::filled(size, color),
+                });
+            }
+        });
+        out.textures_delta
+            .set
+            .into_iter()
+            .filter_map(|(texture, delta)| (texture == id).then_some(delta))
+            .collect::<Vec<_>>()
+    };
+    let _ = append(&[([2, 2], Color32::RED)]);
+    // After 4 padded texels, the next three tiles consume 4 + 6 + 498.
+    // The fourth tile starts a new shelf and can be sent unmodified.
+    let deltas = append(&[
+        ([2, 1], Color32::BLACK),
+        ([4, 6], Color32::BLUE),
+        ([PAGE - 16, 3], Color32::GREEN),
+        ([1, 4], Color32::WHITE),
+    ]);
+    assert_eq!(deltas.len(), 2);
+    assert_eq!(deltas[0].pos, Some([5, 1]));
+    let egui::ImageData::Color(strip) = &deltas[0].image;
+    assert_eq!(strip.size, [PAGE - 6, 6]);
+    assert_eq!(strip[(0, 0)], Color32::BLACK);
+    assert_eq!(strip[(0, 1)], Color32::TRANSPARENT);
+    assert_eq!(strip[(4, 5)], Color32::BLUE);
+    assert_eq!(strip[(PAGE - 7, 2)], Color32::GREEN);
+    assert_eq!(deltas[1].pos, Some([1, 9]));
+    let egui::ImageData::Color(last) = &deltas[1].image;
+    assert_eq!(last.size, [1, 4]);
+    assert_eq!(last.pixels, [Color32::WHITE; 4]);
 }
 
 #[test]

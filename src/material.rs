@@ -649,7 +649,9 @@ fn reading_rtl(ui: &Ui) -> bool {
 // Express the screen in the same space as the contour before sampling it.
 pub(crate) fn backdrop_screen(painter: &Painter) -> Rect {
     let ctx = painter.ctx();
-    let screen = ctx.screen_rect();
+    // UVs address the physical render target. The context's layout bounds
+    // round to points and can displace even an integer-pixel trailing edge.
+    let screen = ctx.input(|input| input.screen_rect());
     ctx.layer_transform_from_global(painter.layer_id())
         .map_or(screen, |local| local.mul_rect(screen))
 }

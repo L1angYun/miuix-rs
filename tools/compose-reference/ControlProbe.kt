@@ -46,10 +46,11 @@ private fun ImageComposeScene.editor(id: Int? = null): SemanticsNode {
     val editors = mutableListOf<SemanticsNode>()
     fun visit(node: SemanticsNode) {
         val config = node.config
+        // The password flag can be on a parent in the unmerged tree.
+        if (config.getOrNull(SemanticsProperties.Password) != null) return
         val matches = if (id == null) config.getOrNull(SemanticsProperties.Focused) == true else node.id == id
         if (matches &&
             config.getOrNull(SemanticsProperties.Disabled) == null &&
-            config.getOrNull(SemanticsProperties.Password) == null &&
             config.getOrNull(SemanticsProperties.EditableText) != null
         ) {
             editors.add(node)
@@ -145,6 +146,9 @@ private fun ImageComposeScene.preferenceTarget(point: Offset, disabled: Boolean)
         node.config.getOrNull(SemanticsProperties.Text)?.any { it.text == title } == true ||
             node.children.any { hasTitle(it, title) }
     fun visit(node: SemanticsNode) {
+        // The following SecureTextFieldPreference card also has a Disabled row.
+        // Exclude that subtree before inspecting any ordinary editor's value.
+        if (node.config.getOrNull(SemanticsProperties.Password) != null) return
         if (node.boundsInRoot.height > 0f &&
             node.config.getOrNull(SemanticsProperties.EditableText) != null
         ) fields.add(node)

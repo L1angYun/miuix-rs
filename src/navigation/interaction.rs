@@ -11,6 +11,8 @@ struct Press {
     origin: Pos2,
     last: Pos2,
     contact: Option<(egui::TouchDeviceId, egui::TouchId)>,
+    pointer_backed: bool,
+    drag_at_down: Option<Id>,
 }
 
 #[derive(Default)]
@@ -111,7 +113,17 @@ impl Input {
         // Keep screen coordinates for movement thresholds. A scroll or a
         // translated parent can move the target while the finger is still.
         press = press.filter(|p| {
+            // A drag-only parent can already hold the pointer on down.
+            // A later handoff consumes this click, even when the next
+            // event is up and only drag_stopped still names the owner.
+            let taken = p.pointer_backed
+                && ui.ctx().interaction_snapshot(|s| {
+                    s.dragged
+                        .or(s.drag_stopped)
+                        .is_some_and(|owner| owner != p.target && Some(owner) != p.drag_at_down)
+                });
             frame.wrapping_sub(p.frame) <= 1
+                && !taken
                 && target(p.last).is_some_and(|(_, hit)| hit.id == p.target)
                 && visible(p.last)
         });
@@ -144,11 +156,23 @@ impl Input {
                     if press.is_some() {
                         continue;
                     }
-                    // Paired input must pass egui's hit test. Touch-only
-                    // hosts have no pointer capture, so check the layer and
-                    // the actual down position against the clipped cell.
-                    let raw_touch = ui.input(|i| matches!(i.events[order], Event::Touch { .. }));
-                    if ((raw_touch || queued) && visible(pos))
+                    // navigation_events retains the native start in both
+                    // echo orders. Only an unpaired touch lacks a pointer
+                    // hit test and must rely on the layer and clipped cell.
+                    let primary_down = |event: &Event| {
+                        matches!(
+                            event,
+                            Event::PointerButton {
+                                pos: down,
+                                button: PointerButton::Primary,
+                                pressed: true,
+                                ..
+                            } if *down == pos
+                        )
+                    };
+                    let pointer_backed =
+                        contact.is_none() || ui.input(|i| i.events.iter().any(primary_down));
+                    if ((!pointer_backed || queued) && visible(pos))
                         || hit.is_pointer_button_down_on()
                         || hit.clicked_by(PointerButton::Primary)
                     {
@@ -158,6 +182,8 @@ impl Input {
                             origin: pos,
                             last: pos,
                             contact,
+                            pointer_backed,
+                            drag_at_down: ui.ctx().dragged_id(),
                         });
                     }
                 }

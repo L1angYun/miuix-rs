@@ -189,16 +189,16 @@ mod tests {
                     assert!((sizes.iter().sum::<f32>() + 140. - out.content_size.y).abs() < 0.1);
                 });
             });
-            assert_eq!(sizes.len(), 33);
+            assert_eq!(sizes.len(), 34);
             assert!(sizes.iter().all(|size| *size > 0.));
             // The eight UI destinations are individual lazy rows. The
             // final row owns the gap before the preference title.
-            assert_eq!(sizes[19], sizes[12] + 12.);
-            assert_eq!(sizes[20], sizes[22]);
-            assert_eq!(sizes[20], sizes[27]);
+            assert_eq!(sizes[20], sizes[13] + 12.);
+            assert_eq!(sizes[21], sizes[23]);
+            assert_eq!(sizes[21], sizes[28]);
             // Only glass combines its title, preference and lower gap.
-            assert_eq!(sizes[26], sizes[20] + sizes[21]);
-            assert_eq!(sizes[32], 12.);
+            assert_eq!(sizes[27], sizes[21] + sizes[22]);
+            assert_eq!(sizes[33], 12.);
             sizes
         };
         let collapsed = render(false);

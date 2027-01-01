@@ -2,7 +2,10 @@
 
 //! Optional offscreen renderer for ordinary egui meshes and the font atlas.
 
-use super::{BackdropSample, chain::Plan, effects::valid_image, valid_area, valid_transform};
+use super::{
+    BackdropSample, chain::Plan, effects::valid_image, screen_extent_px, valid_area,
+    valid_transform,
+};
 use egui::{
     Color32, ColorImage, Mesh, Pos2, Rect, TextureHandle, TextureId, TextureOptions, Vec2,
     emath::TSTransform,
@@ -16,16 +19,22 @@ use egui::{
 pub(crate) struct PendingBackdrop {
     region: ColorImage,
     bounds: Rect,
-    full: bool,
     screen_size: [usize; 2],
 }
 
 impl PendingBackdrop {
+    /// Return the captured pixels and their original screen-pixel origin.
+    /// A content mask can reuse this grid without a second viewport transform.
+    pub(crate) fn into_region(self) -> (ColorImage, Pos2) {
+        (self.region, self.bounds.min)
+    }
+
     /// Run the filter on any thread, then pad the result into a screen-sized
     /// image suitable for `Context::load_texture`.
-    pub(crate) fn finish(mut self, filter: impl FnOnce(&mut ColorImage, Pos2)) -> ColorImage {
-        filter(&mut self.region, self.bounds.min);
-        if self.full {
+    /// Pass the unrounded padded extent alongside the integer crop origin.
+    pub(crate) fn finish(mut self, filter: impl FnOnce(&mut ColorImage, Pos2, Vec2)) -> ColorImage {
+        filter(&mut self.region, self.bounds.min, self.bounds.size());
+        if self.region.size == self.screen_size {
             return self.region;
         }
         let mut image = ColorImage::filled(self.screen_size, Color32::TRANSPARENT);
@@ -68,48 +77,17 @@ impl BackdropSample<'_> {
         &self,
         texture: impl FnMut(TextureId) -> Option<&'a ColorImage>,
     ) -> Option<ColorImage> {
-        self.image_with_filter(texture, |image, origin| {
+        let pending = self.pending_image_with(texture)?;
+        Some(pending.finish(|image, origin, extent| {
             let density = self.pixels_per_point;
             let to_pixels = TSTransform::new(-self.screen_rect.min.to_vec2() * density, density);
             let surface = (to_pixels * self.rect).translate(-origin.to_vec2());
-            self.effects.apply_region(image, density, surface);
-        })
+            self.effects
+                .apply_recording(image, density, surface, Vec2::ZERO, true, extent);
+        }))
     }
 
-    // Glass reuses this capture and its padding, but combines its own optics
-    // with the blur before upscaling. The origin is in physical screen pixels.
-    pub(crate) fn image_with_filter<'a>(
-        &self,
-        mut texture: impl FnMut(TextureId) -> Option<&'a ColorImage>,
-        filter: impl FnOnce(&mut ColorImage, Pos2),
-    ) -> Option<ColorImage> {
-        // A standalone screen image maps the exact screen_rect to UV 0..1.
-        // Unlike a region drawn back into the viewport, it has its own origin.
-        let density = self.pixels_per_point;
-        let view = self.screen_rect;
-        let screen = Rect::from_min_size(Pos2::ZERO, (view.size() * density).round());
-        let pixels = TSTransform::new(-view.min.to_vec2() * density, density);
-        let grid = PixelGrid::on_grid(self, 1., pixels, screen)?;
-        let size = grid.screen.size();
-        if size.max_elem() > grid.limit {
-            return None;
-        }
-        let (bounds, offset) = self.filter_bounds(&grid, grid.surface, self.effects.plan())?;
-        let mut region = self.capture_region(&grid, bounds, offset, &mut texture)?;
-        filter(&mut region, bounds.min);
-        if bounds == grid.screen {
-            return Some(region);
-        }
-        let mut image =
-            ColorImage::filled([size.x as usize, size.y as usize], Color32::TRANSPARENT);
-        for (y, row) in region.pixels.chunks_exact(region.width()).enumerate() {
-            let offset = (bounds.min.y as usize + y) * image.width() + bounds.min.x as usize;
-            image.pixels[offset..offset + row.len()].copy_from_slice(row);
-        }
-        Some(image)
-    }
-
-    /// Capture the same padded region as [Self::image_with_filter] without
+    /// Capture the same padded region as [Self::image_with] without
     /// running its filter. The caller finishes the capture later, possibly on
     /// another thread, so expensive optics never stall the UI frame.
     pub(crate) fn pending_image_with<'a>(
@@ -118,19 +96,46 @@ impl BackdropSample<'_> {
     ) -> Option<PendingBackdrop> {
         let density = self.pixels_per_point;
         let view = self.screen_rect;
-        let screen = Rect::from_min_size(Pos2::ZERO, (view.size() * density).round());
+        let screen = Rect::from_min_size(Pos2::ZERO, screen_extent_px(view, density));
         let pixels = TSTransform::new(-view.min.to_vec2() * density, density);
         let grid = PixelGrid::on_grid(self, 1., pixels, screen)?;
-        let size = grid.screen.size();
+        let size = grid.screen.size().ceil();
         if size.max_elem() > grid.limit {
             return None;
         }
-        let (bounds, offset) = self.filter_bounds(&grid, grid.surface, self.effects.plan())?;
-        let region = self.capture_region(&grid, bounds, offset, &mut texture)?;
+        // Unlike a viewport scissor, a screen texture must cover the entire
+        // requested extent. Keep the original trailing edge for every level.
+        let padding = grid.padding(self.effects.plan());
+        let crop = grid.surface.expand2(padding).intersect(grid.input);
+        let end = crop.max.ceil();
+        let origin = crop.min.round().min(end - Vec2::splat(1.));
+        let bounds = Rect::from_min_max(origin, crop.max);
+        let mut region = self.capture_region(&grid, bounds, Vec2::ZERO, &mut texture)?;
+        // Blur reads only complete source texels. Ordinary content, including
+        // DstIn masks, keeps every rasterized center and its own alpha. Only a
+        // missing center at the physical screen edge needs extending for UVs.
+        let reaches = self.source_rect.max.min(self.rect.max);
+        let extend = |axis: usize| {
+            if padding != Vec2::ZERO {
+                crop.max[axis] < end[axis]
+            } else {
+                reaches[axis] >= view.max[axis] && crop.max[axis].round() < end[axis]
+            }
+        };
+        let [w, h] = region.size;
+        if w > 1 && extend(0) {
+            for row in region.pixels.chunks_exact_mut(w) {
+                row[w - 1] = row[w - 2];
+            }
+        }
+        if h > 1 && extend(1) {
+            region
+                .pixels
+                .copy_within((h - 2) * w..(h - 1) * w, (h - 1) * w);
+        }
         Some(PendingBackdrop {
             region,
             bounds,
-            full: bounds == grid.screen,
             screen_size: [size.x as usize, size.y as usize],
         })
     }
@@ -143,14 +148,7 @@ impl BackdropSample<'_> {
     ) -> Option<(Rect, Vec2)> {
         // A scissor may reduce the input, but cannot change the phase of its
         // box prefilter or dither. Preserve the full recording's origin.
-        let reach = plan.padding(grid.effect_density);
-        // Pointwise ramps (including zero-radius tints) have no spatial
-        // dependencies. Never request an adjacent texture just for them.
-        let padding = if reach != Vec2::ZERO {
-            reach + Vec2::splat(1.)
-        } else {
-            Vec2::ZERO
-        };
+        let padding = grid.padding(plan);
         let padded = |rect: Rect| {
             let crop = rect.expand2(padding).intersect(grid.input);
             Rect::from_min_max(crop.min.round(), crop.max.round())
@@ -163,7 +161,7 @@ impl BackdropSample<'_> {
         if !bounds.is_positive() {
             return None;
         }
-        if reach != Vec2::ZERO && bounds != full {
+        if padding != Vec2::ZERO && bounds != full {
             let step = plan.tile_step(grid.effect_density);
             if step.max_elem() > 1. {
                 // Include the complete neighbouring cells needed by bilinear
@@ -187,11 +185,21 @@ impl BackdropSample<'_> {
         texture: &mut impl FnMut(TextureId) -> Option<&'a ColorImage>,
     ) -> Option<ColorImage> {
         let mut region = self.capture_region(grid, bounds, offset, texture)?;
+        // The scissor rounds its endpoints on the viewport grid. A rounded-up
+        // source edge still has to stop the filter at the last full texel.
+        // Only the complete padded recording can impose such a stop, never
+        // a tile boundary inside that recording.
+        let end = grid
+            .surface
+            .expand2(grid.padding(plan))
+            .max
+            .min(grid.input.max);
+        let recording = Rect::from_min_max(bounds.min, bounds.max.min(end));
         plan.apply_tile(
             &mut region,
             grid.effect_density,
             grid.surface,
-            bounds.min.to_vec2(),
+            recording,
             offset,
             source_over,
         );
@@ -205,10 +213,10 @@ impl BackdropSample<'_> {
         offset: Vec2,
         texture: &mut impl FnMut(TextureId) -> Option<&'a ColorImage>,
     ) -> Option<ColorImage> {
-        if bounds.size().max_elem() > grid.limit {
+        let extent = bounds.size().ceil();
+        if extent.max_elem() > grid.limit {
             return None;
         }
-        let extent = bounds.size();
         let mut region =
             ColorImage::filled([extent.x as usize, extent.y as usize], Color32::TRANSPARENT);
         self.draw_into(&mut region, grid.raster(bounds, offset), texture)?;
@@ -221,9 +229,11 @@ impl BackdropSample<'_> {
         raster: Raster,
         texture: &mut impl FnMut(TextureId) -> Option<&'a ColorImage>,
     ) -> Option<()> {
-        let extent = vec2(region.width() as f32, region.height() as f32);
+        let bounds = raster.clip;
+        if !bounds.is_positive() {
+            return Some(());
+        }
         let atlas = self.ctx.fonts(|f| f.texture_atlas());
-        let bounds = Rect::from_min_size(raster.offset.to_pos2(), extent);
         let transform = raster.transform;
         for command in self.primitives_in(Some(transform.inverse() * bounds)) {
             let mapped = transform * command.clip_rect;
@@ -255,11 +265,11 @@ impl BackdropSample<'_> {
 }
 
 // All tiles evaluate edge functions and barycentric weights in the same
-// input frame. The offset locates this buffer within that frame.
+// input frame. The clip locates the rasterized pixels within that frame.
 #[derive(Clone, Copy)]
 pub(super) struct Raster {
     transform: TSTransform,
-    offset: Vec2,
+    clip: Rect,
 }
 
 pub(super) struct PixelGrid {
@@ -274,11 +284,29 @@ pub(super) struct PixelGrid {
 }
 
 impl PixelGrid {
+    fn padding(&self, plan: Plan<'_>) -> Vec2 {
+        // Pointwise ramps (including zero-radius tints) have no spatial
+        // dependencies. Never request an adjacent texture just for them.
+        let reach = plan.padding(self.effect_density);
+        if reach != Vec2::ZERO {
+            reach + Vec2::splat(1.)
+        } else {
+            Vec2::ZERO
+        }
+    }
+
     pub fn new(sample: &BackdropSample<'_>, layer_scale: f32) -> Option<Self> {
         // egui rounds each viewport and scissor endpoint in target pixels.
         // Subtracting a fractional screen origin before rounding shifts the crop.
         let pixels = TSTransform::from_scaling(sample.pixels_per_point);
-        Self::on_grid(sample, layer_scale, pixels, pixels * sample.screen_rect)
+        let mut screen = pixels * sample.screen_rect;
+        let extent = screen_extent_px(sample.screen_rect, sample.pixels_per_point);
+        for axis in 0..2 {
+            if screen.min[axis].fract() == 0. && extent[axis].fract() == 0. {
+                screen.max[axis] = screen.min[axis] + extent[axis];
+            }
+        }
+        Self::on_grid(sample, layer_scale, pixels, screen)
     }
 
     fn on_grid(
@@ -298,8 +326,18 @@ impl PixelGrid {
         {
             return None;
         }
-        let surface = to_pixels * sample.rect;
-        let input = (to_pixels * sample.source_rect).intersect(screen);
+        let mut surface = to_pixels * sample.rect;
+        let mut input = (to_pixels * sample.source_rect).intersect(screen);
+        // A flush surface or input must end at that very same pixel,
+        // including when mapping from a nonzero screen origin.
+        for axis in 0..2 {
+            if sample.rect.max[axis] == sample.screen_rect.max[axis] {
+                surface.max[axis] = screen.max[axis];
+            }
+            if sample.source_rect.max[axis] >= sample.screen_rect.max[axis] {
+                input.max[axis] = screen.max[axis];
+            }
+        }
         if !valid_area(screen) || !valid_area(surface) || !input.intersect(surface).is_positive() {
             return None;
         }
@@ -326,7 +364,10 @@ impl PixelGrid {
         let origin = bounds.min - offset;
         Raster {
             transform: TSTransform::from_translation(-origin.to_vec2()) * self.to_pixels,
-            offset,
+            // The allocation rounds outwards, but the scissor still follows
+            // egui's pixel-center rule. Do not draw a neighboring primitive
+            // solely because a final, unpopulated texel was allocated.
+            clip: Rect::from_min_size(offset.to_pos2(), bounds.size().round()),
         }
     }
 }
@@ -347,7 +388,14 @@ fn draw(
             vertex.pos = raster.transform * vertex.pos;
             vertex
         });
-        triangle_at(target, clip, vertices, image, raster.offset, |_| true);
+        triangle_at(
+            target,
+            clip,
+            vertices,
+            image,
+            raster.clip.min.to_vec2(),
+            |_| true,
+        );
     }
     Some(())
 }
@@ -453,6 +501,133 @@ mod tests {
         BackdropEffects, BackdropPipeline, BackdropTransform, BlurBlendMode, LayerBackdrop,
     };
     use egui::{Context, Id, RawInput, Ui, UiBuilder};
+
+    fn frame(screen: Rect, density: f32, mut run: impl FnMut(&mut Ui)) {
+        let mut input = RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(density);
+        let _ = Context::default().run(input, |ctx| {
+            let mut ui = Ui::new(
+                ctx.clone(),
+                Id::new("edge"),
+                UiBuilder::new().max_rect(screen),
+            );
+            run(&mut ui);
+        });
+    }
+
+    #[test]
+    fn integer_viewports_survive_noninteger_density_without_gaining_or_losing_an_edge() {
+        let density = 1.2;
+        let pixels = vec2(390., 480.);
+        let screen = Rect::from_min_size(Pos2::ZERO, pixels / density);
+        // One round-trip lands above an integer, the other just below it.
+        assert!(screen.width() * density > pixels.x);
+        assert!(screen.height() * density < pixels.y);
+        assert_eq!(screen_extent_px(screen, density), pixels);
+        let fractional =
+            Rect::from_min_size(Pos2::ZERO, vec2(pixels.x.next_up(), pixels.y.next_down()));
+        assert_eq!(screen_extent_px(fractional, 1.), fractional.size());
+        frame(screen, density, |ui| {
+            let page = LayerBackdrop::new(Id::new("corner"));
+            page.record(ui, screen, |ui| {
+                let mut mesh = Mesh::default();
+                let corner =
+                    Rect::from_min_max(screen.max - Vec2::splat(0.75 / density), screen.max);
+                mesh.add_colored_rect(corner, Color32::GREEN);
+                ui.painter().add(mesh);
+            });
+            page.sample(ui, screen, &BackdropEffects::new(), |sample| {
+                let grid = PixelGrid::new(&sample, 1.)?;
+                assert_eq!(grid.surface.max, pixels.to_pos2());
+                assert_eq!(grid.input.max, pixels.to_pos2());
+                let pending = sample.pending_image_with(|_| None)?;
+                let image = pending.finish(|_, origin, extent| {
+                    assert_eq!(origin, Pos2::ZERO);
+                    assert_eq!(extent, pixels);
+                });
+                assert_eq!(image.size, [390, 480]);
+                assert_eq!(image[(389, 479)], Color32::GREEN);
+                Some(())
+            })
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn unfiltered_content_keeps_the_last_rasterized_alpha_on_both_axes() {
+        let screen = Rect::from_min_size(pos2(8., 12.), vec2(48., 48.));
+        let right = Color32::from_white_alpha(73);
+        let bottom = Color32::from_black_alpha(112);
+        for density in [1., 1.25, 1.5] {
+            let panel = Rect::from_min_size(
+                screen.min + vec2(5., 7.) / density,
+                vec2(8.75, 6.75) / density,
+            );
+            frame(screen, density, |ui| {
+                let page = LayerBackdrop::new(Id::new("mask"));
+                page.record(ui, panel, |ui| {
+                    let mut mesh = Mesh::default();
+                    mesh.add_colored_rect(panel.with_min_x(panel.left() + 8. / density), right);
+                    mesh.add_colored_rect(panel.with_min_y(panel.top() + 6. / density), bottom);
+                    ui.painter().add(mesh);
+                });
+                page.sample(ui, panel, &BackdropEffects::new(), |sample| {
+                    for (view, expected) in [(screen, pos2(5., 7.)), (panel, Pos2::ZERO)] {
+                        let layer = BackdropSample {
+                            screen_rect: view,
+                            ..sample
+                        };
+                        let (crop, origin) = layer.pending_image_with(|_| None)?.into_region();
+                        assert_eq!(origin, expected);
+                        assert_eq!(crop.size, [9, 7]);
+                        assert_eq!(crop[(8, 3)], right);
+                        assert_eq!(crop[(2, 6)], bottom);
+                        assert_eq!(crop[(7, 5)], Color32::TRANSPARENT);
+                        let full = layer.image()?;
+                        assert_eq!(full[(origin.x as usize + 8, origin.y as usize + 3)], right);
+                        assert_eq!(full[(origin.x as usize + 2, origin.y as usize + 6)], bottom);
+                    }
+                    Some(())
+                })
+                .unwrap();
+            });
+        }
+    }
+
+    #[test]
+    fn interior_subpixel_tail_neither_duplicates_coverage_nor_reads_the_next_texture() {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::splat(48.));
+        let panel = Rect::from_min_size(pos2(2., 3.), vec2(8.25, 6.25));
+        frame(screen, 1., |ui| {
+            let page = LayerBackdrop::new(Id::new("clip")).background(Color32::BLUE);
+            page.record(ui, screen, |ui| {
+                ui.painter().image(
+                    TextureId::User(42),
+                    screen.with_min_x(panel.right()),
+                    Rect::from_min_size(Pos2::ZERO, Vec2::splat(1.)),
+                    Color32::WHITE,
+                );
+            });
+            page.sample(ui, panel, &BackdropEffects::new(), |sample| {
+                let pending = sample.pending_image_with(|_| panic!("outside the scissor"))?;
+                let (crop, origin) = pending.into_region();
+                assert_eq!(origin, panel.min);
+                assert_eq!(crop.size, [9, 7]);
+                assert_eq!(crop[(7, 5)], Color32::BLUE);
+                assert_eq!(crop[(8, 5)], Color32::TRANSPARENT);
+                assert_eq!(crop[(7, 6)], Color32::TRANSPARENT);
+                Some(())
+            })
+            .unwrap();
+        });
+    }
 
     #[test]
     fn rotated_mesh_keeps_the_full_input_edge_rule_across_tiles() {

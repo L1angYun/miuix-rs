@@ -418,6 +418,9 @@ impl<'a> GlassSecondaryPopup<'a> {
             }
             output = Some(result);
         }
+        // We took the old state before layout. Only a nested show with the
+        // same viewport and salt could have installed a new owner since.
+        let replaced = || ctx.data(|d| d.get_temp::<State>(key).is_some());
         if !*open && (was_open || requested) {
             state.outside = OutsidePress::default();
             if let Some(focused) = ctx.memory(|m| m.focused())
@@ -433,6 +436,10 @@ impl<'a> GlassSecondaryPopup<'a> {
                 }
                 if let Some(callback) = self.dismiss.take() {
                     callback();
+                    // Never finish or replay an old exit over its replacement.
+                    if replaced() {
+                        return (output, true);
+                    }
                 }
             }
         }
@@ -445,6 +452,15 @@ impl<'a> GlassSecondaryPopup<'a> {
             }
             if let Some(callback) = self.finished {
                 callback();
+                if replaced() {
+                    return (output, true);
+                }
+                // The owner may have reopened after we sampled its flag.
+                // A settled spring no longer schedules a frame of its own.
+                ctx.request_discard("Read the updated glass submenu visibility");
+                if !ctx.will_discard() {
+                    ctx.request_repaint();
+                }
             }
             return (output, false);
         }

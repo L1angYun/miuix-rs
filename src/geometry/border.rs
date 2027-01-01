@@ -159,7 +159,7 @@ struct Builder {
     offsets: Vec<Pos2>,
     solid: std::ops::Range<usize>,
     opacity: f32,
-    fill: bool,
+    core_coverage: f32,
 }
 
 impl ComputerMut<Key, Arc<Mesh>> for Builder {
@@ -356,10 +356,20 @@ impl Builder {
             start
         };
         self.solid = start..end + n;
-        self.fill = fill;
-        if !fill && feather > 0. {
-            ring(width - half + feather)?;
-        }
+        self.core_coverage = if fill {
+            1.
+        } else if feather > 0. {
+            // As the hole closes, the two inner AA ramps overlap. Their
+            // sum is constant within the overlap. Stop at its near edge
+            // and paint the core once, avoiding a transparent centre seam
+            // or two overlapping translucent strokes.
+            let tail = width - half + feather;
+            let overlap = 2. * (tail - limit).max(0.);
+            ring(tail - overlap)?;
+            (overlap / feather).min(1.) as f32
+        } else {
+            0.
+        };
         Some(())
     }
 
@@ -372,12 +382,21 @@ impl Builder {
         };
         let mut mesh = Mesh::default();
         let n = self.faces.len();
+        let core_start = self.offsets.len() - n;
+        let fill = self.core_coverage > 0.;
+        let core = if fill {
+            ink.gamma_multiply(self.core_coverage)
+        } else {
+            Color32::TRANSPARENT
+        };
         mesh.reserve_vertices(self.offsets.len());
-        mesh.reserve_triangles(2 * (self.offsets.len() - n) + n * usize::from(self.fill));
+        mesh.reserve_triangles(2 * core_start + n * usize::from(fill));
         for (i, p) in self.offsets.iter().enumerate() {
             // Always place from local coordinates, never by moving the prior frame.
             let color = if self.solid.contains(&i) {
                 ink
+            } else if i >= core_start {
+                core
             } else {
                 Color32::TRANSPARENT
             };
@@ -396,10 +415,13 @@ impl Builder {
                 }
             }
         }
-        if self.fill {
-            let start = self.solid.start as u32;
-            for i in 2..n as u32 {
-                mesh.add_triangle(start, start + i - 1, start + i);
+        if fill {
+            let start = core_start as u32;
+            let ring = &self.offsets[core_start..];
+            for i in 2..n {
+                if ring[i - 1] != ring[i] && ring[i - 1] != ring[0] && ring[i] != ring[0] {
+                    mesh.add_triangle(start, start + i as u32 - 1, start + i as u32);
+                }
             }
         }
         mesh

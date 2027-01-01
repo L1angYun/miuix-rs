@@ -1,6 +1,6 @@
 // Copyright 2026, compose-miuix-ui contributors
 // SPDX-License-Identifier: GPL-3.0-only
-// Includes cases from LayerBackdropCaptureTest.kt (Apache-2.0).
+// Includes cases from LayerBackdropCaptureTest.kt and LayerRecorderTest.kt (Apache-2.0).
 
 use super::*;
 use egui::{ColorImage, Pos2, RawInput, TextureId, UiBuilder, Vec2, pos2, vec2};
@@ -810,24 +810,179 @@ fn progressive_tint_does_not_turn_faint_outer_taps_opaque() {
 }
 
 #[test]
+fn backdrop_texture_sizes_cover_fractional_extents_with_safe_tap_centers() {
+    let record = |extent, scale| level::RecordingSize::new(extent, Vec2::splat(scale), Vec2::ZERO);
+    for (extent, scale, size, covered) in [
+        (vec2(1220., 900.), 16., [77, 57], [76, 56]),
+        (vec2(1175., 420.), 16., [74, 27], [73, 26]),
+        (vec2(1206., 1206.), 16., [76, 76], [75, 75]),
+        (vec2(1220., 900.), 9.513657, [129, 95], [128, 94]),
+        (vec2(100.25, 200.5), 1., [101, 201], [100, 200]),
+        (vec2(1200.25, 1200.25), 16., [76, 76], [75, 75]),
+        (vec2(1200., 1440.), 16., [75, 90], [75, 90]),
+        (vec2(1280., 1080.), 16., [80, 68], [80, 67]),
+        (vec2(0., 4.), 16., [1, 1], [1, 1]),
+    ] {
+        let layer = record(extent, scale);
+        assert_eq!((layer.size, layer.covered), (size, covered));
+    }
+    for scale in [1., 1.6817929, 4., 8., 9.513657, 16.] {
+        for width in [
+            1080., 1170., 1175., 1200., 1206., 1220., 1260., 1280., 1440.,
+        ] {
+            let layer = record(Vec2::splat(width), scale);
+            assert!(layer.size[0] as f32 * scale >= width);
+            assert!((1..=layer.size[0]).contains(&layer.covered[0]));
+            assert!(layer.covered[0] as f32 * scale <= width + 1e-3);
+        }
+    }
+    assert_eq!(covered_texels(1220., 16., 64), 64);
+}
+
+#[test]
+fn screen_texture_and_pending_crop_retain_the_same_fractional_edge() {
+    frame(&Context::default(), 1., |ui, rect| {
+        let view = Rect::from_min_size(rect.min, vec2(32.25, 24.25));
+        let source = LayerBackdrop::new(Id::new("fractional-screen")).background(Color32::BLUE);
+        source.record(ui, view, |_| {});
+        source
+            .sample(ui, view, &BackdropEffects::new(), |sample| {
+                let sample = BackdropSample {
+                    screen_rect: view,
+                    ..sample
+                };
+                let screen = sample.image()?;
+                assert_eq!(screen.size, [33, 25]);
+                assert_ne!(screen[(32, 24)], Color32::TRANSPARENT);
+                assert_eq!(screen[(32, 24)], screen[(31, 23)]);
+                let pending = sample.pending_image_with(|_| None)?;
+                let finished = pending.finish(|region, origin, extent| {
+                    assert_eq!(origin, Pos2::ZERO);
+                    assert_eq!(extent, view.size());
+                    assert_eq!(region.size, [33, 25]);
+                });
+                assert_eq!(finished, screen);
+                Some(())
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+fn rounded_viewport_scissors_and_screen_textures_agree_on_partial_source_cells() {
+    frame(&Context::default(), 1., |ui, rect| {
+        let view = Rect::from_min_size(rect.min, vec2(47.75, 31.75));
+        let source = LayerBackdrop::new(Id::new("fractional-source")).background(Color32::BLACK);
+        source.record(ui, view, |ui| {
+            ui.painter()
+                .rect_filled(view.with_min_x(view.left() + 41.), 0, Color32::WHITE);
+        });
+        let full = ProgressiveBlur {
+            start_fraction: 1.,
+            end_fraction: 2.,
+            ..ProgressiveBlur::TOP
+        };
+        for effects in [
+            BackdropEffects::new().blur(Vec2::splat(100.)),
+            BackdropEffects::new().progressive_blur(Vec2::splat(80.), full),
+        ] {
+            source
+                .sample(ui, view, &effects, |sample| {
+                    let screen = sample.image()?;
+                    let region = sample.render_region(&BackdropPipeline::default(), |_| None)?;
+                    assert_eq!(region.image.size, [48, 32]);
+                    assert_eq!(region.image[(47, 31)], Color32::BLACK);
+                    for y in 0..32 {
+                        for x in 0..48 {
+                            assert_eq!(screen[(x, y)], region.image[(x, y)]);
+                        }
+                    }
+                    Some(())
+                })
+                .unwrap();
+        }
+    });
+}
+
+#[test]
+fn ordinary_blur_allocates_the_tail_but_never_reads_its_partial_box() {
+    for (size, extent, [width, height], expected) in [
+        ([33, 17], vec2(33., 17.), [32, 16], [3, 2]),
+        // Rounding the input to 48x32 first would admit a white third
+        // column and a white second row into both Gaussian passes.
+        ([48, 32], vec2(47.25, 31.75), [32, 16], [3, 2]),
+        // Even the fallback single box must stay inside the source.
+        ([15, 15], vec2(14.25, 14.25), [14, 14], [1, 1]),
+    ] {
+        let mut image = ColorImage::filled(size, Color32::WHITE);
+        for row in image.pixels.chunks_exact_mut(size[0]).take(height) {
+            row[..width].fill(Color32::BLACK);
+        }
+        let mut seen = false;
+        blur_image_with(&mut image, Vec2::splat(100.), 0., extent, |layer, scale| {
+            assert_eq!(scale, 16.);
+            assert_eq!(layer.size, expected);
+            assert!(layer.pixels.iter().all(|p| *p == Color32::BLACK));
+            seen = true;
+        });
+        assert!(seen);
+        assert!(image.pixels.iter().all(|p| *p == Color32::BLACK));
+    }
+}
+
+#[test]
+fn both_blur_axes_clamp_the_center_even_on_the_clear_end_of_a_ramp() {
+    let clear = ProgressiveBlur {
+        start_fraction: -1.,
+        end_fraction: 0.,
+        ..ProgressiveBlur::LEFT
+    };
+    let extent = vec2(7.75, 7.25);
+    for radius in [vec2(4., 0.), vec2(0., 4.), Vec2::splat(4.)] {
+        for effects in [
+            BackdropEffects::new().blur(radius),
+            BackdropEffects::new().progressive_blur(radius, clear),
+        ] {
+            let mut image = ColorImage::filled([8, 8], Color32::WHITE);
+            for row in image.pixels.as_chunks_mut::<8>().0.iter_mut().take(7) {
+                row[..7].fill(Color32::BLACK);
+            }
+            effects.apply_recording(
+                &mut image,
+                1.,
+                Rect::from_min_size(Pos2::ZERO, extent),
+                Vec2::ZERO,
+                false,
+                extent,
+            );
+            assert!(image.pixels.iter().all(|p| *p == Color32::BLACK));
+        }
+    }
+}
+
+#[test]
 fn progressive_primary_replays_at_its_recorded_scale_after_rounding() {
-    // At level 8× these widths all round to three texels. A vertical blur
-    // keeps the same horizontal step [black, black, white] in each case.
+    // The white box enters the 8× primary only when fully covered. The
+    // vertical pass must also clamp its inactive horizontal coordinate.
     let full = ProgressiveBlur {
         start_fraction: 1.,
         end_fraction: 2.,
         ..ProgressiveBlur::TOP
     };
     let chain = BackdropEffects::new().progressive_blur(vec2(0., 80.), full);
-    for width in [20, 24, 27] {
+    for width in [17, 20, 23, 24, 27, 31] {
         let mut image = ColorImage::filled([width, 8], Color32::BLACK);
         for row in image.pixels.chunks_exact_mut(width) {
             row[16..].fill(Color32::WHITE);
         }
         chain.apply(&mut image, 1.);
+        if width < 24 {
+            assert!(image.pixels.iter().all(|p| *p == Color32::BLACK));
+            continue;
+        }
         // Center x=15.5 is 7/16 of the way from x=12 to x=20.
         assert_eq!(image[(15, 4)], Color32::from_gray(112));
-        assert_eq!(image[(width - 1, 4)].a(), 255);
+        assert_eq!(image[(width - 1, 4)], Color32::WHITE);
     }
 }
 

@@ -351,6 +351,95 @@ fn back_keys_close_only_the_secondary_layer_once() {
 }
 
 #[test]
+fn dismiss_request_can_replace_the_submenu_without_an_old_exit_overwriting_it() {
+    for animate in [false, true] {
+        let ctx = Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        ctx.style_mut(|s| s.animation_time = f32::from(animate));
+        let moved = anchor().translate(vec2(0., 90.));
+        let mut open = true;
+        let mut finished = 0;
+        for (time, back) in [(0., false), (0.9, false), (1., true)] {
+            let mut raw = RawInput {
+                time: Some(time),
+                screen_rect: Some(host()),
+                ..Default::default()
+            };
+            if back {
+                raw.events.push(Event::Key {
+                    key: Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            let _ = ctx.run(raw, |ctx| {
+                GlassSecondaryPopup::new("replace", anchor())
+                    .on_dismiss_request(|| {
+                        let mut replacement = true;
+                        GlassSecondaryPopup::new("replace", moved)
+                            .show(ctx, &mut replacement, |ui| ui.button("Second"))
+                            .unwrap();
+                    })
+                    .on_dismiss_finished(|| finished += 1)
+                    .show(ctx, &mut open, |ui| ui.button("First"));
+            });
+        }
+        assert!(!open);
+        assert_eq!(finished, 0);
+        let key = GlassSecondaryPopup::new("replace", moved).id.with("state");
+        let state = ctx.data(|d| d.get_temp::<State>(key)).unwrap();
+        assert!(state.motion.open && state.picture.is_some());
+        assert_eq!(state.anchor, Some(moved));
+    }
+}
+
+#[test]
+fn completion_reopens_the_submenu_even_when_the_last_spring_has_settled() {
+    use std::cell::Cell;
+    for passes in [1usize, 2] {
+        let ctx = Context::default();
+        ctx.options_mut(|o| o.max_passes = passes.try_into().unwrap());
+        let visible = Cell::new(true);
+        let finished = Cell::new(0);
+        let frame = |time| {
+            let _ = ctx.run(
+                RawInput {
+                    time: Some(time),
+                    screen_rect: Some(host()),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let mut open = visible.get();
+                    GlassSecondaryPopup::new("again", anchor())
+                        .on_dismiss_finished(|| {
+                            finished.set(finished.get() + 1);
+                            visible.set(true);
+                        })
+                        .show(ctx, &mut open, |ui| ui.button("Choice"));
+                },
+            );
+        };
+        frame(0.);
+        frame(0.9);
+        visible.set(false);
+        frame(1.);
+        frame(2.);
+        assert_eq!(finished.get(), 1);
+        if passes == 1 {
+            assert!(ctx.has_requested_repaint());
+            frame(2.01);
+        }
+        let key = GlassSecondaryPopup::new("again", anchor()).id.with("state");
+        let state = ctx.data(|d| d.get_temp::<State>(key)).unwrap();
+        assert!(state.motion.open && state.picture.is_some());
+        frame(3.);
+        assert_eq!(finished.get(), 1);
+    }
+}
+
+#[test]
 fn a_zero_alpha_cascade_skips_replay_and_releases_input_on_a_single_pass_host() {
     let ctx = Context::default();
     ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());

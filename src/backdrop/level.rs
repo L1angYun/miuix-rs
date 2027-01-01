@@ -1,9 +1,41 @@
 // Copyright 2026, compose-miuix-ui contributors
 // SPDX-License-Identifier: GPL-3.0-only
-// Adapted from internal/BlurEffect.kt and DrawBackdropModifier.kt (Apache-2.0).
+// Adapted from internal/{BlurEffect,LayerRecorder}.kt and DrawBackdropModifier.kt (Apache-2.0).
 
 use super::software::bilinear_at;
 use egui::{Color32, ColorImage, Vec2, vec2};
+
+/// Number of texels safe to sample, including one fallback for a sub-texel input.
+/// In shader coordinates the last safe center is this count minus 0.5.
+pub(crate) fn covered_texels(full_extent: f32, scale: f32, texture_extent: usize) -> usize {
+    ((full_extent / scale).floor() as usize).clamp(1, texture_extent.max(1))
+}
+
+/// The allocation covers the entire layer. Filter taps stop at the last
+/// complete texel, even when the last partial cell would round up anyway.
+#[derive(Clone, Copy)]
+pub(super) struct RecordingSize {
+    pub size: [usize; 2],
+    pub covered: [usize; 2],
+}
+
+impl RecordingSize {
+    pub fn new(full_extent: Vec2, scale: Vec2, first: Vec2) -> Self {
+        // Round in the full recording's coordinates before subtracting the
+        // tile origin. Fractional levels must keep their phase across tiles.
+        let end = (full_extent / scale).ceil().max(Vec2::splat(1.));
+        let size = (end - first).max(Vec2::splat(1.));
+        let covered = [0, 1].map(|i| {
+            covered_texels(full_extent[i], scale[i], end[i] as usize)
+                .saturating_sub(first[i] as usize)
+                .max(1)
+        });
+        Self {
+            size: [size.x as usize, size.y as usize],
+            covered,
+        }
+    }
+}
 
 /// The ordinary shader uses a quarter-octave grid. The box prefilter
 /// contributes part of the requested variance, leaving a bounded Gaussian.
@@ -54,26 +86,34 @@ impl Level {
         &self,
         image: &mut ColorImage,
         offset: Vec2,
-        filter: impl FnOnce(&mut ColorImage, Vec2),
+        full_extent: Vec2,
+        filter: impl FnOnce(&mut ColorImage, Vec2, [usize; 2]),
     ) {
-        if self.scale.max_elem() <= 1. || image.pixels.is_empty() {
-            filter(image, self.sigma);
-            return;
-        }
         let full_size = vec2(image.width() as f32, image.height() as f32);
         let step = self.scale;
         let first = (offset / step).floor();
-        let size = (((offset + full_size) / step).round() - first).max(Vec2::splat(1.));
-        let mut level =
-            ColorImage::filled([size.x as usize, size.y as usize], Color32::TRANSPARENT);
+        let recording = RecordingSize::new(offset + full_extent.min(full_size), step, first);
+        if step.max_elem() <= 1. || image.pixels.is_empty() {
+            filter(image, self.sigma, recording.covered);
+            return;
+        }
+        let mut level = ColorImage::filled(recording.size, Color32::TRANSPARENT);
+        // The direct CPU box pass bypasses the GPU cascade. Its source can
+        // itself have a partial edge, especially for a one-cell output.
+        let last_col = covered_texels(full_extent.x, 1., image.width()) - 1;
+        let last_row = covered_texels(full_extent.y, 1., image.height()) - 1;
         // Average every covered texel once for integral scales. Fractional
         // edge weights give the same footprint for intermediate levels.
         // Both the recording and the replay use the selected scale, even
-        // if the texture dimensions round up or down. Stretching the level
+        // if the texture dimensions round up. Stretching the level
         // to the target would move its sampling phase with each resize.
         for y in 0..level.height() {
             for x in 0..level.width() {
-                let cell = first + vec2(x as f32, y as f32);
+                let cell = first
+                    + vec2(
+                        x.min(recording.covered[0] - 1) as f32,
+                        y.min(recording.covered[1] - 1) as f32,
+                    );
                 let lo = (cell * step - offset).max(Vec2::ZERO);
                 let hi = ((cell + Vec2::splat(1.)) * step - offset).min(full_size);
                 let mut sum = [0.; 4];
@@ -81,7 +121,7 @@ impl Level {
                     let h = hi.y.min(row as f32 + 1.) - lo.y.max(row as f32);
                     for col in lo.x as usize..hi.x.ceil() as usize {
                         let w = hi.x.min(col as f32 + 1.) - lo.x.max(col as f32);
-                        let src = image[(col, row)];
+                        let src = image[(col.min(last_col), row.min(last_row))];
                         for i in 0..4 {
                             sum[i] += src[i] as f32 * (h * w);
                         }
@@ -92,7 +132,7 @@ impl Level {
                 level[(x, y)] = Color32::from_rgba_premultiplied(r, g, b, a);
             }
         }
-        filter(&mut level, self.sigma);
+        filter(&mut level, self.sigma, recording.covered);
         for y in 0..image.height() {
             for x in 0..image.width() {
                 let p = (offset + vec2(x as f32 + 0.5, y as f32 + 0.5)) / step - first;

@@ -1,8 +1,8 @@
 # 迁移范围与实测记录
 
-B28 的源码基准是 [Miuix 3834c4f](https://github.com/compose-miuix-ui/miuix/tree/3834c4f779a2009968786870632f47cd2d7748b3)。组件库用 Rust 和 egui 实现交互与布局，桌面示例用 Tauri 2 创建原生窗口，wgpu 和 WGSL 负责绘制。运行时不创建 WebView，无需 JVM 或 Node.js。Rust 移植采用 [GPL-3.0-only](../LICENSE)，上游版权与改写说明见 [NOTICE](../NOTICE) 和 [Apache-2.0 原文](../licenses/Apache-2.0.txt)。
+B33 的源码基准是 [Miuix 132b6d3](https://github.com/compose-miuix-ui/miuix/tree/132b6d3571920e4207403f388d6c2a823ba7cc8f)。组件库用 Rust 和 egui 实现交互与布局，桌面示例用 Tauri 2 创建原生窗口，wgpu 和 WGSL 负责绘制。运行时不创建 WebView，无需 JVM 或 Node.js。Rust 移植采用 [GPL-3.0-only](../LICENSE)，上游版权与改写说明见 [NOTICE](../NOTICE) 和 [Apache-2.0 原文](../licenses/Apache-2.0.txt)。
 
-从 B27 升级时，先核对[接入和默认行为变化](#从-b27-升级)。[组件对照表](COVERAGE.md)列出 Kotlin 组件与 Rust 入口，[基础接口与平台差异](FOUNDATIONS.md)和[补充清单](ADDITIONAL.md)说明需要宿主接入的功能。[文本输入偏好行](#文本输入偏好行)提供表单焦点与键盘操作示例。
+从 B32 或更早版本升级时，先看[输入、导航与材质变更](#从-b32-升级)。[组件对照表](COVERAGE.md)列出 Kotlin 组件与 Rust 入口，[基础接口与平台差异](FOUNDATIONS.md)和[补充清单](ADDITIONAL.md)说明需要宿主接入的功能。[文本输入偏好行](#文本输入偏好行)提供表单焦点与键盘操作示例。
 
 [手机截图比较](#截图比较)保留 B22 的测量结果。[桌面对照](DESKTOP.md)、[控件关键帧](CONTROLS.md)、[手势回放](GESTURES.md)和[性能记录](PERFORMANCE.md)分别说明各自的采样条件。复测时请核对上游提交、程序摘要和输入轨迹。版本变更见[迭代记录](ITERATIONS.md)。
 
@@ -73,9 +73,17 @@ B28 的源码基准是 [Miuix 3834c4f](https://github.com/compose-miuix-ui/miuix
 | 启动桌面示例 | 安装 Rust stable 和 [Tauri 桌面构建依赖](https://v2.tauri.app/start/prerequisites/)，用 `cargo run --release --locked -p miuix-desktop`。原生窗口通过 [`wry_plugin`](../desktop/src/host.rs) 接入渲染器。[桌面清单](../desktop/Cargo.toml)启用 `unstable` 接口并固定 `tauri` 与 `tauri-runtime` 为 2.13.1，`tauri-runtime-wry` 为 2.14.0。升级时一起核对这三项和锁文件 |
 | 检查移植 | [Windows CI](../.github/workflows/check.yml)单独构建库，用仅显式链接 `miuix` 的 rustdoc 检查库首页与 README 示例，再运行工作区测试和 Clippy。离屏 GPU 检查和 Compose 对照的命令见[复现](#复现) |
 
+### 从 B32 升级
+
+- 处理密码时可用 [SecureTextField](../src/input/secure.rs)、[GlassSecureTextField](../src/glass_controls/secure.rs) 和 [SecureTextFieldPreference](../src/input/preference/secure.rs)。三者都接受单行输入。桌面默认立即遮蔽，应用可以用 `TextObfuscationMode::set_system_reveal_last_typed` 提供系统偏好，也可以在字段上指定 `Hidden`、`RevealLastTyped` 或 `Visible`。短显持续 1.5 秒，粘贴不触发短显。调用方仍负责保管和清除绑定的字符串，显示遮罩不提供加密存储。
+- 宿主收到自动填充事件后，用 [set_autofilled](../src/input/autofill.rs) 标记对应编辑器。高亮随值变化清除。默认示例没有连接系统密码管理器。
+- 要在重建时恢复同一路由的多个实例，可以给 [NavDisplay](../src/nav/display/state.rs) 传入 `NavPageStates`。保存时仅保留栈中的条目，退出动画不会让已弹出的页面回到快照中。宿主负责选择可保存字段、编码和持久化。原有只保存路由的用法仍然可用。
+- 颜色选择器可以分别隐藏预览和透明度滑块。需要在透明度为零时保留通道值，可绑定 `straight_rgb`。只有预乘颜色且没有原始通道或历史记录时，无法恢复全透明像素原来的 RGB。
+- 半透明材质按原始视口尺寸计算屏幕坐标。缩小的模糊图层向上取整分配，限制采样到有效像素。原始分辨率的透明遮罩保留边缘覆盖率。已有自定义合成器请一并检查末行和末列。
+
 ### 从 B27 升级
 
-上游 [f68fd9f](https://github.com/compose-miuix-ui/miuix/commit/f68fd9fbecbdcad401f540a546d32298a73b6cc1) 仅改动中英文圆角指南。录制环境固定在代码相同的 [3834c4f](https://github.com/compose-miuix-ui/miuix/tree/3834c4f779a2009968786870632f47cd2d7748b3)，两版的平台差异见[圆角说明](SQUIRCLE.md)。
+B28 对照的上游 [f68fd9f](https://github.com/compose-miuix-ui/miuix/commit/f68fd9fbecbdcad401f540a546d32298a73b6cc1) 仅改动中英文圆角指南。录制环境固定在代码相同的 [3834c4f](https://github.com/compose-miuix-ui/miuix/tree/3834c4f779a2009968786870632f47cd2d7748b3)，两版的平台差异见[圆角说明](SQUIRCLE.md)。
 
 - 普通底栏连续切换时的缓动精度提高。玻璃侧栏现在能在独立图层里接收滚轮。自定义窗口若已按轮廓绘制，可用 `WindowComponentFrame::scope_with_corner_click_filter` 排除松手点位于裁去圆角内的普通点击，悬停和拖动起点仍需单独处理。
 - 默认弹层退场仍回放已录制的画面。需要动态内容时可改用 [`PopupLayout::show_with_exit`](OVERLAYS.md)。底部面板的 `background_ui` 和 `header_background_ui` 支持在背景层放置交互控件。
@@ -360,7 +368,7 @@ Icon 页按符号名排序，包含参考图首屏未展示的 Abstract 和 Ac�
 
 ```sh
 git clone https://github.com/compose-miuix-ui/miuix.git ../miuix-upstream
-git -C ../miuix-upstream checkout 2cbbe8106ba3213f2bbd5d23015d24f99b8599cb
+git -C ../miuix-upstream checkout --detach 132b6d3571920e4207403f388d6c2a823ba7cc8f
 cargo run --release --locked -p miuix-desktop -- --bar-snapshots target/bar-frames
 python tools/bar-gallery.py target/bar-frames --html target/bars.html
 cargo run --release --locked -p miuix-desktop -- --bar-visibility target/visibility

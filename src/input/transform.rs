@@ -12,6 +12,8 @@ use std::{borrow::Cow, sync::Arc};
 
 mod grapheme;
 pub(crate) use grapheme::Buffer;
+mod password;
+pub(crate) use password::PasswordSession;
 pub mod query;
 
 // Apply the same primary-face baseline as a hint without changing the
@@ -313,6 +315,27 @@ fn selection(state: &TextEditState, text: &str) -> CCursorRange {
     range
 }
 
+// A host can keep the same native IME owner when a password editor is
+// replaced by a regular editor with the same id. Consume the unfinished
+// composition through its terminal event. On Windows a commit can itself
+// be preceded by Enabled. Keep subsequent edits in the same batch intact.
+fn discard_old_composition(ui: &Ui) -> bool {
+    ui.input_mut(|input| {
+        for event in &mut input.events {
+            match event {
+                Event::Ime(ImeEvent::Commit(_) | ImeEvent::Disabled) => {
+                    *event = Event::Ime(ImeEvent::Disabled);
+                    return false;
+                }
+                Event::Ime(ImeEvent::Preedit(_)) => *event = Event::Ime(ImeEvent::Disabled),
+                Event::WindowFocused(false) => return false,
+                _ => {}
+            }
+        }
+        true
+    })
+}
+
 /// Use a temporary native editor for preedit, so even a long composition
 /// cannot create a checkpoint containing partially typed phonetic input.
 pub(crate) fn preview_with_mode(
@@ -328,7 +351,34 @@ pub(crate) fn preview_with_mode(
         ui.data_mut(|d| d.remove::<Mark>(key));
         return None;
     }
-    let pending = ui.data_mut(|d| d.remove_temp::<Mark>(key));
+    let frame = ui.ctx().cumulative_frame_nr();
+    let mut pending = ui
+        .data_mut(|d| d.remove_temp::<Mark>(key))
+        .filter(|pending| {
+            // A layout retry belongs to the same frame. A later mount or a
+            // focus transfer must never revive another editor's phonetic input.
+            let elapsed = frame.wrapping_sub(pending.frame);
+            elapsed == 0 || (elapsed == 1 && ui.memory(|m| m.had_focus_last_frame(id)))
+        });
+    if pending
+        .as_ref()
+        .is_some_and(|p| p.password != password || p.text.is_empty())
+    {
+        pending = None;
+        if discard_old_composition(ui) {
+            ui.data_mut(|d| {
+                d.insert_temp(
+                    key,
+                    Mark {
+                        frame,
+                        password,
+                        ..Default::default()
+                    },
+                )
+            });
+            return None;
+        }
+    }
     let mark = ui.input(|i| {
         i.events.iter().rev().find_map(|event| match event {
             Event::Ime(ImeEvent::Preedit(s)) => Some(s.clone()),
@@ -348,19 +398,6 @@ pub(crate) fn preview_with_mode(
         })
     });
     if mark.as_deref() == Some("") || (mark.is_none() && pending.is_none()) {
-        return None;
-    }
-    let frame = ui.ctx().cumulative_frame_nr();
-    let pending = pending.filter(|pending| {
-        // A layout retry belongs to the same frame. A later mount or a
-        // focus transfer must never revive another editor's phonetic input.
-        let elapsed = frame.wrapping_sub(pending.frame);
-        // Reusing an id for an ordinary field must not reveal a password
-        // preedit. A visibility toggle stays within the same password mode.
-        pending.password == password
-            && (elapsed == 0 || (elapsed == 1 && ui.memory(|m| m.had_focus_last_frame(id))))
-    });
-    if mark.is_none() && pending.is_none() {
         return None;
     }
     let state = TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
@@ -421,7 +458,10 @@ pub(crate) fn preview_with_mode(
     } else {
         Cow::Borrowed(pending.text.as_str())
     };
-    pending.base.get_or_insert_with(|| (text.into(), range));
+    // The private password session already checks the value and selection.
+    if !password {
+        pending.base.get_or_insert_with(|| (text.into(), range));
+    }
     let mut display = text.to_owned();
     let start = display.delete_selected(&range);
     let mut end = start;
@@ -920,7 +960,7 @@ pub(crate) fn filter(
         // A menu or change handler can replace the model or selection
         // before the deferred mark is painted. Bind it to the accepted
         // edits now so a reused editor id cannot inherit a stale candidate.
-        if deferred_mark {
+        if deferred_mark && !rules.password {
             let key = mark_key(ui.ctx(), id);
             ui.data_mut(|data| {
                 if let Some(mut mark) = data.remove_temp::<Mark>(key) {

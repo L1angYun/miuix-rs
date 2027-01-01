@@ -391,6 +391,10 @@ impl<'a> GlassIconDropdownMenu<'a> {
         };
         let mut item_click = options.item.take();
         let mut child_click = self.child_click.take();
+        if options.open == Some(true) && cascade.is_none() {
+            let forward = if rtl { Key::ArrowLeft } else { Key::ArrowRight };
+            crate::glass_popup::MenuFocus::guard_back(ctx, Some(forward));
+        }
         let collapse = self.collapses();
         let host = self.bounds.unwrap_or_else(|| ctx.screen_rect());
 
@@ -632,8 +636,7 @@ fn panel<'a>(
             result = Some((row, source()));
         }
     }
-    if !focus?.finish(ui, focus_on_open)
-        && result.is_none()
+    if !focus?.finish(ui, focus_on_open, result.is_some())
         && forward.is_some()
         && ui.input_mut(|input| {
             input.consume_key(
@@ -652,6 +655,50 @@ mod tests {
     use super::*;
     use crate::DropdownItem;
     use egui::vec2;
+
+    #[test]
+    fn declining_back_does_not_open_the_submenu_with_a_simultaneous_forward_key() {
+        use egui::{CentralPanel, Context, Event, RawInput};
+        for rtl in [false, true] {
+            let ctx = Context::default();
+            ctx.style_mut(|s| s.animation_time = 0.);
+            let children = [DropdownItem::new("Name")];
+            let items = [DropdownItem::new("Sort").children(&children)];
+            let entries = [DropdownEntry::new(&items)];
+            let forward = if rtl { Key::ArrowLeft } else { Key::ArrowRight };
+            let run = |keys: &[Key]| {
+                let mut raw = RawInput::default();
+                for &key in keys {
+                    raw.events.extend([true, false].map(|pressed| Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    }));
+                }
+                let mut id = Id::NULL;
+                let _ = ctx.run(raw, |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        let anchor = ui.button("Actions");
+                        id = Popup::default_response_id(&anchor);
+                        GlassIconDropdownMenu::new("...", "Menu", &entries)
+                            .open(true)
+                            .right_to_left(rtl)
+                            .on_dismiss_request(|| {})
+                            .show_at(&anchor);
+                    });
+                });
+                ctx.data(|d| d.get_temp::<Option<Cascade>>(id.with(SUBMENU)))
+                    .flatten()
+                    .map(|c| c.parent)
+            };
+            run(&[]);
+            run(&[]);
+            assert_eq!(run(&[Key::BrowserBack, forward]), None);
+            assert_eq!(run(&[forward]), Some((0, 0)));
+        }
+    }
 
     #[test]
     fn empty_groups_preserve_indices_and_disabled_state() {

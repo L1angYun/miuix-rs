@@ -12,16 +12,22 @@ use egui::{
 
 use crate::theme::{Colors, Palette};
 
+pub(crate) mod autofill;
+pub use autofill::{AutofillHighlightBrush, set_autofilled};
 mod field;
 pub(crate) use field::Offsets;
-pub use field::{TextField, TextFieldColors, TextFieldLayout, TextFieldOutput};
+pub use field::{
+    TextField, TextFieldColors, TextFieldLayout, TextFieldOutput, TextObfuscationMode,
+};
 mod preference;
 pub use preference::{
-    PreferenceImeAction, PreferenceKeyboardOptions, PreferenceKeyboardType, TextFieldPreference,
-    TextFieldPreferenceColors,
+    PreferenceImeAction, PreferenceKeyboardOptions, PreferenceKeyboardType,
+    SecureTextFieldPreference, TextFieldPreference, TextFieldPreferenceColors,
 };
 mod search;
 pub use search::{SearchBar, SearchBarResponse, SearchInput};
+pub(crate) mod secure;
+pub use secure::SecureTextField;
 pub(crate) mod transform;
 pub use transform::query;
 

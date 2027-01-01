@@ -106,7 +106,7 @@ fn folded_weights(variance: f32) -> [f32; 16] {
 // BackdropEffects.kt limits the capture to the kernel's reach. Padding is
 // fractional when the recording scale lies between powers of two. Clamp the
 // outer boundary to real texels, without rounding the inner sample phase.
-fn recording_bounds(params: &Params, screen: [f32; 2]) -> ([f32; 2], [u32; 2]) {
+fn recording_bounds(params: &Params, screen: [f32; 2]) -> ([f32; 2], [f32; 2]) {
     let longest = ((params[6] - params[4]) * screen[0]).max((params[7] - params[5]) * screen[1]);
     let scale = level(params[2], longest);
     let reach = if adjusted_variance(params[2], scale) <= 9. {
@@ -115,7 +115,7 @@ fn recording_bounds(params: &Params, screen: [f32; 2]) -> ([f32; 2], [u32; 2]) {
         13.
     };
     let mut origin = [0.; 2];
-    let mut size = [0; 2];
+    let mut size = [0.; 2];
     for i in 0..2 {
         // Retain the phase and extent of a partly scrolled-out card. Its
         // unavailable rows use the screen sampler's clamp-to-edge behavior.
@@ -131,21 +131,21 @@ fn recording_bounds(params: &Params, screen: [f32; 2]) -> ([f32; 2], [u32; 2]) {
             origin[i] = origin[i].max(0.);
             end = end.min(screen[i]);
         }
-        size[i] = (end - origin[i]).max(1.) as u32;
+        size[i] = (end - origin[i]).max(1.);
     }
     (origin, size)
 }
 
 struct Plan {
     sigma: f32,
-    size: [u32; 2],
+    size: [f32; 2],
     steps: Vec<Step>,
     weights: [f32; 16],
 }
 
 impl Plan {
-    fn new(sigma: f32, size: [u32; 2]) -> Self {
-        let longest = size[0].max(size[1]) as f32;
+    fn new(sigma: f32, size: [f32; 2]) -> Self {
+        let longest = size[0].max(size[1]);
         let scale = level(sigma, longest);
         let weights = folded_weights(adjusted_variance(sigma, scale));
         let steps = if weights[15] > 0. {
@@ -232,7 +232,9 @@ fn mask_crop(last: &Step, origin: [f32; 2], ink: egui::Rect) -> [u32; 4] {
 fn horizontal_scissor([x, y, width, height]: [u32; 4], [w, h]: [u32; 2], pairs: u32) -> [u32; 4] {
     let reach = 2 * pairs;
     let left = x.saturating_sub(1);
-    let top = y.saturating_sub(reach);
+    // If the crop is only the last row, the vertical shader can start
+    // one row earlier to avoid a partial cell before subtracting reach.
+    let top = y.min(h.saturating_sub(2)).saturating_sub(reach);
     let right = (x + width + 1).min(w);
     let bottom = (y + height + reach).min(h);
     [left, top, right - left, bottom - top]
@@ -263,7 +265,7 @@ impl Foreground {
         }
     }
 
-    fn configure(&mut self, rec: &Recording<'_>, sigma: f32, size: [u32; 2]) {
+    fn configure(&mut self, rec: &Recording<'_>, sigma: f32, size: [f32; 2]) {
         if self
             .plan
             .as_ref()
@@ -348,8 +350,11 @@ impl Foreground {
                 if index == 0 {
                     p[8 + i] = origin[i] / screen[i];
                     p[20 + i] = (origin[i] + 0.5) / screen[i];
-                    p[22 + i] = (origin[i] + size[i] as f32 - 0.5) / screen[i];
+                    p[22 + i] = (origin[i] + size[i] - 0.5) / screen[i];
                 }
+            }
+            if index > 0 {
+                p[20..24].copy_from_slice(&plan.steps[index - 1].bounds);
             }
             p[2] = step.offset;
             // A translated half-size glass recording spans three source
@@ -378,6 +383,7 @@ impl Foreground {
                 let mut p = Params::default();
                 p[axis] = 1. / last.size[axis] as f32;
                 p[3] = 2. + axis as f32;
+                p[20..24].copy_from_slice(&last.bounds);
                 if axis == 0 {
                     p[24..].copy_from_slice(&scrim);
                 } else {

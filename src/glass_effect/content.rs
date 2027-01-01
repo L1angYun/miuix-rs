@@ -4,8 +4,7 @@
 
 use crate::backdrop::{BackdropEffects, BackdropSample};
 use egui::{
-    Color32, ColorImage, Rect, Shape, TextureId, Ui, emath::TSTransform, epaint::ClippedShape,
-    layers::ShapeIdx,
+    Color32, ColorImage, Rect, Shape, TextureId, Ui, epaint::ClippedShape, layers::ShapeIdx,
 };
 
 /// Isolated destination and source for [super::GlassEffect::content_blend_with].
@@ -25,44 +24,33 @@ impl GlassContentLayers<'_> {
         mut texture: impl FnMut(TextureId) -> Option<&'t ColorImage>,
     ) -> Option<ColorImage> {
         let mask = |dst: Color32, src: Color32| dst.gamma_multiply_u8(src.a());
+        let plain = BackdropEffects::new();
         if self.surface.screen_rect != self.content.screen_rect
             || self.surface.source_rect != self.content.source_rect
+            || self.surface.rect != self.content.rect
             || self.surface.pixels_per_point != self.content.pixels_per_point
+            || self.surface.effects != &plain
+            || self.content.effects != &plain
         {
             return self.blend(texture, mask);
         }
 
-        // DstIn cannot create coverage outside the destination. Render the
-        // mask only over the common clip, avoiding a second screen-sized
-        // image. Match the pixel grid used by BackdropSample::image_with.
-        let mut surface = self.surface.image_with(&mut texture)?;
-        let density = self.surface.pixels_per_point;
-        let screen = self.surface.screen_rect;
-        let to_pixels = TSTransform::new(-screen.min.to_vec2() * density, density);
-        let screen_pixels =
-            Rect::from_min_size(egui::Pos2::ZERO, (screen.size() * density).round());
-        let clip = (to_pixels * self.surface.source_rect).intersect(screen_pixels);
-        let origin = clip.min.round();
-        let end = clip.max.round();
-        let content = BackdropSample {
-            screen_rect: to_pixels.inverse() * Rect::from_min_max(origin, end),
-            ..self.content
-        }
-        .image_with(texture)?;
-        let x = origin.x as usize;
-        let y = origin.y as usize;
-        let width = surface.width();
-        let extent = end - origin;
-        if content.size != [extent.x as usize, extent.y as usize] {
-            return None;
-        }
-        for (i, row) in content.pixels.chunks_exact(content.width()).enumerate() {
-            let start = (y + i) * width + x;
-            for (dst, &src) in surface.pixels[start..start + row.len()].iter_mut().zip(row) {
+        // The two isolated paint layers share the screen's pixel grid.
+        // Avoid a second screen allocation and a round trip from the
+        // integer crop back to points, which can shift a fractional edge.
+        let surface = self.surface.pending_image_with(&mut texture)?;
+        let (content, origin) = self.content.pending_image_with(texture)?.into_region();
+        let mut aligned = false;
+        let image = surface.finish(|region, offset, _| {
+            if offset != origin || region.size != content.size {
+                return;
+            }
+            for (dst, src) in region.pixels.iter_mut().zip(content.pixels) {
                 *dst = mask(*dst, src);
             }
-        }
-        Some(surface)
+            aligned = true;
+        });
+        aligned.then_some(image)
     }
 
     /// Blend two software-rendered layers once per pixel, after overlapping
@@ -186,4 +174,105 @@ fn cropped_dst_in_matches_a_screen_mask_at_fractional_panel_bounds() {
         },
     );
     assert!(called);
+}
+
+#[test]
+fn dst_in_preserves_single_pixel_alpha_strips_at_fractional_scissors() {
+    use egui::{Context, Id, RawInput, pos2, vec2};
+
+    let screen = Rect::from_min_size(pos2(3.125, 7.625), vec2(53.25, 43.25));
+    let _ = Context::default().run(
+        RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ctx| {
+            let effects = BackdropEffects::new();
+            for density in [1., 1.25, 1.37, 2.625] {
+                let point = |x, y| screen.min + vec2(x, y) / density;
+                // The scissor includes a pixel only when its center is inside.
+                // Both sides of the half-pixel threshold must preserve the
+                // last visible alpha and leave the following pixel clear.
+                for (tail, x, y) in [(0.25, 24, 17), (0.75, 25, 18)] {
+                    let panel =
+                        Rect::from_min_max(point(5.25, 4.75), point(25. + tail, 18. + tail));
+                    let fill = |clip_rect, color| ClippedShape {
+                        clip_rect,
+                        shape: Shape::rect_filled(screen, 0, color),
+                    };
+                    let column = Color32::from_white_alpha(91);
+                    let row = Color32::from_white_alpha(160);
+                    let surface = [fill(panel, Color32::BLUE)];
+                    let content = [
+                        fill(panel.with_min_x(point(x as f32, 0.).x), column),
+                        fill(panel.with_min_y(point(0., y as f32).y), row),
+                    ];
+                    let sample = |shapes| BackdropSample {
+                        ctx,
+                        source_id: Id::new("alpha-strips"),
+                        shapes,
+                        to_consumer: Default::default(),
+                        source_rect: panel,
+                        rect: panel,
+                        screen_rect: screen,
+                        pixels_per_point: density,
+                        effects: &effects,
+                    };
+                    let layers = GlassContentLayers {
+                        surface: sample(&surface[..]),
+                        content: sample(&content[..]),
+                    };
+                    let actual = layers.dst_in(|_| None).unwrap();
+                    let full = layers
+                        .blend(|_| None, |d, s| d.gamma_multiply_u8(s.a()))
+                        .unwrap();
+                    assert_eq!(actual, full, "density={density}, tail={tail}");
+                    let blue = |alpha| Color32::BLUE.gamma_multiply_u8(alpha);
+                    assert_eq!(actual[(x, 10)], blue(column.a()));
+                    assert_eq!(actual[(12, y)], blue(row.a()));
+                    assert_eq!(actual[(x, y)], blue(column.blend(row).a()));
+                    for at in [(x - 1, y - 1), (x + 1, y), (x, y + 1)] {
+                        assert_eq!(actual[at], Color32::TRANSPARENT);
+                    }
+                }
+            }
+        },
+    );
+}
+
+#[test]
+fn dst_in_applies_custom_mask_effects_before_multiplying_alpha() {
+    use egui::{Context, Id, RawInput, pos2, vec2};
+    let screen = Rect::from_min_size(pos2(0., 0.), vec2(16., 16.));
+    let _ = Context::default().run(
+        RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ctx| {
+            let surface = [ClippedShape {
+                clip_rect: screen,
+                shape: Shape::rect_filled(screen, 0, Color32::BLUE),
+            }];
+            let plain = BackdropEffects::new();
+            let tint = BackdropEffects::new().tint(Color32::from_white_alpha(89));
+            let sample = |shapes, effects| BackdropSample {
+                ctx,
+                source_id: Id::new("filtered-mask"),
+                shapes,
+                to_consumer: Default::default(),
+                source_rect: screen,
+                rect: screen,
+                screen_rect: screen,
+                pixels_per_point: 1.,
+                effects,
+            };
+            let layers = GlassContentLayers {
+                surface: sample(&surface[..], &plain),
+                content: sample(&[], &tint),
+            };
+            let image = layers.dst_in(|_| None).unwrap();
+            assert_eq!(image[(8, 8)], Color32::BLUE.gamma_multiply_u8(89));
+        },
+    );
 }

@@ -1,6 +1,6 @@
 // Copyright 2026, compose-miuix-ui contributors
 // SPDX-License-Identifier: GPL-3.0-only
-// Adapted from OverlayContentUpdateTest.kt at 9584eaf (Apache-2.0).
+// Adapted from OverlayContentUpdateTest.kt at ad63f88 (Apache-2.0).
 
 use egui::{CentralPanel, Context, Frame, Id, Pos2, RawInput, Rect, Sense, Shape, Ui, vec2};
 use miuix::{Dialog, OverlayBottomSheet, OverlayListPopup, PopupLayout, Scaffold};
@@ -135,7 +135,18 @@ fn dismissing_popup_layout_retains_exit_animation_and_allows_reopen() {
     visible = false;
     let _ = draw(0.3, &mut visible);
     assert_eq!(draw(0.348, &mut visible), ["Animated"]);
+
+    // A new dismissal cancels a queued reopen without restarting the fade.
+    visible = true;
+    assert_eq!(draw(0.372, &mut visible), ["Animated"]);
+    visible = false;
+    assert_eq!(draw(0.448, &mut visible), ["Animated"]);
+    assert!(draw(0.512, &mut visible).is_empty());
     assert!(draw(0.648, &mut visible).is_empty());
+
+    visible = true;
+    assert!(draw(0.65, &mut visible).is_empty());
+    assert_eq!(draw(0.85, &mut visible), ["Animated"]);
 }
 
 fn popup_texts(output: &egui::FullOutput, candidates: &[&str]) -> Vec<String> {

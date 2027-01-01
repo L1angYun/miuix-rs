@@ -161,6 +161,9 @@ impl<'a> GlassDropdownPopup<'a> {
         let mut item_click = self.options.item.take();
         let rtl = self.menu.rtl;
         let keyboard = self.menu.anchor.has_focus();
+        if self.options.open == Some(true) {
+            MenuFocus::guard_back(&self.menu.anchor.ctx, None);
+        }
         let items = items.map(|(group, i, item)| {
             (
                 group,
@@ -206,9 +209,7 @@ impl<'a> GlassDropdownPopup<'a> {
                         }
                     }
                 }
-                if selected.is_none() {
-                    focus.finish(ui, keyboard);
-                }
+                focus.finish(ui, keyboard, selected.is_some());
             },
         );
         selected
@@ -230,6 +231,20 @@ pub(crate) struct MenuFocus {
 }
 
 impl MenuFocus {
+    // A controlled popup still lays out live rows when the owner declines
+    // dismissal. Leave Back itself to the popup and prevent that same input
+    // batch from confirming a row or entering its submenu.
+    pub(crate) fn guard_back(ctx: &egui::Context, forward: Option<Key>) {
+        ctx.input_mut(|input| {
+            if input.focused && crate::nav::pending_discrete_back(input) == Some(true) {
+                crate::menus::consume_confirmation(input);
+                if let Some(key) = forward {
+                    input.consume_key(Modifiers::NONE, key);
+                }
+            }
+        });
+    }
+
     fn key(ui: &Ui) -> Id {
         super::viewport_key(ui.ctx(), ui.layer_id().id.with("glass.focus"))
     }
@@ -275,6 +290,8 @@ impl MenuFocus {
                     egui::EventFilter {
                         horizontal_arrows: true,
                         vertical_arrows: true,
+                        // The popup releases focus if dismissal is accepted.
+                        escape: true,
                         ..Default::default()
                     },
                 );
@@ -286,13 +303,18 @@ impl MenuFocus {
         current
     }
 
-    pub(crate) fn finish(self, ui: &Ui, focus_on_open: bool) -> bool {
+    pub(crate) fn finish(self, ui: &Ui, focus_on_open: bool, activated: bool) -> bool {
         if self.first.is_none() {
             return false;
         }
         let key = |key| ui.input_mut(|input| input.consume_key(Modifiers::NONE, key));
         let up = key(Key::ArrowUp);
-        let down = !up && key(Key::ArrowDown);
+        let down = key(Key::ArrowDown);
+        // Navigation requests another pass. Keep a confirmed action and its
+        // focus on the row that received it, even with a simultaneous arrow.
+        if activated {
+            return true;
+        }
         let next = if up {
             self.before.or(self.last)
         } else if down {
@@ -740,6 +762,77 @@ mod tests {
     use super::super::Reveal;
     use super::*;
     use egui::{CentralPanel, Context, Event, Modifiers, PointerButton, Popup, RawInput};
+
+    #[test]
+    fn controlled_back_keeps_the_current_row_and_confirmation_stays_on_its_target() {
+        use std::cell::Cell;
+
+        for icon in [false, true] {
+            let ctx = Context::default();
+            ctx.style_mut(|style| style.animation_time = 0.);
+            let items = [
+                DropdownItem::new("Default").selected(true),
+                DropdownItem::new("Unavailable").enabled(false),
+                DropdownItem::new("Other"),
+            ];
+            let entries = [DropdownEntry::new(&items)];
+            let requests = Cell::new(0);
+            let choices = Cell::new(0);
+            let run = |keys: &[Key]| {
+                let mut raw = RawInput::default();
+                for &key in keys {
+                    raw.events.extend([true, false].map(|pressed| Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    }));
+                }
+                let _ = ctx.run(raw, |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        let anchor = ui.button("Options");
+                        if !Popup::is_any_open(ctx) {
+                            anchor.request_focus();
+                        }
+                        let dismiss = || requests.set(requests.get() + 1);
+                        let choose = |index| {
+                            assert_eq!(index, (0, 2));
+                            choices.set(choices.get() + 1);
+                        };
+                        if icon {
+                            crate::GlassIconDropdownMenu::new("...", "Menu", &entries)
+                                .open(true)
+                                .collapse_on_selection(false)
+                                .on_dismiss_request(dismiss)
+                                .on_item_click(choose)
+                                .show_at(&anchor);
+                        } else {
+                            GlassDropdownPopup::new(&anchor)
+                                .open(true)
+                                .collapse_on_selection(false)
+                                .on_dismiss_request(dismiss)
+                                .on_item_click(choose)
+                                .show(&entries);
+                        }
+                    });
+                });
+                ctx.memory(|m| m.focused())
+            };
+            run(&[]);
+            let first = run(&[]).unwrap();
+            run(&[Key::ArrowDown]);
+            let other = run(&[]).unwrap();
+            assert_ne!(first, other);
+            assert_eq!(run(&[Key::Escape]), Some(other));
+            assert_eq!(run(&[Key::BrowserBack, Key::Enter]), Some(other));
+            assert_eq!(run(&[Key::BrowserBack, Key::Space]), Some(other));
+            assert_eq!((requests.get(), choices.get()), (3, 0));
+            assert_eq!(run(&[Key::Enter, Key::ArrowUp]), Some(other));
+            assert_eq!((requests.get(), choices.get()), (3, 1));
+            assert_eq!(run(&[Key::ArrowUp]), Some(first));
+        }
+    }
 
     #[test]
     fn intrinsic_probe_stops_at_eight_children_including_dividers() {

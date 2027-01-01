@@ -10,6 +10,24 @@ python -B tools/benchmark.py $exe --output target/pairs --frames 320 --compare-b
 python -B tools/test_benchmark.py
 ```
 
+## B33 纹理缓存与空闲窗口
+
+[图标缓存微基准](../src/generated_textures.rs)比较旧队列和带索引的缓存命中开销。发布构建在同一进程内交替计时六轮，下表取各轮单项耗时的中位数。只测已缓存的图片，未计入新图片的生成与 GPU 绘制。
+
+| 缓存条数 | 可见条数 | 旧队列 ns | 索引 ns |
+| ---: | ---: | ---: | ---: |
+| 8 | 8 | 32 | 53.5 |
+| 64 | 48 | 220.5 | 96.5 |
+| 1,024 | 48 | 1,115 | 83.5 |
+
+小集合的索引有额外开销。大集合避免每个图标都扫描全表。数字选择器的[纹理写入](../tools/PICKER_BUDGET.md#b33-复测)只减少约 0.09%，不能据此推断帧率提升。
+
+```powershell
+cargo test --locked --lib --release time_visible_symbol_renewals -- --ignored --nocapture
+```
+
+[同版程序](DESKTOP.md#b33-静态结果)在 Windows 上通过隐藏的 Tauri 单窗与双窗测试。主客户区从 630 × 1,260 调至 600 × 1,260，第二窗口保持 630 × 1,260。两次运行中的菜单和对话框都能恢复。单窗、双窗、关闭第二窗口后各观察 10 秒，空闲时重绘均为 0 次。未测可见窗口遮挡、跨屏 DPI 迁移、实体触控或系统输入法候选框。
+
 ## 读数
 
 [采样器](../desktop/src/gpu/benchmark.rs)复用示例的 UI、绘制指令、纹理、着色器和 wgpu 设备。每个场景独立启动，先预热 30 帧。每次提交后等显卡完成再开始下一次计时。PNG 读回、编码、磁盘写入和窗口合成不计入结果。这里测得的是串行离屏延迟，无法直接换算窗口刷新率、设备功耗或触控延迟。

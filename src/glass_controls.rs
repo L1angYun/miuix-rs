@@ -18,9 +18,11 @@ use crate::geometry::squircle_points;
 use egui::{Painter, Rect, Shape, Stroke, Ui};
 
 mod field;
+mod secure;
 mod tabs;
 pub use field::GlassTextField;
 pub(crate) use field::{awaiting_focus_tap, desktop_caret};
+pub use secure::GlassSecureTextField;
 pub use tabs::{GlassTabColors, GlassTabRow};
 
 #[cfg(test)]

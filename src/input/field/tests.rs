@@ -11,6 +11,7 @@ mod clipboard_history;
 mod formatted;
 mod ime_handoff;
 mod layout;
+mod obfuscation;
 mod transactions;
 
 fn frame(

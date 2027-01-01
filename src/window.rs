@@ -20,7 +20,7 @@
 mod geometry;
 pub(crate) mod insets;
 pub use geometry::*;
-pub use insets::{DisplayCutoutSource, WindowInsets};
+pub use insets::{DisplayCutoutSource, NavSystemCornerSource, WindowInsets};
 #[cfg(test)]
 mod tests;
 use crate::Palette;

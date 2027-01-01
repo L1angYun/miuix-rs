@@ -52,6 +52,7 @@ pub use clip::BackdropClip;
 pub use colors::{BlendColorEntry, BlurBlendMode, BlurColors, BlurDefaults};
 pub use effects::{BackdropEffect, BackdropEffects, ProgressiveBlur, blur_image};
 pub(crate) use effects::{blur_image_with, map_runs};
+pub(crate) use level::covered_texels;
 pub use pipeline::{BackdropPipeline, BackdropRegion};
 pub(crate) use software::PendingBackdrop;
 
@@ -65,6 +66,21 @@ use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
 // decide whether a full-resolution grain pass fits in one offscreen layer.
 pub(crate) const MAX_OFFSCREEN_PX: f32 = 4096.;
 pub(crate) const NOISE_GRAIN_THRESHOLD: f32 = 0.005;
+
+/// A viewport provided as pixels / density can land one float either side
+/// of the original integer. Recover it only if dividing the integer by the
+/// density produces exactly the same logical length. Keep true fractions.
+pub(crate) fn screen_extent_px(view: Rect, density: f32) -> egui::Vec2 {
+    let points = view.size();
+    let mut extent = points * density;
+    for axis in 0..2 {
+        let px = extent[axis].round();
+        if px > 0. && px / density == points[axis] {
+            extent[axis] = px;
+        }
+    }
+    extent
+}
 
 fn valid_area(rect: Rect) -> bool {
     rect.is_positive() && rect.is_finite() && rect.size().is_finite()
@@ -342,7 +358,8 @@ impl LayerBackdrop {
         // All three local regions must overlap at once. Checking the panel
         // against the clip and source separately can admit a hidden source.
         let visible = source_rect.intersect(rect).intersect(ui.clip_rect());
-        let screen_rect = ctx.screen_rect();
+        // Rasterize in the same unrounded physical viewport used for material UVs.
+        let screen_rect = ctx.input(|input| input.screen_rect());
         let global = consumer * visible;
         if !valid_area(source_rect)
             || !valid_area(global)

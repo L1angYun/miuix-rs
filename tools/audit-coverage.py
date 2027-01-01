@@ -19,7 +19,7 @@ from functools import cache
 from itertools import combinations
 from pathlib import Path
 
-SCOPE_DIGEST = "13f608d1963fef1020c6602335e418c34ce90303382785d3455e6c08438b1f69"
+SCOPE_DIGEST = "eac0ac5c1f4bc976de34deb79c5c108eb88d4eef725c8751801a20a78414e848"
 PAGES = dict(C="COVERAGE", F="FOUNDATIONS", A="ADDITIONAL", P="PREFERENCES")
 RUST = re.compile(r"\.\./((?:desktop/)?src/[\w/-]+\.rs)(?:#L([1-9]\d*)(?:-L([1-9]\d*))?)?")
 KOTLIN = re.compile(r"([\w./-]+\.kt)#L([1-9]\d*)")
@@ -217,7 +217,7 @@ def audit(repo, upstream, *, index=False):
         issues.append(f"{len(public - with_rust)} 项缺少带 Rust 链接的表行")
     if (f | a) & (c | pset) or f & a:
         issues.append("补充表与其他表存在文件交叉")
-    if len(public) != 588 or len(paths) != 185 or len(scope) != 239:
+    if len(public) != 596 or len(paths) != 189 or len(scope) != 243:
         issues.append("非生成文件或声明统计与锁定基线不一致")
     if not prefs <= pset:
         issues.append("PREFERENCES 未覆盖完整偏好模块")
