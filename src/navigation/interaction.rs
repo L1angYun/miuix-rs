@@ -261,7 +261,11 @@ impl Input {
         let frame = self.frame;
         let previous = ui.data(|d| d.get_temp::<(u64, [bool; 2])>(id));
         let mut held = [false; 2];
-        let mut key_up = false;
+        let mut activated = false;
+        #[cfg(feature = "accesskit")]
+        if super::accessibility::clicks(ui, hit, &mut activate) {
+            activated = true;
+        }
         if self.focused == Some(hit.id) {
             if let Some((last, keys)) = previous
                 && frame.wrapping_sub(last) <= 1
@@ -288,7 +292,7 @@ impl Input {
                                     hit.flags.remove(Flags::FAKE_PRIMARY_CLICKED);
                                     *slot |= !repeat;
                                 } else if std::mem::take(slot) {
-                                    key_up = true;
+                                    activated = true;
                                     activate(order);
                                 }
                             }
@@ -311,7 +315,7 @@ impl Input {
         if !tapped && hit.clicked_by(PointerButton::Primary) {
             hit.flags.remove(Flags::CLICKED);
         }
-        if key_up || (tapped && !hit.clicked()) {
+        if activated || (tapped && !hit.clicked()) {
             hit.flags.insert(Flags::FAKE_PRIMARY_CLICKED);
         }
         held.contains(&true) || self.held == Some(hit.id)

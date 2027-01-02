@@ -143,6 +143,8 @@ pub struct GlassNavigationBar<'a> {
     pub(crate) labels: &'a [&'a str],
     descriptions: Vec<Option<&'a str>>,
     icons: &'a [&'a str],
+    #[cfg(feature = "accesskit")]
+    pub(crate) action_icons: &'a [crate::Symbol],
     paint_icon: Option<Box<IconPainter<'a>>>,
     badges: Badges<'a>,
     margin: f32,
@@ -190,6 +192,8 @@ impl<'a> GlassNavigationBar<'a> {
             labels,
             descriptions: Vec::new(),
             icons: &[],
+            #[cfg(feature = "accesskit")]
+            action_icons: &[],
             paint_icon: None,
             badges: Badges::default(),
             margin: 0.,
@@ -1382,6 +1386,12 @@ impl GlassNavigationBar<'_> {
         let items = &mut session.hits;
         let mut capture = false;
         let mut activations = Vec::new();
+        #[cfg(feature = "accesskit")]
+        let list = if actions || slot <= 0. {
+            None
+        } else {
+            crate::navigation::accessibility::TabList::new(ui, response.id, bar, false, n)
+        };
         let sense = if !ui.is_enabled() {
             Sense::hover()
         } else if actions {
@@ -1408,11 +1418,12 @@ impl GlassNavigationBar<'_> {
             if !actions && column + 1 == n {
                 cell.max.x = bar.right();
             }
-            let mut item = ui.interact(
-                cell,
-                id.with(session.keys.get(i).map_or(i, |entry| entry.1)),
-                sense,
-            );
+            let item_id = id.with(session.keys.get(i).map_or(i, |entry| entry.1));
+            #[cfg(feature = "accesskit")]
+            if let Some(list) = &list {
+                list.reserve(ui.ctx(), item_id, i);
+            }
+            let mut item = ui.interact(cell, item_id, sense);
             use egui::response::Flags;
             if !action_pointer {
                 item.flags
@@ -1428,13 +1439,19 @@ impl GlassNavigationBar<'_> {
                 drag.long_touch = drag.contact.is_some();
                 item.flags.remove(Flags::LONG_TOUCHED);
             }
+            #[cfg(feature = "accesskit")]
+            if !cancel && slot > 0. {
+                crate::navigation::accessibility::clicks(ui, &mut item, |order| {
+                    activations.push((order, i));
+                });
+            }
             if key_down || cancel {
                 item.flags.remove(Flags::FAKE_PRIMARY_CLICKED);
             }
             // Preserve accessibility activations. Pointer selection below
             // uses the release slot, which can differ from the hit at down.
             if !cancel && item.enabled() && item.clicked() && (actions || !release) {
-                activations.push((usize::MAX, i));
+                activations.push((crate::navigation::release_order(ui), i));
             }
             items.push(item);
         }
@@ -1739,12 +1756,17 @@ impl GlassNavigationBar<'_> {
             }
             let selected = !actions && i == active;
             item.widget_info(|| {
-                let description = self
-                    .descriptions
+                let icon = self.glyph(i);
+                #[cfg(feature = "accesskit")]
+                let icon = self
+                    .action_icons
                     .get(i)
-                    .copied()
-                    .flatten()
-                    .unwrap_or(self.labels[i]);
+                    .map_or(icon, |symbol| symbol.name());
+                let description = crate::navigation::destination_name(
+                    self.descriptions.get(i).copied().flatten(),
+                    self.labels[i],
+                    icon,
+                );
                 if actions {
                     return WidgetInfo::labeled(WidgetType::Button, item.enabled(), description);
                 }
@@ -1755,6 +1777,10 @@ impl GlassNavigationBar<'_> {
                     description,
                 )
             });
+            #[cfg(feature = "accesskit")]
+            if let Some(list) = &list {
+                list.finish(&item, selected);
+            }
             let pressed = if actions {
                 item.enabled()
                     && (item.is_pointer_button_down_on() || state.armed.contains(&Some(i)))

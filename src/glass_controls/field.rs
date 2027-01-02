@@ -870,6 +870,8 @@ impl Widget for GlassTextField<'_> {
             bottom: 0,
         };
         let text_width = (width - left.x - right.x - margin.sum().x).max(EDITOR_MIN);
+        #[cfg(feature = "accesskit")]
+        transform::accesskit_focus(ui, id, enabled, self.read_only, password);
         transform::activate_editor(ui.ctx(), id);
         let scope = crate::list_popup::viewport_key(ui.ctx(), id);
         let can_edit = enabled && !self.read_only;
@@ -1435,6 +1437,70 @@ impl Widget for GlassTextField<'_> {
                 ui.ctx().request_repaint();
             }
         }
+        #[cfg(feature = "accesskit")]
+        if ui.ctx().accesskit_node_builder(id, |_| ()).is_some() {
+            use egui::accesskit::{Action, Affine};
+
+            // The native TextEdit is taller than its visible viewport in
+            // a bounded field. Exclude separately actionable leading and
+            // trailing slots from the editor's hit target.
+            let bounds = if bounded {
+                edit_rect.translate(translation)
+            } else {
+                edit_rect
+            };
+            let transform = ui.ctx().layer_transform_to_global(layer_id);
+            let allowed = enabled && ui.memory(|m| m.allows_interaction(layer_id));
+            let focused = response.has_focus();
+            ui.ctx().accesskit_node_builder(id, |node| {
+                node.set_bounds(egui::accesskit::Rect::new(
+                    bounds.left().into(),
+                    bounds.top().into(),
+                    bounds.right().into(),
+                    bounds.bottom().into(),
+                ));
+                if let Some(transform) = transform {
+                    let scale = f64::from(transform.scaling);
+                    node.set_transform(Affine::new([
+                        scale,
+                        0.,
+                        0.,
+                        scale,
+                        transform.translation.x.into(),
+                        transform.translation.y.into(),
+                    ]));
+                }
+                // egui only publishes a hint, and omits even that on
+                // selection changes. A floating label is a persistent name.
+                if !self.label.is_empty() {
+                    node.set_label(self.label);
+                }
+                if self.placeholder && !self.label.is_empty() {
+                    node.set_placeholder(self.label);
+                } else {
+                    node.clear_placeholder();
+                }
+                if let Some(suffix) = self.suffix {
+                    node.set_description(suffix);
+                }
+                if !allowed {
+                    node.set_disabled();
+                    node.remove_action(Action::Focus);
+                    node.remove_action(Action::Click);
+                } else {
+                    node.add_action(Action::SetTextSelection);
+                }
+                if self.read_only || !allowed {
+                    node.set_read_only();
+                } else {
+                    node.add_action(Action::SetValue);
+                    node.add_action(Action::ReplaceSelectedText);
+                }
+                if !focused {
+                    node.clear_text_selection();
+                }
+            });
+        }
         crate::input::autofill::paint(
             ui,
             &response,
@@ -1524,6 +1590,8 @@ impl Widget for GlassTextField<'_> {
     }
 }
 
+#[cfg(all(test, feature = "accesskit"))]
+mod accesskit_tests;
 #[cfg(test)]
 mod rtl_tests;
 #[cfg(test)]

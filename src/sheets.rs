@@ -19,6 +19,8 @@ use egui::{
 };
 use std::hash::Hash;
 
+#[cfg(feature = "accesskit")]
+mod accessibility;
 mod focus;
 mod header;
 mod motion;
@@ -723,7 +725,7 @@ impl<'a> BottomSheet<'a> {
             && self.host.sheet_covered(ctx, layer);
         // A bottom anchor uses the previous Area height, which leaves a gap
         // above the keyboard when it opens and clips the sheet when it closes.
-        let modal = Modal::default_area(self.id)
+        let area = Modal::default_area(self.id)
             .anchor(
                 Align2::LEFT_TOP,
                 (screen.min - pane.unwrap_or(window).min)
@@ -731,8 +733,9 @@ impl<'a> BottomSheet<'a> {
             )
             .constrain(false)
             .fade_in(false)
-            .default_size(vec2(width, max_h))
-            .show_overlay(ctx, pane, backdrop, |ui| {
+            .default_size(vec2(width, max_h));
+        let modal = crate::dialog::with_modal_parent(ctx, layer, pane.is_none(), || {
+            area.show_overlay(ctx, pane, backdrop, |ui| {
                 let _guard = clipped_hit.then(|| crate::list_popup::isolate_input(ctx));
                 if framed {
                     ui.shrink_clip_rect(screen);
@@ -1080,7 +1083,8 @@ impl<'a> BottomSheet<'a> {
                     mask.children(ui, shape, screen);
                 }
                 scroll.inner
-            });
+            })
+        });
         let rect = modal.response.rect;
         let previous_height = state.height();
         state.measured = rect.height().max(1.);
@@ -1125,10 +1129,20 @@ impl<'a> BottomSheet<'a> {
             && !covered_click
             && unobstructed
             && (top || (pane.is_some() && !self.host.sheet_covered(ctx, layer)));
-        if *open
+        let dismiss = *open
             && !state.phase.closing()
-            && (modal.response.should_close() || (self.dismissible && (dismiss_tap || back)))
-        {
+            && (modal.response.should_close() || (self.dismissible && (dismiss_tap || back)));
+        #[cfg(feature = "accesskit")]
+        let dismiss = self.accessible_dismiss(
+            ctx,
+            &mut state,
+            previous.as_ref(),
+            rect.intersect(screen),
+            unobstructed && *open,
+            dismiss,
+        );
+        #[cfg(feature = "accesskit")]
+        if dismiss {
             *open = false;
             result.dismiss_requested = true;
             self.release_drag(ctx, &state);
@@ -1275,8 +1289,12 @@ impl<'a> BottomSheet<'a> {
             }
         };
         let (_, strip) = ui.allocate_space(vec2(ui.available_width(), dp(24.)));
+        #[cfg(not(feature = "accesskit"))]
+        let sense = Sense::DRAG;
+        #[cfg(feature = "accesskit")]
+        let sense = accessibility::handle_sense(ui, id, strip, self.dismissible);
         let handle = ui
-            .interact(strip, id, Sense::DRAG)
+            .interact(strip, id, sense)
             .on_hover_cursor(CursorIcon::PointingHand);
         let held = handle.is_pointer_button_down_on();
         let t = motion.press(ui, held);

@@ -277,7 +277,7 @@ pub struct Preference<'a> {
     pub(crate) title: &'a str,
     pub(crate) margin: Margin,
     above_track: Option<measured::TrackLayout>,
-    summary: Option<&'a str>,
+    pub(crate) summary: Option<&'a str>,
     title_color: Option<BasicComponentColors>,
     summary_color: Option<BasicComponentColors>,
     content: Option<PreferenceAction<'a>>,

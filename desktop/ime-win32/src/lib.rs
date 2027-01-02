@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Windows IMM bridge for an existing client window on the event thread.
+//! Windows IMM and UI Automation bridges for client windows on the event thread.
 #![cfg(windows)]
 #![deny(unsafe_op_in_unsafe_fn)]
+
+mod accessibility;
+pub use accessibility::{Accessibility, Events};
 
 use std::{
     cell::{Cell, RefCell},

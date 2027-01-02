@@ -1214,11 +1214,23 @@ impl Widget for GlassNavigationRail<'_> {
         // Keep ordinary painting and hit testing proportional to visible rows.
         let tracking = fresh && (targets.is_some() || state.drag.is_some());
         let mut rows = Vec::with_capacity(if tracking { self.primary } else { 0 });
-        let mut activation = None;
+        let mut activations = Vec::new();
         let clip = ui.clip_rect();
         ui.shrink_clip_rect(body);
         let body_clip = ui.clip_rect();
         let show_rows = ui.is_visible() && body_clip.is_positive();
+        #[cfg(feature = "accesskit")]
+        let list = if show_rows {
+            crate::navigation::accessibility::TabList::new(
+                ui,
+                response.id,
+                body,
+                expanded,
+                visible_count,
+            )
+        } else {
+            None
+        };
         let capacity = if !show_rows {
             0
         } else if settled {
@@ -1274,11 +1286,20 @@ impl Widget for GlassNavigationRail<'_> {
             };
             // Keep the full slot for normalized hit distances, and the
             // clipped interact_rect to exclude the pinned header.
+            #[cfg(feature = "accesskit")]
+            if let Some(list) = &list {
+                list.reserve(ui.ctx(), id.with(i), i);
+            }
             let mut hit = ui
                 .interact(row, id.with(i), sense)
                 .on_hover_cursor(CursorIcon::PointingHand);
             if hit.enabled() && !cancel && !escape {
-                let mut activated = false;
+                #[cfg(feature = "accesskit")]
+                if fresh {
+                    crate::navigation::accessibility::clicks(ui, &mut hit, |order| {
+                        activations.push((order, i));
+                    });
+                }
                 if hit.has_focus() {
                     ui.memory_mut(|m| {
                         m.set_focus_lock_filter(
@@ -1290,16 +1311,19 @@ impl Widget for GlassNavigationRail<'_> {
                             },
                         )
                     });
-                    activated = state.key_release(ui, &mut hit);
+                    if let Some(order) = state.key_release(ui, &mut hit)
+                        && fresh
+                    {
+                        activations.push((order, i));
+                    }
                 }
-                // The primary group has one pointer recognizer. Keep native
-                // clicks for secondary rows and accessibility actions.
+                // Primary rows share a recognizer. Secondary rows use the
+                // native pointer release in the same ordered input batch.
                 if fresh
-                    && (activated
-                        || hit.flags.contains(Flags::FAKE_PRIMARY_CLICKED)
+                    && (hit.flags.contains(Flags::FAKE_PRIMARY_CLICKED)
                         || (i >= self.primary && !state.cancelled && hit.clicked()))
                 {
-                    activation = Some(i);
+                    activations.push((crate::navigation::release_order(ui), i));
                 }
             }
             hits.push((i, (row, local.width()), Some(hit)));
@@ -1308,23 +1332,24 @@ impl Widget for GlassNavigationRail<'_> {
         if cancel || state.cancelled {
             state.drag = None;
         } else if tracking {
-            activation = state
-                .gestures(ui, targets.as_ref(), slots, &rows, rtl)
-                .or(activation);
+            activations.extend(state.gestures(ui, targets.as_ref(), slots, &rows, rtl));
         }
         if state.drag.is_none() && state.other_touches.capacity() != 0 {
             state.other_touches = Vec::new();
         }
         if fresh {
-            // Only the completed gesture reaches the host. A repeated
-            // layout reuses the response and paints the host's latest index.
-            state.activation = activation.map(|index| {
-                let changed = self.selection.activate(index, self.selected);
-                if changed {
+            // Keep repeated activations and the order supplied by the host.
+            // A repeated layout reuses feedback without firing callbacks.
+            activations.sort_unstable_by_key(|&(order, _)| order);
+            let mut changed = false;
+            state.activation = None;
+            for &(_, index) in &activations {
+                if self.selection.activate(index, self.selected) {
                     selected = Some(index);
+                    changed = true;
                 }
-                (index, changed)
-            });
+                state.activation = Some((index, changed));
+            }
         } else if state.activation.is_some() {
             // The host may have scrolled the activated row out of view.
             response.flags.insert(Flags::FAKE_PRIMARY_CLICKED);
@@ -1451,7 +1476,9 @@ impl Widget for GlassNavigationRail<'_> {
             let primary = i < self.primary;
             let visibility = if primary { 1. } else { secondary_alpha(t) };
             if let Some(mut hit) = hit {
-                if state.activation.is_some_and(|(index, _)| index == i) {
+                if state.activation.is_some_and(|(index, _)| index == i)
+                    || activations.iter().any(|&(_, index)| index == i)
+                {
                     if !hit.clicked() {
                         hit.flags.insert(Flags::FAKE_PRIMARY_CLICKED);
                     }
@@ -1467,13 +1494,17 @@ impl Widget for GlassNavigationRail<'_> {
                         WidgetType::RadioButton,
                         hit.enabled(),
                         selected,
-                        self.descriptions
-                            .get(i)
-                            .copied()
-                            .flatten()
-                            .unwrap_or(self.labels[i]),
+                        crate::navigation::destination_name(
+                            self.descriptions.get(i).copied().flatten(),
+                            self.labels[i],
+                            self.icons.get(i).map_or("", |icon| icon.name()),
+                        ),
                     )
                 });
+                #[cfg(feature = "accesskit")]
+                if let Some(list) = &list {
+                    list.finish(&hit, selected);
+                }
                 let held = if primary {
                     state.drag.is_some_and(|g| !g.horizontal && g.index == i)
                 } else {
@@ -1634,7 +1665,10 @@ impl Widget for GlassNavigationRail<'_> {
                 toggle
                     .flags
                     .remove(Flags::FAKE_PRIMARY_CLICKED | Flags::CLICKED);
-            } else if toggle.enabled() && toggle.has_focus() && state.key_release(ui, &mut toggle) {
+            } else if toggle.enabled()
+                && toggle.has_focus()
+                && state.key_release(ui, &mut toggle).is_some()
+            {
                 toggle.flags.insert(Flags::FAKE_PRIMARY_CLICKED);
             }
             if state.cancelled {
@@ -1778,10 +1812,10 @@ impl State {
 
     // A focused toggle and a destination both commit on matching key-up.
     // Keep accessibility clicks, but suppress egui's key-down and auto-repeat clicks.
-    fn key_release(&mut self, ui: &Ui, hit: &mut Response) -> bool {
+    fn key_release(&mut self, ui: &Ui, hit: &mut Response) -> Option<usize> {
         ui.input(|input| {
-            let mut released = false;
-            for event in &input.events {
+            let mut released = None;
+            for (order, event) in input.events.iter().enumerate() {
                 if let egui::Event::Key {
                     key: key @ (Key::Enter | Key::Space),
                     pressed,
@@ -1796,7 +1830,7 @@ impl State {
                         }
                     } else if self.key == Some((hit.id, *key)) {
                         self.key = None;
-                        released = true;
+                        released = Some(order);
                     }
                 }
             }

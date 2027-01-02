@@ -263,6 +263,55 @@ impl PasswordSession {
         line
     }
 
+    // egui also publishes every glyph's advance and position to AccessKit.
+    // With a visible password these still describe the original characters,
+    // even after for_editor has masked their text. A secure editor has one
+    // row. Keep the field bounds and logical selection, omit glyph metrics.
+    #[cfg(feature = "accesskit")]
+    fn protect_text_run(&self, ui: &Ui, id: Id) {
+        use egui::accesskit::{NodeId, Role};
+        let Some((row, bounds)) = ui
+            .ctx()
+            .accesskit_node_builder(id, |field| {
+                // Same ID convention as egui's update_accesskit_for_text_widget.
+                // Check membership first so an absent row isn't created at root.
+                let row = id.with(0_usize);
+                if field.role() != Role::PasswordInput
+                    || !field.children().contains(&NodeId(row.value()))
+                {
+                    return None;
+                }
+                Some((row, field.bounds()?))
+            })
+            .flatten()
+        else {
+            return;
+        };
+        ui.ctx().accesskit_node_builder(row, |run| {
+            run.set_bounds(bounds);
+            run.clear_character_positions();
+            run.clear_character_widths();
+            let count = run.character_lengths().len();
+            let mask = egui::epaint::text::PASSWORD_REPLACEMENT_CHAR;
+            // UIA Value and Text patterns should agree. A custom visual mask
+            // can even be a control character unsuitable for a text provider.
+            if self.mask != mask {
+                run.set_value(std::iter::repeat_n(mask, count).collect::<String>());
+                run.set_character_lengths(vec![mask.len_utf8() as u8; count]);
+            }
+            // A masked run has no word boundaries. egui casts its entire
+            // length to a single u8, losing positions beyond 255 characters.
+            if count > usize::from(u8::MAX) {
+                let words = run
+                    .character_lengths()
+                    .chunks(usize::from(u8::MAX))
+                    .map(|chunk| chunk.len() as u8)
+                    .collect::<Vec<_>>();
+                run.set_word_lengths(words);
+            }
+        });
+    }
+
     pub(crate) fn finish(
         mut self,
         ui: &Ui,
@@ -271,6 +320,8 @@ impl PasswordSession {
         editor: TextEditState,
         focused: bool,
     ) -> TextEditState {
+        #[cfg(feature = "accesskit")]
+        self.protect_text_run(ui, id);
         self.public.cursor = editor.cursor;
         TextEdit::store_state(ui.ctx(), id, self.public.clone());
         // Temporary egui data outlives the widget. Keep the actual candidate

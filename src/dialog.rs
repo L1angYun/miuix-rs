@@ -4,6 +4,10 @@
 
 //! Bottom-aligned phone dialogs and centered desktop dialogs.
 
+#[cfg(feature = "accesskit")]
+mod accessibility;
+#[cfg(feature = "accesskit")]
+pub(crate) use accessibility::{retire_modal, with_modal_parent};
 pub(crate) mod host;
 mod motion;
 use crate::{
@@ -25,6 +29,17 @@ use host::OverlayArea;
 pub(crate) use host::has_local_dialog;
 use motion::Motion;
 use std::sync::Arc;
+
+#[cfg(not(feature = "accesskit"))]
+#[inline]
+pub(crate) fn with_modal_parent<R>(
+    _: &Context,
+    _: LayerId,
+    _: bool,
+    content: impl FnOnce() -> R,
+) -> R {
+    content()
+}
 
 /// Select a dialog's animation independently of its surface or window host.
 /// Both presets scale and fade centered panels.
@@ -674,6 +689,23 @@ impl<'a> Dialog<'a> {
         record: Option<&mut State>,
         content: impl FnOnce(&mut Ui) -> R,
     ) -> ModalResponse<R> {
+        let layer = LayerId::new(Order::Foreground, self.id);
+        with_modal_parent(ctx, layer, self.host.pane().is_none(), || {
+            let modal = self.layout_panel(ctx, b, slide, record, content);
+            #[cfg(feature = "accesskit")]
+            let modal = self.describe_panel(ctx, modal);
+            modal
+        })
+    }
+
+    fn layout_panel<R>(
+        &self,
+        ctx: &Context,
+        b: Bounds,
+        slide: f32,
+        record: Option<&mut State>,
+        content: impl FnOnce(&mut Ui) -> R,
+    ) -> ModalResponse<R> {
         let (anchor, offset) = b.anchor(slide);
         // Native modals anchor their Area against the viewport to keep its
         // full backdrop. Move the live panel into the same client as replay.
@@ -1029,6 +1061,8 @@ impl<'a> Dialog<'a> {
             if close {
                 out.dismiss_requested = true;
                 *open = false;
+                #[cfg(feature = "accesskit")]
+                retire_modal(ctx, self.id);
                 BackLayer {
                     open: false,
                     ..handler
@@ -1066,6 +1100,11 @@ impl<'a> Dialog<'a> {
         }
         if let Some(pic) = &mut state.picture {
             if !*open && !out.dismiss_requested {
+                #[cfg(feature = "accesskit")]
+                with_modal_parent(ctx, layer, self.host.pane().is_none(), || {
+                    self.describe_dialog(ctx, pic.rect);
+                    retire_modal(ctx, self.id);
+                });
                 self.host.block_exit_input(ctx, layer);
                 pic.text.refresh(ctx, &mut pic.content);
             }
@@ -1154,6 +1193,8 @@ impl Picture {
             scale,
         );
         let visible = trans * self.rect;
+        #[cfg(feature = "accesskit")]
+        accessibility::painted_bounds(ctx, dialog.id, visible);
         let show = alpha > 0.
             && visible.intersects(screen)
             && (self.surface.is_some()

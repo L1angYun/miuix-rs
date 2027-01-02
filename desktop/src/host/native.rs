@@ -223,7 +223,7 @@ impl NativeWindow {
         let builder = WindowBuilder::new(&*app, LABELS[MAIN])
             .title(self.title)
             .inner_size(width, height)
-            .visible(self.visible)
+            .visible(self.visible && !cfg!(windows))
             .focused(self.visible);
         let owner = builder.build()?;
         let mut view = match View::new(
@@ -244,6 +244,18 @@ impl NativeWindow {
             }
         };
         view.render_hidden = self.render_hidden;
+        // Install the HWND subclass before first show. Prewarming stays hidden.
+        #[cfg(windows)]
+        if self.visible
+            && let Err(error) = owner.show()
+        {
+            view.stop();
+            if let Some(popup) = view.remove_dialog() {
+                let _ = popup.window.destroy();
+            }
+            let _ = owner.destroy();
+            return Err(error.into());
+        }
         let handle = Arc::new(OnceLock::new());
         if !app.manage(Installed(Arc::downgrade(&handle))) {
             if let Some(popup) = view.remove_dialog() {

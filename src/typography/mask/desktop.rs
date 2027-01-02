@@ -115,11 +115,39 @@ impl Extremum {
     }
 }
 
-// The control point or line endpoint adjacent to a contour vertex.
+// The control point or line endpoint adjacent to a contour vertex. Keep
+// the far end of a curve to distinguish a missed tip from a covered one.
 #[derive(Clone, Copy, Default)]
 struct Neighbor {
     point: Vec2,
-    curved: bool,
+    curve_end: Option<Vec2>,
+}
+
+impl Neighbor {
+    fn curved(self) -> bool {
+        self.curve_end.is_some()
+    }
+
+    // Intersect the arm leaving p with a nearby sample column. The smaller
+    // root in the direction of the control point is the one next to p.
+    fn y_at(self, p: Vec2, dx: f32) -> Option<f32> {
+        let u = self.point - p;
+        if u.x == 0. || dx.abs() > u.x.abs() {
+            return None;
+        }
+        let Some(end) = self.curve_end else {
+            return Some(p.y + dx * (u.y / u.x));
+        };
+        let v = (end - self.point) - u;
+        let discriminant = u.x * u.x + v.x * dx;
+        if discriminant < 0. {
+            return None;
+        }
+        let t = dx / (u.x + discriminant.sqrt().copysign(u.x));
+        (0.0..=1.0)
+            .contains(&t)
+            .then_some(p.y + t * (2. * u.y + t * v.y))
+    }
 }
 
 // One reusable glyph-sized signed difference buffer. All subrows contribute
@@ -293,7 +321,7 @@ impl Scan {
         let starts = bottom || from.y < to.y;
         let next = Neighbor {
             point: control.unwrap_or(to),
-            curved: control.is_some(),
+            curve_end: control.map(|_| to),
         };
         if self.first_inclusive.is_none() {
             self.first_inclusive = Some(starts);
@@ -305,7 +333,7 @@ impl Scan {
         }
         self.last_neighbor = Neighbor {
             point: control.unwrap_or(from),
-            curved: control.is_some(),
+            curve_end: control.map(|_| from),
         };
         self.last_bottom = bottom;
         self.last_inclusive = bottom || (vertical && from.y > to.y);
@@ -347,7 +375,7 @@ impl Scan {
     }
 
     fn join(&mut self, p: Vec2, next: Neighbor) {
-        if self.last_bottom && !next.curved {
+        if self.last_bottom && !next.curved() {
             self.terminal(p, next.point);
             return;
         }
@@ -358,12 +386,29 @@ impl Scan {
         let a = prev.point - p;
         let b = next.point - p;
         if a.y * b.y <= 0. {
+            // A clockwise exterior turns from above to below at a right
+            // extremum and from below to above at a left extremum.
+            if a.x * b.x > 0. && a.x * (a.y - b.y) > 0. {
+                if prev.curved() != next.curved() && a.y * b.y < 0. {
+                    self.horizontal_tip(p, next, a.x > 0.);
+                } else if !prev.curved() && !next.curved() && p.y.fract() != 0. {
+                    // A flat edge on a pixel boundary is the ordinary glyph
+                    // box side; only tips inside a pixel row can go unsampled.
+                    // Flat tips keep the extremal crossing on the first
+                    // interior subrow, even when it lies in another pixel.
+                    if a.y == 0. && b.x.abs() <= b.y.abs() {
+                        self.include_tip::<4, 4>(p, next.point);
+                    } else if b.y == 0. && a.x.abs() <= a.y.abs() {
+                        self.include_tip::<4, 4>(p, prev.point);
+                    }
+                }
+            }
             return;
         }
         // At a convex extremum either a diagonal joins an upward stem,
         // or a line and a curve straddle the tip on opposite sides.
-        let stem = !prev.curved && !next.curved && b.x == 0. && a.y < 0. && a.x >= -a.y;
-        let mixed = prev.curved != next.curved && a.x * b.x < 0. && a.x * a.y < 0.;
+        let stem = !prev.curved() && !next.curved() && b.x == 0. && a.y < 0. && a.x >= -a.y;
+        let mixed = prev.curved() != next.curved() && a.x * b.x < 0. && a.x * a.y < 0.;
         if !stem && !mixed {
             return;
         }
@@ -397,7 +442,35 @@ impl Scan {
             // A midpoint exactly on a sample boundary belongs to the left.
             ((xa + xb) * 2.).ceil() - 1.
         };
-        if sample >= 0. && sample as usize / 4 < self.stride - 1 {
+        self.keep_sample(sample, row);
+    }
+
+    // The column through an acute tip can contain ink between two scan
+    // rows but neither sample centre. Test both actual intersections before
+    // adding one sample. A tie on either boundary stays with the scan.
+    fn horizontal_tip(&mut self, p: Vec2, next: Neighbor, left: bool) {
+        let near = p.x * 4. - 0.5;
+        let column = if left { near.ceil() } else { near.floor() };
+        let dx = (column + 0.5) * 0.25 - p.x;
+        if dx.abs() > 0.125 {
+            return;
+        }
+        let (Some(a), Some(b)) = (self.last_neighbor.y_at(p, dx), next.y_at(p, dx)) else {
+            return;
+        };
+        if (a.min(b) * 4. - 0.5).ceil() <= (a.max(b) * 4. - 0.5).floor() {
+            return;
+        }
+        // As at a vertical tip, break midpoint ties toward the lower index.
+        self.keep_sample(column, ((a + b) * 2.).ceil() - 1.);
+    }
+
+    fn keep_sample(&mut self, sample: f32, row: f32) {
+        if row >= 0.
+            && (row as usize) < self.height * 4
+            && sample >= 0.
+            && sample as usize / 4 < self.stride - 1
+        {
             let at = row as usize / 4 * self.stride + sample as usize / 4;
             self.deltas[at] -= 1;
             self.deltas[at + 1] += 1;
@@ -419,25 +492,34 @@ impl Scan {
     }
 
     fn include_tip<const NX: usize, const NY: usize>(&mut self, from: Vec2, to: Vec2) {
-        let last = from.y * NY as f32 - 0.5;
-        let i = last as usize;
-        // A bottom exactly on the scanline is already handled by axis.
-        if last <= i as f32 || i >= self.height * NY {
+        let top = from.y < to.y;
+        let near = from.y * NY as f32 - 0.5;
+        let row = if top { near.ceil() } else { near.floor() };
+        // A flat edge exactly on a scanline is already handled.
+        if row < 0. || near == row || row as usize >= self.height * NY {
             return;
         }
-        let y = (i as f32 + 0.5) / NY as f32;
-        if y < to.y {
+        let y = (row + 0.5) / NY as f32;
+        let (a, c) = if top { (from, to) } else { (to, from) };
+        if y < a.y || y >= c.y {
             return;
         }
         // Replace just this crossing, including across a pixel boundary.
         // Use the same top-down interpolation and rounding as crossings.
-        let slope = (from.x - to.x) / (from.y - to.y);
-        let x = to.x + (y - to.y) * slope;
-        let tip = (from.x * NX as f32 + 0.5) as usize;
+        let slope = (c.x - a.x) / (c.y - a.y);
+        let x = a.x + (y - a.y) * slope;
+        let left = from.x < to.x;
+        let tip = if top && left {
+            // The flat top owns its leftmost sample just like a vertical stem.
+            (from.x * NX as f32 - 0.5).ceil() as usize
+        } else {
+            (from.x * NX as f32 + 0.5) as usize
+        };
         let hit = (x * NX as f32 + 0.5) as usize;
-        if tip < hit {
-            self.delta::<NX>(i / NY, tip, -1);
-            self.delta::<NX>(i / NY, hit, 1);
+        if (left && tip < hit) || (!left && tip > hit) {
+            let sign = if left { -1 } else { 1 };
+            self.delta::<NX>(row as usize / NY, tip, sign);
+            self.delta::<NX>(row as usize / NY, hit, -sign);
         }
     }
 
@@ -942,6 +1024,97 @@ mod tests {
                     }
                     scan.close();
                     assert_eq!(row(&scan), [COVERAGE[0][if reverse { 4 } else { level }]]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn flat_tip_on_either_side_keeps_one_column_only_if_unsampled() {
+        let mut scan = Scan::new(Grid::Symmetric, 1.);
+        for (x, y, hits) in [
+            (39. / 64., 42. / 64., 2), // The first scan crosses inside the tip.
+            (40. / 64., 42. / 64., 2), // Tip exactly on a sample column.
+            (41. / 64., 42. / 64., 1), // The missed column is outside.
+            (39. / 64., 40. / 64., 3), // First scan already on the top edge.
+        ] {
+            for left in [true, false] {
+                let mut points = [(x, y), (2., y), (2., 1.), (49. / 64., 1.)];
+                if !left {
+                    points.reverse();
+                    points = points.map(|(x, y)| (2. - x, y));
+                }
+                for _ in 0..4 {
+                    scan.begin(Vec2::ZERO, 2, 1);
+                    scan.preserve_tips = true;
+                    scan.move_to(points[0].0, -points[0].1);
+                    for &(x, y) in &points[1..] {
+                        scan.line_to(x, -y);
+                    }
+                    scan.close();
+                    assert_eq!(row(&scan)[usize::from(!left)], COVERAGE[0][hits]);
+                    points.rotate_left(1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_flat_tip_near_a_pixel_boundary_stays_on_the_interior_row() {
+        let mut scan = Scan::new(Grid::Symmetric, 1.);
+        for top in [true, false] {
+            let trace = |scan: &mut Scan, enabled: bool| {
+                scan.begin(Vec2::ZERO, 2, 2);
+                scan.preserve_tips = enabled;
+                let point = |x: f32, y: f32| if top { (x, -y) } else { (2. - x, y - 2.) };
+                let (x, y) = point(39. / 64., 61. / 64.);
+                scan.move_to(x, y);
+                for (x, y) in [point(2., 61. / 64.), point(2., 2.), point(1.125, 2.)] {
+                    scan.line_to(x, y);
+                }
+                scan.close();
+            };
+            trace(&mut scan, false);
+            let mut expected = scan.deltas.clone();
+            let at = if top { scan.stride } else { 1 };
+            expected[at] -= 1;
+            expected[at + 1] += 1;
+            trace(&mut scan, true);
+            assert_eq!(scan.deltas, expected);
+        }
+    }
+
+    #[test]
+    fn mixed_horizontal_tip_uses_the_curve_and_preserves_winding_at_any_seam() {
+        let mut scan = Scan::new(Grid::Symmetric, 1.);
+        for (start, control, tip, covered) in [
+            ((0., 0.), (0.625, 0.125), (1.171875, 0.5), false),
+            // At x=1.125 the tangent would cross at y=0.40625, but the
+            // curve crosses at 0.3671875, already covering y=0.375.
+            ((1.0625, 0.15625), (1.125, 0.40625), (1.1875, 0.5), true),
+        ] {
+            let points = [start, tip, (0., 1.)];
+            for reverse in [false, true] {
+                for enabled in [false, true] {
+                    scan.preserve_tips = enabled;
+                    for seam in 0..3 {
+                        scan.begin(Vec2::ZERO, 2, 1);
+                        scan.move_to(points[seam].0, -points[seam].1);
+                        let mut i = seam;
+                        for _ in 0..3 {
+                            let j = (i + if reverse { 2 } else { 1 }) % 3;
+                            let (x, y) = points[j];
+                            if i + j == 1 {
+                                scan.quad_to(control.0, -control.1, x, -y);
+                            } else {
+                                scan.line_to(x, -y);
+                            }
+                            i = j;
+                        }
+                        scan.close();
+                        let hits = usize::from(covered || (enabled && !reverse));
+                        assert_eq!(row(&scan)[1], COVERAGE[0][hits]);
+                    }
                 }
             }
         }

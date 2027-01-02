@@ -73,7 +73,7 @@ impl State {
         slots: &[f32],
         rows: &[Rect],
         rtl: bool,
-    ) -> Option<usize> {
+    ) -> Option<(usize, usize)> {
         // Slot widths can change without any pointer events. Keep a held
         // tap and its preview attached to the pressed destination.
         if let Some(drag) = &mut self.drag {
@@ -84,7 +84,7 @@ impl State {
             .layer_transform_from_global(ui.layer_id())
             .unwrap_or_default();
         let mut committed = None;
-        for (_, (global, phase, contact)) in ui.input(crate::glass::navigation_events) {
+        for (order, (global, phase, contact)) in ui.input(crate::glass::navigation_events) {
             // A pointer-only down may receive a native cancel without an
             // echoed touch start. Distinguish that from another finger whose
             // own down we did observe during this press, even across frames.
@@ -154,7 +154,7 @@ impl State {
                 TouchPhase::End => {
                     if let Some(mut drag) = self.drag.take() {
                         drag.update(global, to_local.scaling, true, slots, rows);
-                        committed = Some(drag.index);
+                        committed = Some((order, drag.index));
                     }
                 }
             }

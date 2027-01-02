@@ -33,7 +33,7 @@ default = ["demo"]
 demo = ["dep:tauri-build", "dep:png", "dep:image-webp", "dep:open"]
 
 [dependencies]
-miuix = { path = ".." }
+miuix = { path = "..", features = ["accesskit"] }
 egui = "0.32.3"
 egui-wgpu = { version = "0.32.3", default-features = false }
 wgpu = "25"

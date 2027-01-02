@@ -40,6 +40,8 @@ use crate::{
 
 mod colors;
 pub use colors::{EndActionColors, RadioButtonPreferenceColors};
+#[cfg(feature = "accesskit")]
+pub(crate) mod accessibility;
 
 // A slot inherits its parent's Arc<Style>. Asking for spacing_mut() clones
 // the whole style, even when the requested gap is already in effect.
@@ -157,6 +159,8 @@ impl Widget for SwitchPreference<'_> {
             return ui.add_enabled(false, self);
         }
         let title = self.row.title;
+        #[cfg(feature = "accesskit")]
+        let summary = self.row.summary;
         let row = self.row.show_with_custom_role(ui, |ui| {
             let mut switch = Switch::new(&mut *self.checked);
             if let Some(enabled) = enabled {
@@ -175,6 +179,8 @@ impl Widget for SwitchPreference<'_> {
             }
             control
         });
+        #[cfg(feature = "accesskit")]
+        let control = row.inner.id;
         let response = toggle_response(row, self.checked);
         response.widget_info(|| {
             WidgetInfo::selected(
@@ -184,6 +190,8 @@ impl Widget for SwitchPreference<'_> {
                 title,
             )
         });
+        #[cfg(feature = "accesskit")]
+        accessibility::switch(&response, control, title, summary, *self.checked);
         response
     }
 }
@@ -772,6 +780,8 @@ impl<'a, S: Widget> SliderSetting<'a, S> {
                 let bottom = dp(f32::from(margin.bottom));
                 // above_track adds the unrounded bottom margin to its reservation.
                 let reserved = self.track_height + (bottom - f32::from(margin.bottom));
+                #[cfg(feature = "accesskit")]
+                let caption = (self.row.title, self.row.summary);
                 let header = self
                     .row
                     .above_track(reserved, self.has_title)
@@ -807,7 +817,11 @@ impl<'a, S: Widget> SliderSetting<'a, S> {
                 let mut bounds = ui.available_rect_before_wrap() - padding;
                 bounds.max = bounds.max.max(bounds.min);
                 let mut slot = ui.new_child(UiBuilder::new().max_rect(bounds));
+                #[cfg(feature = "accesskit")]
+                let track_id = slot.next_auto_id();
                 let slider = track(self.slider, &mut slot);
+                #[cfg(feature = "accesskit")]
+                accessibility::track_label(ui.ctx(), track_id, caption);
                 ui.advance_cursor_after_rect(slot.min_rect() + padding);
                 // BasicComponent's minimum starts at the header. The cursor
                 // is already below the track and its final bottom padding.

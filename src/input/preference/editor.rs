@@ -38,6 +38,8 @@ impl TextFieldPreference<'_> {
         } else {
             cursor
         };
+        #[cfg(feature = "accesskit")]
+        transform::accesskit_focus(ui, id, enabled, self.read_only, password.is_some());
         transform::activate_editor(ui.ctx(), id);
         let session = if let Some(password) = password {
             Some(transform::PasswordSession::open(

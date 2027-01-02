@@ -34,6 +34,7 @@ pub(super) fn dispatch(
         matches!(
             event,
             Event::PointerButton { pressed: true, .. }
+                | Event::AccessKitActionRequest(_)
                 | Event::Touch {
                     phase: TouchPhase::Start,
                     ..
@@ -490,7 +491,7 @@ mod tests {
                     ResultKind::Commit,
                     ResultKind::Fallback,
                 ] {
-                    switch_fields(old, result_first, result);
+                    switch_fields(old, result_first, result, false);
                 }
             }
         }
@@ -502,8 +503,20 @@ mod tests {
         Fallback,
     }
 
-    fn switch_fields(old: usize, result_first: bool, result: ResultKind) {
+    #[test]
+    fn accesskit_focus_does_not_redirect_native_commit_to_another_editor() {
+        for old in [0, 1] {
+            for result_first in [false, true] {
+                switch_fields(old, result_first, ResultKind::Commit, true);
+            }
+        }
+    }
+
+    fn switch_fields(old: usize, result_first: bool, result: ResultKind, accesskit: bool) {
         let ctx = Context::default();
+        if accesskit {
+            ctx.enable_accesskit();
+        }
         let mut input = Input::default();
         let mut values = [String::from("A"), String::from("B")];
         let ids = [Id::new("a"), Id::new("b")];
@@ -553,7 +566,15 @@ mod tests {
             ResultKind::Preedit => input.ime(Edit::Preedit("nin".into())),
         }
         let mut raw = input.take([735, 1470], 1.75, 0.3);
-        if result_first {
+        if accesskit {
+            let focus = Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::Focus,
+                target: egui::accesskit::NodeId(ids[next].value()),
+                data: None,
+            });
+            let index = if result_first { raw.events.len() } else { 0 };
+            raw.events.insert(index, focus);
+        } else if result_first {
             raw.events.extend(click);
         } else {
             raw.events.splice(..0, click);
@@ -565,6 +586,10 @@ mod tests {
         }
         assert_eq!(values, expected);
         assert_eq!(ctx.memory(|m| m.focused()), Some(ids[next]));
+        if accesskit {
+            let tree = out.platform_output.accesskit_update.as_ref().unwrap();
+            assert_eq!(tree.focus, egui::accesskit::NodeId(ids[next].value()));
+        }
         assert!(bounds[next].contains(out.platform_output.ime.unwrap().cursor_rect.center()));
         let visible: Vec<_> = out
             .shapes

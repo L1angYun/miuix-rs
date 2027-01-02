@@ -512,6 +512,25 @@ fn show_row(
         }
         info
     });
+    #[cfg(feature = "accesskit")]
+    let _ = ui.ctx().accesskit_node_builder(id, |node| {
+        use egui::accesskit::{HasPopup, Role};
+        super::accessibility::restrict_actions(node);
+        match mode {
+            Mode::Header => {
+                node.set_role(Role::MenuItem);
+                node.clear_toggled();
+            }
+            Mode::Primary if mode.chevron(item.data) => {
+                node.set_role(Role::MenuItem);
+                node.clear_toggled();
+                node.set_has_popup(HasPopup::Menu);
+                node.set_expanded(false);
+            }
+            Mode::Primary | Mode::Children | Mode::Popup => node.set_role(Role::MenuItemRadio),
+            Mode::Dialog | Mode::Standalone { .. } => {}
+        }
+    });
     if ui.is_rect_visible(rect) {
         let ink = Ink::new(colors, item.data, mode, item.enabled || header);
         if ink.background != Color32::TRANSPARENT {

@@ -182,8 +182,10 @@ impl Pressable {
             tint.release = Some(now + 0.2);
         }
         if let Some(end) = tint.release {
-            if end > now {
-                ctx.request_repaint_after(Duration::from_secs_f64(end - now));
+            if let Ok(wait) = Duration::try_from_secs_f64(end - now)
+                && !wait.is_zero()
+            {
+                ctx.request_repaint_after(wait);
             } else {
                 tint.release = None;
             }
@@ -313,19 +315,29 @@ impl Pressable {
             } else {
                 0
             };
+        // A drag-capable parent and its clickable child can both report
+        // pointer-down. Use the actual targets at the new down, after any
+        // earlier taps in this batch and before the pointer can move away.
+        if hit.sense.senses_drag()
+            && (input.pointer_start.is_some() || repressed)
+            && ctx.viewport(|v| {
+                v.hits.drag.is_some_and(|w| w.id == hit.id)
+                    && v.hits.click.is_some_and(|w| w.id != hit.id)
+            })
+        {
+            self.cancel(&mut emit);
+            return;
+        }
         // The clicked ID belongs to the previous release, while several
         // overlapping controls may contain the new down. Wait for egui to
         // expose the capture on the next frame before notifying either one.
         let awaiting_capture = repressed && (!clicked || Self::overlaps_click_target(hit));
         let start = if awaiting_capture {
-            down.map(|p| {
-                ctx.layer_transform_from_global(hit.layer_id)
-                    .map_or(p, |t| t * p)
-            })
+            down.map(|p| Self::local_pos(hit, p))
         } else {
             input.pointer_start
         };
-        if (from != 0 || awaiting_capture) && start.is_none_or(|p| !hit.interact_rect.contains(p)) {
+        if (from != 0 || awaiting_capture) && start.is_none_or(|p| !Self::valid_start(hit, p)) {
             return;
         }
         let up = released
@@ -356,10 +368,14 @@ impl Pressable {
         let Some(s) = &mut self.active else { return };
         if let Some(end) = s.deadline {
             if !up && end > now {
-                ctx.request_repaint_after(
-                    Duration::try_from_secs_f64(end - now).unwrap_or(self.delay),
-                );
-                return;
+                // Floating-point addition can leave a sub-nanosecond
+                // remainder at the exact deadline. Never wait another frame
+                // for a duration that rounds to zero.
+                let wait = Duration::try_from_secs_f64(end - now).unwrap_or(self.delay);
+                if !wait.is_zero() {
+                    ctx.request_repaint_after(wait);
+                    return;
+                }
             }
             s.deadline = None;
             emit(PressInteraction::Press(s.origin));
@@ -381,6 +397,24 @@ impl Pressable {
                     .read_response(id)
                     .is_some_and(|other| other.enabled() && other.sense.senses_click())
         })
+    }
+
+    fn local_pos(hit: &Response, global: Pos2) -> Pos2 {
+        hit.ctx
+            .layer_transform_from_global(hit.layer_id)
+            .map_or(global, |t| t * global)
+    }
+
+    fn valid_start(hit: &Response, local: Pos2) -> bool {
+        // egui expands small targets. Outside the exact bounds we can only
+        // confirm a sample at the host's current interaction point. During
+        // a capture handoff the new response may not have a position yet.
+        hit.interact_rect.contains(local)
+            || (hit.contains_pointer()
+                && hit
+                    .ctx
+                    .pointer_interact_pos()
+                    .is_some_and(|p| Self::local_pos(hit, p) == local))
     }
 
     // Process only complete gestures preceding another down. The final
@@ -416,11 +450,8 @@ impl Pressable {
             let first = std::mem::replace(&mut from, next);
             let (origin, down, published) = if let Some(pos) = start {
                 self.cancel(emit);
-                let local = hit
-                    .ctx
-                    .layer_transform_from_global(hit.layer_id)
-                    .map_or(pos, |t| t * pos);
-                if !hit.interact_rect.contains(local) {
+                let local = Self::local_pos(hit, pos);
+                if !Self::valid_start(hit, local) {
                     continue;
                 }
                 let origin = PressOrigin {
@@ -526,10 +557,7 @@ impl Pressable {
         if at_pointer {
             return hit.contains_pointer();
         }
-        let local = ctx
-            .layer_transform_from_global(hit.layer_id)
-            .map_or(pos, |t| t * pos);
-        hit.interact_rect.contains(local)
+        hit.interact_rect.contains(Self::local_pos(hit, pos))
     }
 
     /// Publish accessibility information for a custom target, then call [Self::observe].
@@ -574,6 +602,15 @@ impl Pressable {
                 }
                 merged
             });
+            // egui derives these actions from Sense even on disabled nodes.
+            // The response cannot honor them while disabled.
+            #[cfg(feature = "accesskit")]
+            if !hit.enabled() {
+                let _ = hit.ctx.accesskit_node_builder(hit.id, |node| {
+                    node.remove_action(egui::accesskit::Action::Click);
+                    node.remove_action(egui::accesskit::Action::Focus);
+                });
+            }
         }
         self.observe(hit, emit);
     }
@@ -737,6 +774,40 @@ mod tests {
     }
 
     #[test]
+    fn press_and_tint_end_their_wait_at_the_exact_millisecond() {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut press = Pressable::new().indication_style(crate::MiuixIndication {
+            color: Color32::RED,
+            press_alpha: 0.5,
+            ..Default::default()
+        });
+        draw(&ctx, &mut press, 0., vec![], "preview");
+        draw(
+            &ctx,
+            &mut press,
+            0.1,
+            vec![button(true), button(false)],
+            "preview",
+        );
+        draw(&ctx, &mut press, 0.299, vec![], "preview");
+        assert_ne!(press.indication_color(), Color32::TRANSPARENT);
+        draw(&ctx, &mut press, 0.300, vec![], "preview");
+        assert_eq!(press.indication_color(), Color32::TRANSPARENT);
+
+        assert!(draw(&ctx, &mut press, 0.8, down(), "preview").is_empty());
+        assert!(draw(&ctx, &mut press, 0.949, vec![], "preview").is_empty());
+        assert_eq!(
+            draw(&ctx, &mut press, 0.950, vec![], "preview"),
+            [Press(origin())]
+        );
+        assert_eq!(
+            draw(&ctx, &mut press, 0.96, vec![button(false)], "preview"),
+            [Release(origin())]
+        );
+    }
+
+    #[test]
     fn animated_tint_does_not_replay_or_follow_a_replacement_widget() {
         let ctx = Context::default();
         let mut press =
@@ -774,6 +845,30 @@ mod tests {
         tap.extend([button(false), Event::PointerGone]);
         assert_eq!(frame(0.2, tap), pair);
         assert!(!press.is_pressed());
+    }
+
+    #[test]
+    fn batched_taps_keep_the_host_confirmed_hit_margin() {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.interaction.interact_radius = 5.);
+        let mut press = Pressable::new();
+        let mut frame = |t, events| draw(&ctx, &mut press, t, events, "preview");
+        frame(0., vec![]);
+        // The widget's left edge is x=8. The host accepts a tap at x=6.
+        let tap = |x| {
+            [
+                button_at(pos2(x, 28.), true),
+                button_at(pos2(x, 28.), false),
+            ]
+        };
+        let edge = PressOrigin {
+            position: pos2(-2., 18.),
+            ..origin()
+        };
+        let pair = [Press(edge), Release(edge)];
+        assert_eq!(frame(0.1, tap(6.).to_vec()), pair);
+        assert_eq!(frame(0.2, [tap(6.), tap(6.)].concat()), pair.repeat(2));
+        assert_eq!(frame(0.3, [tap(1.), tap(6.)].concat()), pair);
     }
 
     #[test]
@@ -849,15 +944,18 @@ mod tests {
 
     #[test]
     fn overlapping_targets_publish_only_the_confirmed_repress() {
-        for cancel in [false, true] {
+        // Include a handoff to a second control just inside its hit margin.
+        for (cancel, left, pointer_x) in [(false, 55., 64.), (true, 55., 64.), (false, 120., 118.)]
+        {
             let ctx = Context::default();
+            ctx.style_mut(|s| s.interaction.interact_radius = 5.);
             let mut observers = [
                 Pressable::new().delay(Duration::ZERO),
                 Pressable::new().delay(Duration::ZERO),
             ];
             let front = PressOrigin {
                 widget: Id::new("front"),
-                position: pos2(9., 18.),
+                position: pos2(pointer_x - left, 18.),
             };
             let mut frame = |time, events| {
                 let mut sent = Vec::new();
@@ -868,7 +966,7 @@ mod tests {
                 };
                 let _ = ctx.run(input, |ctx| {
                     CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
-                        let hits = [(origin().widget, 8.), (front.widget, 55.)].map(|(id, x)| {
+                        let hits = [(origin().widget, 8.), (front.widget, left)].map(|(id, x)| {
                             ui.interact(
                                 Rect::from_min_size(pos2(x, 10.), vec2(100., 64.)),
                                 id,
@@ -884,7 +982,7 @@ mod tests {
                 });
                 sent
             };
-            let pos = pos2(64., 28.);
+            let pos = pos2(pointer_x, 28.);
             assert!(frame(0., vec![]).is_empty());
             assert_eq!(frame(0.05, down()), [Press(origin())]);
             assert_eq!(
@@ -1169,6 +1267,189 @@ mod tests {
             || panic!("stale child"),
         );
         assert!(missing.is_none());
+    }
+
+    #[test]
+    fn grouped_drag_target_leaves_a_narrow_child_its_click() {
+        for delay in [Duration::ZERO, Duration::from_millis(150)] {
+            let ctx = Context::default();
+            let mut press = Pressable::new().delay(delay);
+            let mut frame = |time, events| {
+                let mut hits = None;
+                let mut sent = Vec::new();
+                let input = RawInput {
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        let parent = ui.interact(
+                            Rect::from_min_size(pos2(8., 10.), vec2(160., 64.)),
+                            origin().widget,
+                            Sense::click_and_drag(),
+                        );
+                        let child = press
+                            .observe_with_children(
+                                Some(&parent),
+                                &WidgetInfo::new(egui::WidgetType::Button),
+                                &["Network"],
+                                |e| sent.push(e),
+                                || {
+                                    ui.interact(
+                                        Rect::from_min_size(pos2(20., 16.), vec2(8., 24.)),
+                                        parent.id.with("toggle"),
+                                        Sense::click(),
+                                    )
+                                },
+                            )
+                            .unwrap();
+                        hits = Some((parent, child));
+                    });
+                });
+                let (parent, child) = hits.unwrap();
+                (parent, child, sent)
+            };
+            frame(0., vec![]);
+            let (parent, child, sent) = frame(0.1, down());
+            assert!(parent.is_pointer_button_down_on() && child.is_pointer_button_down_on());
+            assert!(sent.is_empty());
+            let (parent, child, sent) = frame(0.12, vec![button(false)]);
+            assert!(!parent.clicked() && child.clicked());
+            assert!(sent.is_empty());
+
+            let pos = pos2(80., 28.);
+            assert!(frame(0.2, down()).2.is_empty());
+            let (parent, _, sent) = frame(0.22, vec![Event::PointerMoved(pos)]);
+            assert!(parent.dragged() && sent.is_empty());
+            assert!(frame(0.24, vec![button_at(pos, false)]).2.is_empty());
+
+            let mut sent = frame(0.3, vec![button_at(pos, true)]).2;
+            let (parent, child, end) = frame(0.32, vec![button_at(pos, false)]);
+            assert!(parent.clicked() && !child.clicked());
+            sent.extend(end);
+            let direct = PressOrigin {
+                position: pos2(72., 18.),
+                ..origin()
+            };
+            assert_eq!(sent, [Press(direct), Release(direct)]);
+
+            // The old parent release and new child down can share a pass.
+            // Moving off the child before the next pass must not arm the
+            // parent's drag candidate as a fresh press.
+            ctx.options_mut(|o| o.input_options.max_click_dist = 10.);
+            let mut sent = frame(0.4, vec![button_at(pos, true)]).2;
+            sent.extend(frame(0.42, vec![button_at(pos, false), button(true)]).2);
+            assert_eq!(sent, [Press(direct), Release(direct)]);
+            let edge = pos2(30., 28.);
+            assert!(frame(0.43, vec![Event::PointerMoved(edge)]).2.is_empty());
+            assert!(frame(0.44, vec![button_at(edge, false)]).2.is_empty());
+        }
+    }
+
+    #[cfg(feature = "accesskit")]
+    #[test]
+    fn accesskit_keeps_grouped_actions_independent_and_drops_disabled_actions() {
+        use egui::{
+            WidgetType,
+            accesskit::{Action, ActionRequest, NodeId, Role, Toggled, TreeUpdate},
+        };
+        let ctx = Context::default();
+        let parent = origin().widget;
+        let child = parent.with("toggle");
+        let parent_node = NodeId(parent.value());
+        let child_node = NodeId(child.value());
+        let mut group = Pressable::new().delay(Duration::ZERO);
+        let mut toggle = Pressable::new().delay(Duration::ZERO);
+        let mut draw = |enabled: bool, events| {
+            let mut clicks = [0usize; 2];
+            let raw = RawInput {
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run(raw, |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    if !enabled {
+                        ui.disable();
+                    }
+                    let rect = Rect::from_min_size(pos2(8., 10.), vec2(160., 64.));
+                    let row = ui.interact(rect, parent, Sense::click_and_drag());
+                    clicks[0] += usize::from(row.clicked());
+                    group
+                        .observe_with_children(
+                            Some(&row),
+                            &WidgetInfo::new(WidgetType::Button),
+                            &[" Network ", "", " Home "],
+                            |_| panic!("accessibility actions must not emit pointer presses"),
+                            || {
+                                let hit = ui.interact(
+                                    Rect::from_center_size(rect.center(), vec2(30., 20.)),
+                                    child,
+                                    Sense::click(),
+                                );
+                                clicks[1] += usize::from(hit.clicked());
+                                toggle.observe_with_info(
+                                    Some(&hit),
+                                    &WidgetInfo::selected(
+                                        WidgetType::Checkbox,
+                                        enabled,
+                                        true,
+                                        "Wi-Fi",
+                                    ),
+                                    &[],
+                                    |_| panic!("unexpected pointer interaction"),
+                                );
+                            },
+                        )
+                        .unwrap();
+                });
+            });
+            (output.platform_output.accesskit_update, clicks)
+        };
+        assert!(draw(true, vec![]).0.is_none());
+        ctx.enable_accesskit();
+        let action = |target, action| {
+            Event::AccessKitActionRequest(ActionRequest {
+                target,
+                action,
+                data: None,
+            })
+        };
+        let check = |tree: &TreeUpdate, enabled: bool| {
+            let node = |id| &tree.nodes.iter().find(|(n, _)| *n == id).unwrap().1;
+            let parent = node(parent_node);
+            let child = node(child_node);
+            assert_eq!(parent.role(), Role::Button);
+            assert_eq!(parent.label(), Some("Network\nHome"));
+            assert_eq!(parent.children(), &[child_node]);
+            assert_eq!(child.role(), Role::CheckBox);
+            assert_eq!(child.label(), Some("Wi-Fi"));
+            assert_eq!(child.toggled(), Some(Toggled::True));
+            for node in [parent, child] {
+                assert_eq!(node.is_disabled(), !enabled);
+                assert_eq!(node.supports_action(Action::Click), enabled);
+                assert_eq!(node.supports_action(Action::Focus), enabled);
+            }
+        };
+        let requests = || {
+            vec![
+                action(child_node, Action::Focus),
+                action(child_node, Action::Click),
+            ]
+        };
+        let (tree, clicks) = draw(true, requests());
+        let tree = tree.unwrap();
+        check(&tree, true);
+        assert_eq!(tree.focus, child_node);
+        assert_eq!(clicks, [0, 1]);
+        let (tree, clicks) = draw(false, requests());
+        let tree = tree.unwrap();
+        check(&tree, false);
+        assert_ne!(tree.focus, child_node);
+        assert_eq!(clicks, [0, 0]);
+        let (tree, clicks) = draw(true, vec![action(parent_node, Action::Click)]);
+        check(&tree.unwrap(), true);
+        assert_eq!(clicks, [1, 0]);
     }
 
     #[test]

@@ -1478,6 +1478,19 @@ impl<'a> Slider<'a> {
     }
 
     fn keyboard(&self, ui: &Ui, response: &Response, reverse: bool) -> Option<f32> {
+        let scale = self.scale();
+        let current = if self.value.is_nan() {
+            scale.min
+        } else {
+            *self.value
+        };
+        let limits = [scale.min.min(scale.max), scale.min.max(scale.max)];
+        #[cfg(feature = "accesskit")]
+        if let Some(value) =
+            crate::preferences::accessibility::slider_action(ui, response, scale, current, limits)
+        {
+            return Some(value);
+        }
         if !response.has_focus() {
             return None;
         }
@@ -1499,13 +1512,6 @@ impl<'a> Slider<'a> {
         if reverse {
             std::mem::swap(&mut dec, &mut inc);
         }
-        let scale = self.scale();
-        let current = if self.value.is_nan() {
-            scale.min
-        } else {
-            *self.value
-        };
-        let limits = [scale.min.min(scale.max), scale.min.max(scale.max)];
         scale.key_edit(ui, current, limits, |key| {
             if key == inc {
                 Some(1)
@@ -1692,6 +1698,13 @@ impl Slider<'_> {
             };
             WidgetInfo::slider(enabled, f64::from(value), "")
         });
+        #[cfg(feature = "accesskit")]
+        crate::preferences::accessibility::slider_node(
+            &response,
+            self.scale(),
+            [a.min(b), a.max(b)],
+            self.vertical,
+        );
         let finished = gesture.finished || (pointer.is_none() && response.changed());
         if !ui.is_rect_visible(rect) {
             return SliderResponse { response, finished };

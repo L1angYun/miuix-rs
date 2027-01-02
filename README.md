@@ -8,7 +8,7 @@
   <img src="docs/home-dark.png" alt="Rust 深色首页" width="31%">
 </p>
 
-以上是原生 Rust 示例。B34 按 [Miuix 132b6d3](https://github.com/compose-miuix-ui/miuix/tree/132b6d3571920e4207403f388d6c2a823ba7cc8f) 更新了安全输入、调色开关、设置页和玻璃边缘采样。上游的 596 项公开声明可在[对照索引](docs/API_INDEX.md)中查找，索引按文件建立，不代表每个行为都已复现。
+以上是原生 Rust 示例。B34 按 [Miuix 132b6d3](https://github.com/compose-miuix-ui/miuix/tree/132b6d3571920e4207403f388d6c2a823ba7cc8f) 更新了安全输入、调色开关、设置页和玻璃边缘采样。B35 增加默认关闭的 AccessKit 无障碍语义，并在原生宿主中接入 Windows UI Automation。上游的 596 项公开声明可在[对照索引](docs/API_INDEX.md)中查找，索引按文件建立，不代表每个行为都已复现。
 
 [桌面对照](docs/DESKTOP.md#b34-首页底栏)测了玻璃悬浮、普通悬浮和贴底三种底栏。B33 录制的深浅色常规单指手势共 9,024 帧，位移全部吻合。补充手势有 103 / 3,282 帧不同，最大偏差 14 像素。文字、玻璃合成和部分动画仍有差异。详见 [Kotlin 与 Rust 同帧对照](docs/DESKTOP.md)、[三种底栏手势回放](docs/GESTURES.md)、[控件交互](docs/CONTROLS.md)、[组件清单](docs/COVERAGE.md)、[上游声明索引](docs/API_INDEX.md)、[图标改名表](docs/SYMBOLS.md)、[模块差异](docs/PORTING.md)、[性能测量](docs/PERFORMANCE.md)和[逐项复查记录](docs/ITERATIONS.md)。
 
@@ -77,6 +77,14 @@ cargo run --release --locked -p miuix-desktop --example glass
 miuix = { git = "https://github.com/L1angYun/miuix-rs.git" }
 ```
 
+需要无障碍树时启用默认关闭的 `accesskit` 功能：
+
+```toml
+miuix = { git = "https://github.com/L1angYun/miuix-rs.git", features = ["accesskit"] }
+```
+
+自带 `miuix-desktop` 宿主已启用该功能，Windows 下会为每个原生窗口惰性注册 UI Automation。外部 egui 宿主需启用此功能并调用 `ctx.enable_accesskit()`，把平台动作作为 `Event::AccessKitActionRequest` 送回，并转发每帧的 `PlatformOutput::accesskit_update`。未启用功能时不创建无障碍树。
+
 首帧前，参照[离屏示例](examples/host_theme.rs)将中文字体加入 `egui::FontFamily::Proportional` 字体栈并调用 `ctx.set_fonts(...)`。若注册了独立的[字重字体栈](docs/FONTS.md#字体与字号)，也要为这些栈配置中文回退。每帧在 `ctx.run(...)` 回调中调用 `settings`。本例固定为浅色，跟随系统时请在创建面板前改用 [ThemeController::apply](docs/COVERAGE.md#翻页与主题)。昵称和开关状态由应用保存。
 
 ```rust
@@ -139,6 +147,8 @@ cargo run --locked -p miuix-desktop -- --smoke-test --two-windows --custom-capti
 ```
 
 后三条需要本机图形适配器，窗口测试还需要图形桌面。双窗测试要求两个窗口分别渲染三帧，再关闭子窗口，主窗口渲染第四帧。Windows GitHub Actions 运行前三条。
+
+Windows 的 AccessKit 桥接另用独立 Tauri 示例验证：`python tools/test-accessibility.py --repeat 3`。需要 Python 3.11+、本机 Cargo 缓存和可用的原生图形适配器；脚本创建隐藏窗口检查 UI Automation 暴露的名称、调用、焦点、编辑角色和值。`--check-only` 只构建该示例而不创建窗口。受保护通道无法观测时退出码为 4，不算通过。
 
 920 个符号已随仓库提供。维护[符号导入器](tools/import-symbols.mjs)时，可按[本地核对](docs/SYMBOLS.md#本地核对)单独运行 Node.js 测试。
 

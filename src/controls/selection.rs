@@ -41,11 +41,26 @@ pub(crate) fn cancel_press_ctx(ctx: &egui::Context, hit: &mut Response) -> bool 
                     _ => None,
                 })
                 .peekable();
-            !i.focused
-                || i.events
-                    .iter()
-                    .any(|e| matches!(e, egui::Event::WindowFocused(false)))
-                || (keys.peek().is_some() && keys.all(|repeat| repeat))
+            // UIA Invoke can activate a hidden, unfocused window. The flag is
+            // shared with Space/Enter, but an AccessKit request for this id is
+            // not a stale keyboard activation.
+            #[cfg(feature = "accesskit")]
+            let accessibility = i.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::AccessKitActionRequest(request)
+                        if request.action == egui::accesskit::Action::Click
+                            && request.target == hit.id.value().into()
+                )
+            });
+            #[cfg(not(feature = "accesskit"))]
+            let accessibility = false;
+            !accessibility
+                && (!i.focused
+                    || i.events
+                        .iter()
+                        .any(|e| matches!(e, egui::Event::WindowFocused(false)))
+                    || (keys.peek().is_some() && keys.all(|repeat| repeat)))
         });
         if invalid {
             hit.flags.remove(Flags::FAKE_PRIMARY_CLICKED);

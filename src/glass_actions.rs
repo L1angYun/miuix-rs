@@ -512,6 +512,10 @@ impl<'a> GlassActionBar<'a> {
         let shadow = bar.shadow;
         let icons = self.icons;
         if !icons.is_empty() {
+            #[cfg(feature = "accesskit")]
+            {
+                bar.action_icons = icons;
+            }
             bar = bar.icon_painter(move |p, i, rect, color, _| {
                 if let Some(icon) = icons.get(i) {
                     icon.paint(p, rect, color);

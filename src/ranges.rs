@@ -265,16 +265,21 @@ fn keyboard_edit(
     thumb: usize,
     rtl: bool,
 ) -> Option<f32> {
-    if !response.has_focus() {
-        return None;
-    }
-    lock_arrows(ui, response.id);
-
     let limits = if thumb == 0 {
         [scale.min, values[1]]
     } else {
         [values[0], scale.max]
     };
+    #[cfg(feature = "accesskit")]
+    if let Some(value) =
+        crate::preferences::accessibility::slider_action(ui, response, scale, values[thumb], limits)
+    {
+        return Some(value);
+    }
+    if !response.has_focus() {
+        return None;
+    }
+    lock_arrows(ui, response.id);
     let right = if rtl { -1 } else { 1 };
     scale.key_edit(ui, values[thumb], limits, |key| match key {
         Key::ArrowRight => Some(right),
@@ -450,6 +455,17 @@ impl RangeSlider<'_> {
             }
             let label = if i == 0 { "Lower bound" } else { "Upper bound" };
             response.widget_info(|| WidgetInfo::slider(enabled, f64::from(values[i]), label));
+            #[cfg(feature = "accesskit")]
+            crate::preferences::accessibility::slider_node(
+                response,
+                scale,
+                if i == 0 {
+                    [scale.min, values[1]]
+                } else {
+                    [values[0], scale.max]
+                },
+                false,
+            );
         }
 
         let top = active.unwrap_or_else(|| {

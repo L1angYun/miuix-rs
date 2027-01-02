@@ -15,6 +15,10 @@ rustybuzz = "0.20.1"
 unicode-segmentation = "1.14.0"
 material-colors = "0.5.0"
 
+[features]
+default = []
+accesskit = ["egui/accesskit"]
+
 [workspace]
 members = ["desktop", "desktop/ime-win32"]
 default-members = ["."]

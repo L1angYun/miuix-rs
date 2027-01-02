@@ -14,6 +14,8 @@
 //! }
 //! ```
 
+#[cfg(feature = "accesskit")]
+mod accessibility;
 mod cascade;
 mod dropdown_popup;
 pub(crate) mod host;
@@ -127,6 +129,22 @@ pub struct DropdownResponse {
     /// Original (group, item) indices, including a click on the current selection.
     pub activated: Option<(usize, usize)>,
     pub expanded: bool,
+}
+
+/// Whether the owner should open a context menu for this anchor. Call every
+/// frame, before passing the owner's visibility to [DropdownPopup::visible]
+/// or [CascadingListPopup::visible]. Includes secondary clicks, long touches
+/// and, with AccessKit enabled, a distinct ShowContextMenu action. The
+/// anchor's normal primary click remains available to its owner.
+pub fn context_menu_requested(anchor: &Response) -> bool {
+    if !anchor.enabled() {
+        return false;
+    }
+    #[cfg(feature = "accesskit")]
+    if accessibility::context_request(anchor) {
+        return true;
+    }
+    anchor.secondary_clicked()
 }
 
 #[derive(Clone, Copy)]
@@ -846,6 +864,18 @@ fn retain_popup_focus(ctx: &egui::Context, id: Id, rows: &[Row<'_>]) {
     });
 }
 
+fn with_menu<R>(ui: &mut Ui, id: Id, draw: impl FnOnce(&mut Ui) -> R) -> R {
+    #[cfg(feature = "accesskit")]
+    {
+        accessibility::menu(ui, id, draw)
+    }
+    #[cfg(not(feature = "accesskit"))]
+    {
+        let _ = id;
+        draw(ui)
+    }
+}
+
 fn show_options(
     ui: &Ui,
     response: &Response,
@@ -891,26 +921,39 @@ fn show_options(
     if let Some(list) = &list {
         popup = popup.measured_size(list.size);
     }
-    if let Some(out) = popup.show(|panel| {
+    let output = popup.show(|panel| {
         if !panel.is_sizing_pass() && ctx.data_mut(|d| d.remove_temp::<bool>(pending)).is_some() {
             focus_start(ctx, id, &rows);
         }
-        let hit = draw_options(ui, panel, id, list.as_mut()?, options.colors);
+        let list = list.as_mut()?;
+        let hit = with_menu(panel, id, |panel| {
+            draw_options(ui, panel, id, list, options.colors)
+        });
         if collapse && hit.is_some() {
             panel.close();
         }
         hit
-    }) && let Some(index) = out.inner
+    });
+    let expanded = host.is_open(ctx);
+    #[cfg(feature = "accesskit")]
     {
+        if (expanded && output.is_none())
+            || (!expanded && (open || (host.window && crate::list_popup::present(response))))
+        {
+            accessibility::hide(ctx, id);
+        }
+        accessibility::trigger(response, controlled, expanded, None);
+    }
+    if let Some(index) = output.and_then(|out| out.inner) {
         activated = Some(index);
-        if collapse && !host.is_open(ctx) {
+        if collapse && !expanded {
             response.request_focus();
         }
     }
     if controlled && host.takes_back(ctx) {
         retain_popup_focus(ctx, id, &rows);
     }
-    (host.is_open(ctx), activated)
+    (expanded, activated)
 }
 
 #[cfg(test)]

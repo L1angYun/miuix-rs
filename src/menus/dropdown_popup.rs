@@ -18,7 +18,7 @@ type ItemClick<'a> = dyn FnOnce((usize, usize)) + 'a;
 /// use miuix::{DropdownEntry, DropdownItem, OverlayDropdownPopup};
 /// fn context_menu(ui: &mut egui::Ui, visible: &mut bool) {
 ///     let anchor = ui.button("Document");
-///     if anchor.secondary_clicked() {
+///     if miuix::context_menu_requested(&anchor) {
 ///         *visible = true;
 ///     }
 ///     let items = [DropdownItem::new("Copy"), DropdownItem::new("Rename")];

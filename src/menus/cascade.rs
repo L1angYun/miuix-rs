@@ -284,7 +284,7 @@ fn panel<R>(
             if wheel != 0. {
                 ui.scroll_with_delta(vec2(0., wheel));
             }
-            content(ui)
+            super::with_menu(ui, id, content)
         });
     paint_thumb(&panel, &scroll, Colors::of(&panel).on_surface, rtl);
     (scroll.inner, scroll.id)
@@ -548,6 +548,8 @@ fn run(ui: &Ui, popup: CascadingListPopup<'_>, host: Host) -> CascadingDropdownR
     let was_open = host.is_open(ctx);
     let clicked = !controlled && response.clicked();
     if stored.is_none() && !was_open && !clicked && requested != Some(true) {
+        #[cfg(feature = "accesskit")]
+        super::accessibility::trigger(&response, controlled, false, None);
         return CascadingDropdownResponse {
             response,
             expanded: false,
@@ -607,6 +609,17 @@ fn run(ui: &Ui, popup: CascadingListPopup<'_>, host: Host) -> CascadingDropdownR
         let reverse = if rtl { Key::ArrowRight } else { Key::ArrowLeft };
         let dismiss = host.takes_back(ctx)
             && ctx.input_mut(|i| {
+                // Resolve a semantic back-button click before registering
+                // primary rows, just as for the reverse arrow key.
+                #[cfg(feature = "accesskit")]
+                if has_child
+                    && i.has_accesskit_action_request(
+                        id.with("children").with("header"),
+                        egui::accesskit::Action::Click,
+                    )
+                {
+                    return true;
+                }
                 crate::nav::take_discrete_back(i)
                     || back_requested
                     || (has_child && i.consume_key(Modifiers::NONE, reverse))
@@ -807,6 +820,22 @@ fn run(ui: &Ui, popup: CascadingListPopup<'_>, host: Host) -> CascadingDropdownR
         state.motion.update(now, false, entering_back, animate);
     }
     let submenu = state.open.filter(|_| expanded);
+    #[cfg(feature = "accesskit")]
+    {
+        let child = id.with("children");
+        if !expanded || submenu.is_some() {
+            super::accessibility::hide(ctx, id);
+        }
+        if submenu.is_none() && state.child.is_some() {
+            super::accessibility::hide(ctx, child);
+        }
+        super::accessibility::trigger(
+            &response,
+            controlled,
+            expanded,
+            submenu.map(|index| id.with(index)),
+        );
+    }
     if !state.motion.finished() {
         if host.window && screen.is_positive() {
             request_window(ctx);

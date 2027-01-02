@@ -6,6 +6,8 @@ publish = false
 license = "GPL-3.0-only"
 
 [target.'cfg(windows)'.dependencies]
+accesskit = "0.19.0"
+accesskit_windows = "0.27.0"
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

@@ -10,6 +10,10 @@ use egui::{
 };
 use std::{borrow::Cow, sync::Arc};
 
+#[cfg(feature = "accesskit")]
+mod accesskit;
+#[cfg(feature = "accesskit")]
+pub(crate) use accesskit::accesskit_focus;
 mod grapheme;
 pub(crate) use grapheme::Buffer;
 mod password;
@@ -414,6 +418,8 @@ pub(crate) fn preview_with_mode(
     let mark = ui.input(|i| {
         i.events.iter().rev().find_map(|event| match event {
             Event::Ime(ImeEvent::Preedit(s)) => Some(s.clone()),
+            #[cfg(feature = "accesskit")]
+            _ if accesskit::targeted(id, event) => Some(String::new()),
             Event::Cut if password => None,
             Event::Ime(ImeEvent::Commit(_) | ImeEvent::Disabled)
             | Event::PointerButton { pressed: true, .. }
@@ -455,6 +461,8 @@ pub(crate) fn preview_with_mode(
                     .iter()
                     .take_while(|e| !matches!(e, Event::Ime(_)))
                     .any(|e| match e {
+                        #[cfg(feature = "accesskit")]
+                        _ if accesskit::targeted(id, e) => true,
                         Event::Copy => !password,
                         Event::Key { .. } => editor_event(e) && !candidate_key(e),
                         _ => false,
@@ -723,12 +731,18 @@ pub(crate) fn filter(
     rules: Rules<'_>,
     layout: impl Fn(&str) -> Arc<Galley>,
 ) -> Option<Batch> {
-    if !ui.input(|i| {
-        !i.events.is_empty()
-            // Copy and selection shortcuts can be the entire edit batch.
-            // Consume them even when a later shortcut moves focus this pass.
-            && (rules.pending || i.events.iter().any(|e| editor_event(e) || editing_key(e)))
-    }) {
+    let (addressed, editing) = ui.input(|i| {
+        #[cfg(feature = "accesskit")]
+        let addressed = i.events.iter().any(|e| accesskit::targeted(id, e));
+        #[cfg(not(feature = "accesskit"))]
+        let addressed = false;
+        // Copy and selection shortcuts can be the entire edit batch.
+        // Consume them even when a later shortcut moves focus this pass.
+        let editing = !i.events.is_empty()
+            && (rules.pending || i.events.iter().any(|e| editor_event(e) || editing_key(e)));
+        (addressed, editing)
+    });
+    if !addressed && !editing {
         return None;
     }
     let mut state = TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
@@ -755,6 +769,10 @@ pub(crate) fn filter(
     // read_response can surrender focus on a press in another editor.
     // Leave this batch intact for that editor, even if it renders later.
     if !pointer_focus && !ui.memory(|m| m.has_focus(id)) {
+        #[cfg(feature = "accesskit")]
+        if addressed {
+            ui.input_mut(|i| i.events.retain(|e| !accesskit::targeted(id, e)));
+        }
         return None;
     }
     // egui suppresses copying a password to the clipboard but still deletes
@@ -768,7 +786,8 @@ pub(crate) fn filter(
     {
         return None;
     }
-    if !rules.pending
+    if !addressed
+        && !rules.pending
         && !rules.read_only
         && !rules.checks_history()
         && let Some(batch) = ui.input(|i| native_batch(&i.events, &rules, &state, text))
@@ -803,6 +822,8 @@ pub(crate) fn filter(
     if !rules.pending {
         let mut cursor = selection(&state, text);
         let mut proposal = Cow::Borrowed(text);
+        #[cfg(feature = "accesskit")]
+        let mut valid_selection = true;
         let mut deferred_mark = false;
         let mut history = (shortcuts > 0 && !rules.read_only).then(|| {
             let mut history = state.undoer();
@@ -863,7 +884,43 @@ pub(crate) fn filter(
                 }
                 _ => {}
             }
-            let previous = cursor;
+            // Process ranges and replacements in queue order, before the
+            // next native key or paste is validated. An accessibility erase
+            // isn't a Delete key belonging to the IME candidate window.
+            #[cfg(feature = "accesskit")]
+            let select_all = if accesskit::targeted(id, event)
+                && let Event::AccessKitActionRequest(request) = event
+            {
+                use egui::accesskit::{Action, ActionData};
+                if request.action == Action::SetTextSelection {
+                    let galley = layout(&proposal);
+                    valid_selection = matches!(&request.data,
+                        Some(ActionData::SetTextSelection(range)) if accesskit::valid(id, &galley, range))
+                        && cursor.on_event(ui.ctx().os(), event, &galley, id);
+                    return valid_selection;
+                }
+                let all = request.action == Action::SetValue;
+                if rules.read_only || (!all && !valid_selection) {
+                    return false;
+                }
+                let Some(ActionData::Value(value)) = request.data.take() else {
+                    return false;
+                };
+                let Some(edit) = accesskit::replacement(value, all || !cursor.is_empty()) else {
+                    return false;
+                };
+                *event = edit;
+                all
+            } else {
+                false
+            };
+            #[cfg(not(feature = "accesskit"))]
+            let select_all = false;
+            let previous = if select_all {
+                CCursorRange::select_all(&layout(&proposal))
+            } else {
+                cursor
+            };
             let accept = |next: &str, range| {
                 rules
                     .edit
@@ -909,7 +966,7 @@ pub(crate) fn filter(
                         return false;
                     }
                     let mut next = proposal.to_string();
-                    let mut end = next.delete_selected(&cursor);
+                    let mut end = next.delete_selected(&previous);
                     if let Some(limit) = rules.limit
                         && next
                             .encode_utf16()
@@ -965,7 +1022,7 @@ pub(crate) fn filter(
                         return true;
                     }
                     let mut next = proposal.to_string();
-                    let mut range = cursor;
+                    let mut range = previous;
                     advance(ui, &galley, &mut next, &mut range, event);
                     if next.as_str() == proposal.as_ref() {
                         return false;
@@ -976,6 +1033,13 @@ pub(crate) fn filter(
             };
             if !accept(&next, range) {
                 return false;
+            }
+            // Queue the synthetic shortcut only for an accepted SetValue.
+            // A veto must leave the actual selection and history untouched.
+            #[cfg(feature = "accesskit")]
+            if select_all {
+                filtered.push(accesskit::select_all());
+                valid_selection = true;
             }
             proposal = Cow::Owned(next);
             cursor = range;
@@ -1015,6 +1079,10 @@ pub(crate) fn filter(
     let mut original = ui.input_mut(|i| std::mem::replace(&mut i.events, filtered));
     let mut app_shortcuts = app_shortcuts.into_iter();
     original.retain(|event| {
+        #[cfg(feature = "accesskit")]
+        if accesskit::targeted(id, event) {
+            return false;
+        }
         if altgr_edit_key(event) {
             return app_shortcuts.next().unwrap_or(false);
         }

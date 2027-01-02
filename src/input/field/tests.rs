@@ -12,6 +12,8 @@ mod formatted;
 mod ime_handoff;
 mod layout;
 mod obfuscation;
+#[cfg(feature = "accesskit")]
+mod password_accesskit;
 mod transactions;
 
 fn frame(

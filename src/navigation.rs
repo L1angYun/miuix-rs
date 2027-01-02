@@ -13,6 +13,8 @@ use egui::{
     UiBuilder, Vec2, Widget, WidgetInfo, WidgetType, pos2, vec2,
 };
 
+#[cfg(feature = "accesskit")]
+pub(crate) mod accessibility;
 mod bars;
 mod blur_shadow;
 #[cfg(test)]
@@ -90,8 +92,39 @@ enum Icons<'a> {
 #[derive(Clone, Copy, Default)]
 struct Item<'a> {
     disabled: bool,
+    description: Option<&'a str>,
     badge: Option<Badge<'a>>,
     colors: Option<[Color32; 2]>,
+}
+
+pub(crate) fn destination_name<'a>(
+    description: Option<&'a str>,
+    label: &'a str,
+    icon: &'a str,
+) -> &'a str {
+    description
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| (!label.trim().is_empty()).then_some(label))
+        .unwrap_or(icon)
+}
+
+pub(crate) fn release_order(ui: &Ui) -> usize {
+    ui.input(|input| {
+        input
+            .events
+            .iter()
+            .rposition(|event| {
+                matches!(
+                    event,
+                    egui::Event::PointerButton {
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        ..
+                    }
+                )
+            })
+            .unwrap_or(usize::MAX)
+    })
 }
 
 #[derive(Default)]
@@ -276,6 +309,15 @@ impl<'a, const V: bool, const F: bool> Navigation<'a, V, F> {
         self
     }
 
+    /// Name a destination independently of its visible caption. Supply a
+    /// localized name for custom-painted icons with empty captions.
+    pub fn content_description(mut self, index: usize, description: &'a str) -> Self {
+        if let Some(item) = self.options_mut(index) {
+            item.description = Some(description);
+        }
+        self
+    }
+
     /// Anchor a badge to the icon without affecting tab size or hit testing.
     pub fn badge(mut self, index: usize, badge: Badge<'a>) -> Self {
         if let Some(item) = self.options_mut(index) {
@@ -372,7 +414,7 @@ impl<'a, const V: bool, const F: bool> Navigation<'a, V, F> {
     }
 
     // Register the entire group before painting to avoid one-frame double
-    // selection. egui maps its mutually exclusive choice roles to AccessKit.
+    // selection. The final selection is announced after activation.
     fn tabs(
         &mut self,
         ui: &mut Ui,
@@ -382,9 +424,22 @@ impl<'a, const V: bool, const F: bool> Navigation<'a, V, F> {
         let mut active = self.effective_selection();
         let mut tabs = Vec::with_capacity(rects.len());
         response.widget_info(|| WidgetInfo::new(WidgetType::RadioGroup));
+        #[cfg(feature = "accesskit")]
+        let list = accessibility::TabList::new(
+            ui,
+            response.id,
+            if V { response.rect } else { ui.max_rect() },
+            V,
+            rects.len(),
+        );
         for (index, rect) in rects.enumerate() {
             let id = response.id.with(index);
-            let hit = if !V && !ui.clip_rect().intersect(rect).is_positive() {
+            let concealed = !V && !ui.clip_rect().intersect(rect).is_positive();
+            #[cfg(feature = "accesskit")]
+            if !concealed && let Some(list) = &list {
+                list.reserve(ui.ctx(), id, index);
+            }
+            let hit = if concealed {
                 // Keep the destination's animation id, but surrender focus
                 // while a reveal hides it. Rails can scroll into view.
                 ui.interact(rect, id, Sense::hover())
@@ -422,13 +477,22 @@ impl<'a, const V: bool, const F: bool> Navigation<'a, V, F> {
                 continue;
             }
             tab.hit.widget_info(|| {
+                let index = tab.index;
+                let icon = match &self.paint_icon {
+                    Some(Icons::Symbols(icons)) => icons.get(index).map_or("", |icon| icon.name()),
+                    _ => self.glyph(index),
+                };
                 WidgetInfo::selected(
                     WidgetType::RadioButton,
                     tab.hit.enabled(),
                     tab.selected,
-                    self.labels[tab.index],
+                    destination_name(self.item(index).description, self.labels[index], icon),
                 )
             });
+            #[cfg(feature = "accesskit")]
+            if let Some(list) = &list {
+                list.finish(&tab.hit, tab.selected);
+            }
             *response |= tab.hit.clone();
         }
         tabs

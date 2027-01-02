@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 //! Native Tauri surfaces sharing one Tao event loop. No WebViews.
+#[cfg(windows)]
+mod accessibility;
 mod dialog;
 mod dispatch;
 mod external_repaint;
@@ -100,7 +102,7 @@ pub fn run(
         .decorations(!custom_caption)
         .inner_size(w, h)
         .min_inner_size(MIN_WIDTH, MIN_HEIGHT)
-        .visible(!smoke);
+        .visible(!smoke && !cfg!(windows));
     let main = if smoke {
         main.focused(false).focusable(false).skip_taskbar(true)
     } else {
@@ -121,7 +123,7 @@ pub fn run(
             .decorations(!custom_caption)
             .inner_size(cw, ch)
             .min_inner_size(MIN_WIDTH, MIN_HEIGHT)
-            .visible(!smoke);
+            .visible(!smoke && !cfg!(windows));
         let builder = if smoke {
             builder.focused(false).focusable(false).skip_taskbar(true)
         } else {
@@ -158,6 +160,13 @@ pub fn run(
     )?;
     let completed = smoke.then(|| Arc::new(AtomicBool::new(false)));
     let mut views = [Some(main), child];
+    // AccessKit's HWND subclass must be installed before the first show.
+    #[cfg(windows)]
+    if !smoke {
+        for view in views.iter().flatten() {
+            view.window.show()?;
+        }
+    }
     let capture = destination.map(|file| {
         let timing = crate::gpu::surface_timing::Capture::new();
         for (view, label) in views.iter_mut().zip(LABELS) {
@@ -411,6 +420,8 @@ struct View {
     input: Input,
     #[cfg(windows)]
     ime: ime::Bridge,
+    #[cfg(windows)]
+    accessibility: accessibility::Bridge,
     focus: dialog::Focus,
     visibility: Visibility,
     escape: bool,
@@ -465,6 +476,8 @@ impl View {
         Ok(Box::new(Self {
             size: window.inner_size()?.into(),
             scale: window.scale_factor()? as f32,
+            #[cfg(windows)]
+            accessibility: accessibility::Bridge::new(&window, &dialog.window, smoke),
             window,
             external: None,
             render_hidden: false,
@@ -504,7 +517,10 @@ impl View {
 
     fn stop(&mut self) {
         #[cfg(windows)]
-        self.ime.clear(&mut self.input);
+        {
+            self.ime.clear(&mut self.input);
+            self.accessibility.stop(&self.ctx);
+        }
         self.closing = true;
         self.repaint.next = None;
     }
@@ -524,6 +540,8 @@ impl View {
         if dialog.active {
             self.ime.clear(&mut self.input);
         }
+        #[cfg(windows)]
+        self.accessibility.remove_dialog(&self.ctx);
         self.gpu.detach_dialog();
         if dialog.active && !self.closing {
             self.focus.dirty = true;
@@ -672,6 +690,11 @@ impl View {
             dialog::send_escape(&mut raw);
         }
         #[cfg(windows)]
+        {
+            let popup = self.dialog_active();
+            self.accessibility.input(&mut raw, popup);
+        }
+        #[cfg(windows)]
         let out = ime::dispatch(raw, |input| self.draw(input, probe))?;
         #[cfg(not(windows))]
         let out = self.draw(raw, probe)?;
@@ -800,7 +823,10 @@ impl View {
             #[cfg(feature = "demo")]
             self.caption.invalidate();
             #[cfg(windows)]
-            self.ime.clear(&mut self.input);
+            {
+                self.ime.clear(&mut self.input);
+                self.accessibility.suspend();
+            }
             self.focus.dirty = true;
             if let Some(d) = &mut self.dialog {
                 d.suspend()?;
@@ -910,6 +936,13 @@ impl View {
             }
             self.cursor = (popup, cursor);
         }
+        // Keep a timed-out frame's tree with the saved output until acquisition.
+        #[cfg(windows)]
+        let (out, tree) = {
+            let mut out = out;
+            let tree = out.platform_output.accesskit_update.take();
+            (out, tree)
+        };
         self.gpu.present(frame, self.size, &self.ctx, out)?;
         #[cfg(feature = "demo")]
         if let Some(counts) = counts {
@@ -932,6 +965,11 @@ impl View {
                 smoke::check_hidden(&self.window)?;
                 smoke::check_hidden(&d.window)?;
             }
+        }
+        #[cfg(windows)]
+        if let Some(tree) = tree {
+            self.accessibility
+                .presented(&self.ctx, popup, requested, tree);
         }
         #[cfg(feature = "demo")]
         if probe {
@@ -1105,6 +1143,8 @@ impl Host {
             if view.ime.drain(&mut view.input) {
                 view.redraw();
             }
+            #[cfg(windows)]
+            view.accessibility.drain(&view.ctx, &mut view.repaint);
             if let Some(wake) = &view.external {
                 wake.drain(&mut view.repaint, &mut view.visibility);
             }
@@ -1259,7 +1299,11 @@ impl Host {
 
 impl PluginBuilder<AppEvent> for Host {
     type Plugin = Self;
-    fn build(self, _: runtime::Context<AppEvent>) -> Self {
+    fn build(self, _context: runtime::Context<AppEvent>) -> Self {
+        #[cfg(windows)]
+        for view in self.views.iter().flatten() {
+            view.accessibility.connect(&_context.proxy);
+        }
         self
     }
 }

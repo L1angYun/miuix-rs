@@ -408,7 +408,11 @@ impl TextFieldPreference<'_> {
         trailing: Option<secure::Trailing<'_>>,
     ) -> Response {
         let rtl = reading_rtl(ui);
-        let enabled = ui.is_enabled() && self.enabled;
+        // Our keyboard filter runs before TextEdit registers its interest
+        // in focus. Match egui's modal check here so a covered row cannot
+        // consume the foreground editor's input while surrendering focus.
+        let enabled =
+            ui.is_enabled() && self.enabled && ui.memory(|m| m.allows_interaction(ui.layer_id()));
         let painted = self.enabled && crate::nav::paint_enabled(ui);
         let mut colors = self
             .colors
@@ -523,7 +527,7 @@ impl TextFieldPreference<'_> {
             );
         }
         let mut group = ui.new_child(UiBuilder::new().max_rect(row));
-        if !self.enabled {
+        if !enabled && group.is_enabled() {
             let opacity = group.opacity();
             group.disable();
             group.set_opacity(opacity);
@@ -586,12 +590,22 @@ impl TextFieldPreference<'_> {
             ui.output_mut(|o| o.ime = None);
             ui.ctx().request_repaint();
         }
-        response |= pad;
-        response.rect = row;
-        response.interact_rect = row.intersect(ui.clip_rect());
         if let Some(content) = trailing {
             secure::show_slot(&mut group, id, row, rtl, slot, content);
         }
+        // Submission and the trailing action can both move focus after
+        // TextEdit published its native selection in this pass.
+        #[cfg(feature = "accesskit")]
+        crate::preferences::accessibility::editor(
+            &response,
+            pad.rect,
+            self.title,
+            self.placeholder,
+            self.read_only,
+        );
+        response |= pad;
+        response.rect = row;
+        response.interact_rect = row.intersect(ui.clip_rect());
         response
     }
 }
